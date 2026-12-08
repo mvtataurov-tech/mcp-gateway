@@ -7,21 +7,27 @@
 
 from functools import lru_cache
 
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    # SettingsConfigDict вместо class-based Config (deprecated в pydantic v2).
+    model_config = SettingsConfigDict(
+        env_prefix="MCP_",
+        env_file=".env",
+        extra="ignore",
+    )
+
     host: str = "0.0.0.0"
     port: int = 8080
     openapi_spec_url: str
     redis_url: str | None = None
     log_level: str = "INFO"
 
-    class Config:
-        env_prefix = "MCP_"
-        env_file = ".env"
-
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    # openapi_spec_url — обязательное поле, приходит из окружения
+    # (MCP_OPENAPI_SPEC_URL). Статически mypy этого не видит, поэтому
+    # точечный ignore вместо default-заглушки, скрывающей опечатки в env.
+    return Settings()  # type: ignore[call-arg]
