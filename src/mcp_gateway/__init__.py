@@ -1,3 +1,3 @@
-"""mcp-gateway — MCP-сервер для интеграции микросервисов с LLM-агентами."""
+"""MCP Gateway package."""
 
 __version__ = "0.1.0"

@@ -1,41 +1,34 @@
-# ---------- Stage 1: builder ----------
-FROM python:3.11-slim AS builder
-
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-
-ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy
-
+# ---------- Stage 1: Builder ----------
+FROM ghcr.io/astral-sh/uv:python3.11-bookworm-slim AS builder
 WORKDIR /app
 
-# Сначала только манифест — слой с зависимостями кэшируется,
-# пока не изменился pyproject.toml.
+# Сначала манифест + исходники — без src/ сборка wheel не соберётся.
 COPY pyproject.toml README.md ./
 COPY src ./src
 
-RUN uv venv /app/.venv \
-    && uv pip install --python /app/.venv/bin/python .
+# В runtime-образе dev-зависимости не нужны, поэтому ставим только проект.
+RUN uv pip install --system --no-cache-dir .
 
-# ---------- Stage 2: runtime ----------
+# ---------- Stage 2: Runtime ----------
 FROM python:3.11-slim AS runtime
+WORKDIR /app
 
-# curl нужен для HEALTHCHECK.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
+# Устанавливаем curl для HEALTHCHECK и очищаем кэш
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd --create-home --shell /usr/sbin/nologin appuser
+# Создаём non-root пользователя
+RUN useradd -m -u 1000 appuser
 
-WORKDIR /app
-COPY --from=builder /app/.venv /app/.venv
-
-ENV PATH="/app/.venv/bin:$PATH"
+# Копируем установленные пакеты из builder
+COPY --from=builder /usr/local/lib/python3.11/site-packages \
+    /usr/local/lib/python3.11/site-packages
+COPY --from=builder /usr/local/bin /usr/local/bin
 
 USER appuser
-
 EXPOSE 8080
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://localhost:8080/health || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8080/health || exit 1
 
-CMD ["mcp-gateway"]
+CMD ["python", "-m", "mcp_gateway.server"]

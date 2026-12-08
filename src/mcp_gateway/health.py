@@ -1,71 +1,46 @@
 """Health check эндпоинты.
 
 - ``GET /health`` — liveness: процесс жив, отдаёт 200 всегда.
-- ``GET /ready``  — readiness: проверяет внешние зависимости (Redis,
-  если он настроен) и отдаёт 503 при недоступности.
+- ``GET /ready``  — readiness: пингует Redis, если он настроен.
+
+Фабрика ``get_health_router()`` возвращает роутер, привязанный к настройкам,
+— никакой глобальной зависимости на уровне модуля.
 """
 
 import logging
 
-from fastapi import APIRouter, FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter
 
-from mcp_gateway.config import Settings
+from .config import get_settings
 
 logger = logging.getLogger(__name__)
 
 
-async def ping_redis(redis_url: str) -> None:
-    """Пингует Redis. Бросает исключение при недоступности.
-
-    Вынесена на уровень модуля, чтобы её можно было подменить в тестах
-    через ``monkeypatch.setattr("mcp_gateway.health.ping_redis", ...)``.
-    """
-    # Ленивый импорт: redis нужен только если настроен redis_url.
-    from redis.asyncio import Redis
-
-    client = Redis.from_url(redis_url)
-    try:
-        await client.ping()
-    finally:
-        await client.aclose()
-
-
-def create_health_router(settings: Settings) -> APIRouter:
-    """Роутер с health-эндпоинтами, привязанный к конкретным настройкам."""
-    router = APIRouter(tags=["health"])
+def get_health_router() -> APIRouter:
+    router = APIRouter()
 
     @router.get("/health")
-    async def health() -> dict[str, str]:
+    async def health_check() -> dict[str, str]:
         """Liveness probe: процесс жив."""
         return {"status": "ok"}
 
     @router.get("/ready")
-    async def ready() -> JSONResponse:
-        """Readiness probe: проверяем внешние зависимости."""
-        if settings.redis_url is None:
-            # Redis не настроен — проверять нечего.
-            return JSONResponse({"status": "ready"})
+    async def readiness_check() -> dict[str, str]:
+        """Readiness probe: проверяем внешние зависимости (Redis)."""
+        settings = get_settings()
+        if settings.redis_url:
+            try:
+                # Ленивый импорт: redis нужен только если настроен redis_url.
+                import redis.asyncio as redis
 
-        try:
-            await ping_redis(settings.redis_url)
-        except Exception as exc:  # noqa: BLE001 — любая ошибка = not ready
-            logger.warning("Readiness check failed (redis): %s", exc)
-            return JSONResponse(
-                status_code=503,
-                content={"status": "not_ready", "error": str(exc)},
-            )
-        return JSONResponse({"status": "ready"})
+                client = redis.from_url(settings.redis_url)
+                await client.ping()
+                await client.aclose()
+                return {"status": "ready"}
+            except Exception as e:  # noqa: BLE001 — любая ошибка = not ready
+                logger.error("Redis readiness check failed: %s", e)
+                return {"status": "not_ready", "error": str(e)}
+
+        return {"status": "ready"}
 
     return router
-
-
-def create_health_app(settings: Settings | None = None) -> FastAPI:
-    """Отдельное ASGI-приложение только с health-эндпоинтами.
-
-    Удобно для standalone-запуска или smoke-тестов.
-    """
-    settings = settings or Settings()
-    app = FastAPI(title="mcp-gateway-health", docs_url=None, redoc_url=None)
-    app.include_router(create_health_router(settings))
-    return app
