@@ -44,9 +44,7 @@ def test_health_check(client: TestClient) -> None:
     assert response.json() == {"status": "ok"}
 
 
-def test_readiness_check_no_redis(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_readiness_check_no_redis(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     # Мокаем настройки, чтобы redis_url был None.
     def mock_settings() -> Settings:
         settings = get_settings()
@@ -60,9 +58,7 @@ def test_readiness_check_no_redis(
     assert response.json() == {"status": "ready"}
 
 
-def test_readiness_check_with_redis_ok(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_readiness_check_with_redis_ok(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     def mock_settings() -> Settings:
         settings = get_settings()
         settings.redis_url = REDIS_URL
