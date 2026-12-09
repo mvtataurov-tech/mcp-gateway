@@ -10,6 +10,7 @@
 
 import logging
 from collections.abc import Callable
+from typing import Any
 
 from fastapi import APIRouter
 
@@ -27,7 +28,7 @@ def get_health_router(spec_ready: Callable[[], bool] | None = None) -> APIRouter
         return {"status": "ok"}
 
     @router.get("/ready")
-    async def readiness_check() -> dict[str, Any]:  # noqa: F821 — см. импорт ниже
+    async def readiness_check() -> dict[str, Any]:
         """Readiness probe: спека загружена + Redis (если настроен)."""
         if spec_ready is not None and not spec_ready():
             return {"status": "not_ready", "error": "OpenAPI-спека не загружена"}
