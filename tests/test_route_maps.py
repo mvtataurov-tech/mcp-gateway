@@ -9,7 +9,6 @@
 
 from typing import Any
 
-from fastmcp import FastMCP
 from fastmcp.server.openapi import OpenAPITool
 
 from mcp_gateway.server import create_server
