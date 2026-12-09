@@ -2,7 +2,7 @@
 
 Собирает FastMCP из OpenAPI-спеки внутренного сервиса через
 ``FastMCP.from_openapi`` (парсинг спеки, резолв $ref и генерацию схем
-dелает fastmcp — своего парсера здесь нет), регистрирует meta-tools
+делает fastmcp — своего парсера здесь нет), регистрирует meta-tools
 поверх индекса эндпоинтов и монтирует Streamable HTTP транспорт
 в ASGI-приложение (FastAPI). Путь MCP — ``/mcp``, режим stateless.
 """
@@ -10,7 +10,7 @@ dелает fastmcp — своего парсера здесь нет), реги
 import logging
 import signal
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import httpx
@@ -106,12 +106,12 @@ def _build_lifespan(
     mcp_app: StarletteWithLifespan,
     cleanup: Sequence[Callable[[], Awaitable[None]]] = (),
 ) -> Callable[[FastAPI], AsyncIterator[dict[str, Any]]]:  # type: ignore[type-arg]
-    """Лifespan родителя: пробрасывает lifespan смонтированного Starlette
+    """Lifespan родителя: пробрасывает lifespan смонтированного Starlette
     (session manager) и выполняет очистку ресурсов при остановке."""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[dict[str, Any]]:
-        async with AsyncExitStack() as stack:  # type: ignore[name-defined]
+        async with AsyncExitStack() as stack:
             await stack.enter_async_context(mcp_app.lifespan(mcp_app))
             logger.info("mcp-gateway: MCP доступен на /mcp (streamable http, stateless)")
             try:
@@ -198,7 +198,8 @@ def main() -> None:
     server = _GracefulUvicornServer(config)
 
     def _handle_signal(signum: int, _frame: Any) -> None:
-        logger.info("Получен %s — graceful shutdown (drain + закрытие клиентов)", signal.Signals(signum).name)
+        name = signal.Signals(signum).name
+        logger.info("Получен %s — graceful shutdown (drain + закрытие клиентов)", name)
         server.should_exit = True
 
     signal.signal(signal.SIGTERM, _handle_signal)
