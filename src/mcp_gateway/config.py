@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     redis_url: str | None = None
     log_level: str = "INFO"
 
-    # Лимиты шейпера ответовinvoke/invoke_operation.
+    # Лимиты шейпера ответов (invoke_operation и meta-tools).
     max_response_chars: int = 16000  # ~4000 токенов (грубо 1 токен ≈ 4 символа)
     default_list_limit: int = 20
     request_timeout: float = 30.0
