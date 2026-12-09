@@ -1,18 +1,21 @@
-"""Тесты health-эндпоинтов /health и /ready (Redis мокается)."""
+"""Тесты health-эндпоинтов /health и /ready (Redis мокается, спека — фикстура)."""
+
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from mcp_gateway.config import Settings, get_settings
 from mcp_gateway.server import create_app
+from tests.conftest import SPEC_PATH
 
 REDIS_URL = "redis://localhost:6379/0"
 
 
 @pytest.fixture(autouse=True)
 def _clean_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Settings() требует MCP_OPENAPI_SPEC_URL; сбрасываем lru_cache между тестами."""
-    monkeypatch.setenv("MCP_OPENAPI_SPEC_URL", "http://spec.internal/openapi.json")
+    """Спека берётся из локального файла фикстур; сбрасываем lru_cache."""
+    monkeypatch.setenv("MCP_OPENAPI_SPEC_PATH", str(SPEC_PATH))
     get_settings.cache_clear()
 
 
@@ -89,3 +92,23 @@ def test_readiness_check_with_redis_down(
     body = response.json()
     assert body["status"] == "not_ready"
     assert "connection refused" in body["error"]
+
+
+def test_readiness_not_ready_when_spec_broken(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Спека не загрузилась → сервер жив (meta-tools), но not ready."""
+
+    def broken_app() -> TestClient:
+        # Пересоздаём приложение с падающим загрузчиком спеки.
+        monkeypatch.setattr(
+            "mcp_gateway.server.load_spec",
+            lambda settings: (_ for _ in ()).throw(ValueError("спека сломана")),
+        )
+        return TestClient(create_app())
+
+    response = broken_app().get("/ready")
+    assert response.status_code == 200
+    body: dict[str, Any] = response.json()
+    assert body["status"] == "not_ready"
+    assert "спека" in body["error"].lower()

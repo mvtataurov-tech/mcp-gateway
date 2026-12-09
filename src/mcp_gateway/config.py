@@ -20,14 +20,22 @@ class Settings(BaseSettings):
 
     host: str = "0.0.0.0"
     port: int = 8080
-    openapi_spec_url: str
+
+    # Источник OpenAPI-спеки: локальный файл или URL (путь приоритетнее).
+    # Оба опциональны: если ни один не задан (или загрузка упала), сервер
+    # стартует только с meta-tools, а /ready отдаёт not_ready.
+    openapi_spec_url: str | None = None
+    openapi_spec_path: str | None = None
+
     redis_url: str | None = None
     log_level: str = "INFO"
+
+    # Лимиты шейпера ответовinvoke/invoke_operation.
+    max_response_chars: int = 16000  # ~4000 токенов (грубо 1 токен ≈ 4 символа)
+    default_list_limit: int = 20
+    request_timeout: float = 30.0
 
 
 @lru_cache
 def get_settings() -> Settings:
-    # openapi_spec_url — обязательное поле, приходит из окружения
-    # (MCP_OPENAPI_SPEC_URL). Статически mypy этого не видит, поэтому
-    # точечный ignore вместо default-заглушки, скрывающей опечатки в env.
-    return Settings()  # type: ignore[call-arg]
+    return Settings()

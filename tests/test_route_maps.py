@@ -1,0 +1,64 @@
+"""Тесты route maps: from_openapi отдаёт ожидаемый набор инструментов.
+
+Правила (порядок важен, первое совпадение побеждает):
+  1. ^/(internal|admin|health)/.* → EXCLUDE
+  2. DELETE/TRACE/OPTIONS        → EXCLUDE
+  3. теги agent                  → TOOL
+  4. .*                          → EXCLUDE (длинный хвост)
+"""
+
+from typing import Any
+
+from fastmcp import FastMCP
+from fastmcp.server.openapi import OpenAPITool
+
+from mcp_gateway.server import create_server
+
+# Прямые инструменты: только agent-тег + не служебный путь + не DELETE.
+EXPECTED_OPENAPI_TOOLS = {"listUsers", "searchOrders"}
+META_TOOL_NAMES = {"search_operations", "describe_operation", "invoke_operation"}
+
+
+async def _tool_names(fixture_spec: dict[str, Any]) -> set[str]:
+    mcp = create_server(spec=fixture_spec)
+    tools = await mcp.get_tools()
+    return set(tools)
+
+
+async def test_from_openapi_creates_expected_tools(fixture_spec: dict[str, Any]) -> None:
+    names = await _tool_names(fixture_spec)
+    assert EXPECTED_OPENAPI_TOOLS <= names
+    # Meta-tools зарегистрированы поверх сервера из from_openapi.
+    assert META_TOOL_NAMES <= names
+
+
+async def test_openapi_tools_are_fastmcp_openapi_tools(
+    fixture_spec: dict[str, Any],
+) -> None:
+    """Инструменты созданы fastmcp (OpenAPITool), а не нашим кодом."""
+    mcp = create_server(spec=fixture_spec)
+    tools = await mcp.get_tools()
+    for name in EXPECTED_OPENAPI_TOOLS:
+        assert isinstance(tools[name], OpenAPITool)
+
+
+async def test_service_paths_excluded(fixture_spec: dict[str, Any]) -> None:
+    """Правило 1: /internal, /admin, /health исключены (даже с тегом agent)."""
+    names = await _tool_names(fixture_spec)
+    assert "getMetrics" not in names  # /internal/metrics
+    assert "rebuildIndex" not in names  # /admin/rebuild-index, НО с тегом agent
+    assert "healthCheck" not in names  # /health
+
+
+async def test_delete_excluded_even_with_agent_tag(fixture_spec: dict[str, Any]) -> None:
+    """Правило 2: deleteUser имеет тег agent, но DELETE → исключён."""
+    names = await _tool_names(fixture_spec)
+    assert "deleteUser" not in names
+
+
+async def test_long_tail_catchall_excluded(fixture_spec: dict[str, Any]) -> None:
+    """Правило 4: публичные эндпоинты без тега agent — только через meta-tools."""
+    names = await _tool_names(fixture_spec)
+    assert "createUser" not in names
+    assert "getUser" not in names
+    assert "getReportSummary" not in names

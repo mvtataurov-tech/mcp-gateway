@@ -4,11 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-gateway"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP-сервер для интеграции внутренних микросервисов с LLM-агентами"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    # OpenAPI-интеграция (from_openapi / RouteMap / MCPType) живёт в standalone-
+    # пакете fastmcp, а НЕ в официальном SDK mcp.server.fastmcp (там её нет ни
+    # в 1.x, ни в 2.x). Пинним 2.x до миграции на новый API.
+    "fastmcp>=2.12,<3",
     # mcp 2.x переименовал FastMCP -> MCPServer (mcp.server.mcpserver) и
     # сломал старый импорт; пинним v1 до плановой миграции на новый API.
     "mcp>=1.0,<2",
@@ -17,6 +21,7 @@ dependencies = [
     "httpx>=0.27.0",
     "pydantic-settings>=2.6.0",
     "redis>=5.2.0",
+    "pyyaml>=6.0.2",
 ]
 
 # Dev-зависимости как PEP 735 dependency-group: uv sync / uv run

@@ -1,0 +1,249 @@
+# Тестовая спека внутренних сервисов для mcp-gateway.
+# Покрывает все правила route maps:
+#   /users, /orders/search      — публичные пути (agent-тег → TOOL)
+#   deleteUser                  — agent-тег, но DELETE → исключён правилом методов
+#   rebuildIndex                — agent-тег, но /admin → исключён правилом путей
+#   createUser/getUser          — без тега agent → длинный хвост (EXCLUDE)
+#   getReportSummary            — вообще без тегов → длинный хвост
+#   getMetrics/healthCheck      — служебные пути
+openapi: 3.0.3
+info:
+  title: Internal Gateway API
+  version: "1.2.0"
+servers:
+  - url: https://api.internal.example
+x-internal-owner: platform-team
+tags:
+  - name: agent
+    description: Эндпоинты, разрешённые для прямых MCP-инструментов
+paths:
+  /users:
+    get:
+      operationId: listUsers
+      tags: [agent]
+      summary: Список пользователей
+      x-audit: true
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/User"
+    post:
+      operationId: createUser
+      tags: [users]
+      summary: Создать пользователя
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UserCreate"
+      responses:
+        "201":
+          description: Created
+  /users/{userId}:
+    get:
+      operationId: getUser
+      tags: [users]
+      summary: Пользователь по идентификатору
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+    delete:
+      operationId: deleteUser
+      tags: [agent, users]
+      summary: Удалить пользователя
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: No Content
+  /orders/search:
+    get:
+      operationId: searchOrders
+      tags: [agent, orders]
+      summary: Поиск заказов
+      description: >-
+        Поиск заказов с комбинированными фильтрами. Метод принимает произвольную
+        комбинацию параметров статуса, периода создания и суммы заказа.
+        Результаты сортируются по дате изменения (от новых к старым) и
+        пагинируются через курсор. Метод предназначен для агентных сценариев:
+        агент может вызывать его повторно, сужая фильтры, пока не найдёт нужную
+        выборку. Обратите внимание, что параметр status принимает значения из
+        фиксированного перечня; при передаче неизвестного значения сервис вернёт
+        422 с описанием допустимых вариантов. Поле minAmount сравнивается с
+        итоговой суммой заказа с учётом скидок, но без учёта налогов. Для
+        точечного просмотра одного заказа используйте отдельный эндпоинт,
+        а не этот метод: поиск оптимизирован под выборки, а не под единичные
+        обращения. В случае частичной деградации поискового индекса метод
+        может вернуть устаревшие данные — см. заголовок X-Index-Lag в ответе.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - status_01
+              - status_02
+              - status_03
+              - status_04
+              - status_05
+              - status_06
+              - status_07
+              - status_08
+              - status_09
+              - status_10
+              - status_11
+              - status_12
+              - status_13
+              - status_14
+              - status_15
+              - status_16
+              - status_17
+              - status_18
+              - status_19
+              - status_20
+              - status_21
+              - status_22
+              - status_23
+              - status_24
+              - status_25
+              - status_26
+              - status_27
+              - status_28
+              - status_29
+              - status_30
+              - status_31
+              - status_32
+              - status_33
+              - status_34
+              - status_35
+              - status_36
+              - status_37
+              - status_38
+              - status_39
+              - status_40
+              - status_41
+              - status_42
+              - status_43
+              - status_44
+              - status_45
+              - status_46
+              - status_47
+              - status_48
+              - status_49
+              - status_50
+              - status_51
+              - status_52
+              - status_53
+              - status_54
+              - status_55
+              - status_56
+              - status_57
+              - status_58
+              - status_59
+              - status_60
+        - name: minAmount
+          in: query
+          required: false
+          schema:
+            type: number
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Order"
+  /reports/summary:
+    get:
+      operationId: getReportSummary
+      summary: Длинный хвост — сводка отчётов, без тега agent
+      responses:
+        "200":
+          description: OK
+  /internal/metrics:
+    get:
+      operationId: getMetrics
+      tags: [ops]
+      summary: Метрики сервиса
+      responses:
+        "200":
+          description: OK
+  /admin/rebuild-index:
+    post:
+      operationId: rebuildIndex
+      tags: [agent]
+      summary: Перестроить поисковый индекс (админка)
+      responses:
+        "202":
+          description: Accepted
+  /health:
+    get:
+      operationId: healthCheck
+      summary: Health-check бэкенда
+      responses:
+        "200":
+          description: OK
+components:
+  schemas:
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        email:
+          type: string
+      required:
+        - id
+    UserCreate:
+      type: object
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+      required:
+        - name
+        - email
+    Order:
+      type: object
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+        amount:
+          type: number
+      required:
+        - id
