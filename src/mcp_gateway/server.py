@@ -151,8 +151,11 @@ def create_app(
         server = create_server(spec=spec, client=client, settings=settings)
 
     # Streamable HTTP транспорт MCP (не stdio). Stateless — несколько реплик
-    # в K8s без sticky-сессий. Lifespan смонтированного приложения Starlette
-    # не пробрасывает вверх сам — передаём его явно через _build_lifespan.
+    # в K8s без sticky-сессий. Внутри mcp_app роут уже "/mcp"
+    # (streamable_http_path), поэтому mount("/mcp", ...) дал бы рабочий URL
+    # /mcp/mcp: Starlette срезает префикс mount'а, и клиент на /mcp получал 404
+    # → McpError("Session terminated"). Монтируем в корень, а /health и /ready
+    # регистрируем ДО mount'а (Starlette матчит роуты по порядку вставки).
     mcp_app = create_streamable_http_app(
         server=server,
         streamable_http_path="/mcp",
@@ -164,10 +167,8 @@ def create_app(
         description="MCP Streamable HTTP Gateway",
         lifespan=_build_lifespan(mcp_app, cleanup),  # type: ignore[arg-type]
     )
-    app.mount("/mcp", mcp_app)
-
-    # Health check эндпоинты: /health и /ready.
     app.include_router(get_health_router(spec_ready=lambda: spec is not None))
+    app.mount("/", mcp_app)
     return app
 
 
