@@ -29,11 +29,7 @@ def _clean(node: Any) -> Any:
             # x-* расширения (x-internal-owner, x-audit, ...) — мусор для LLM.
             if isinstance(key, str) and key.startswith("x-"):
                 continue
-            if (
-                key == "description"
-                and isinstance(value, str)
-                and len(value) > MAX_DESCRIPTION_LEN
-            ):
+            if key == "description" and isinstance(value, str) and len(value) > MAX_DESCRIPTION_LEN:
                 result[key] = value[:MAX_DESCRIPTION_LEN].rstrip() + _TRUNCATION_MARKER
             elif key == "enum" and isinstance(value, list) and len(value) > MAX_ENUM_VALUES:
                 # enum остаётся валидным списком значений — просто короче.

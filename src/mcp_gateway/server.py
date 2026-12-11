@@ -36,7 +36,8 @@ ROUTE_MAPS: list[RouteMap] = [
     # 2. Деструктивные/служебные методы. TRACE нет в Literal HttpMethod
     #    fastmcp, но dataclass его не валидирует — runtime ок.
     RouteMap(
-        methods=["DELETE", "TRACE", "OPTIONS"], mcp_type=MCPType.EXCLUDE  # type: ignore[list-item]
+        methods=["DELETE", "TRACE", "OPTIONS"],
+        mcp_type=MCPType.EXCLUDE,  # type: ignore[list-item]
     ),
     # 3. Белый список: прямыми инструментами становятся только теги agent.
     RouteMap(tags={"agent"}, mcp_type=MCPType.TOOL),

@@ -24,9 +24,7 @@ def _make_tools(
         requests.append(request)
         return handler(request)
 
-    client = httpx.AsyncClient(
-        transport=httpx.MockTransport(recording), base_url=BASE_URL
-    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(recording), base_url=BASE_URL)
     mcp = FastMCP("meta-test")
     tools = register_meta_tools(mcp, operations=build_index(fixture_spec), client=client)
     return tools, requests
@@ -66,9 +64,7 @@ async def test_search_ranks_and_limits(
     assert {"operation_id", "method", "path", "summary", "tags"} <= set(first)
 
 
-async def test_search_service_filter(
-    fixture_spec: dict[str, Any], users_handler: Handler
-) -> None:
+async def test_search_service_filter(fixture_spec: dict[str, Any], users_handler: Handler) -> None:
     tools, _ = _make_tools(fixture_spec, users_handler)
     results = await tools.search("order", service="orders")
     assert results, "searchOrders должен найтись по сервису orders"
@@ -76,9 +72,7 @@ async def test_search_service_filter(
         assert "orders" in r["tags"] or r["path"].startswith("/orders")
 
 
-async def test_search_no_match(
-    fixture_spec: dict[str, Any], users_handler: Handler
-) -> None:
+async def test_search_no_match(fixture_spec: dict[str, Any], users_handler: Handler) -> None:
     tools, _ = _make_tools(fixture_spec, users_handler)
     assert await tools.search("zzz-ничего-такого") == []
 
@@ -86,9 +80,7 @@ async def test_search_no_match(
 # --- describe_operation --------------------------------------------------
 
 
-async def test_describe_get_user(
-    fixture_spec: dict[str, Any], users_handler: Handler
-) -> None:
+async def test_describe_get_user(fixture_spec: dict[str, Any], users_handler: Handler) -> None:
     tools, _ = _make_tools(fixture_spec, users_handler)
     described = await tools.describe("getUser")
     assert described["method"] == "GET"
@@ -150,9 +142,7 @@ async def test_invoke_missing_path_params(
     assert requests == []  # до сети не дошли
 
 
-async def test_invoke_422_readable(
-    fixture_spec: dict[str, Any], users_handler: Handler
-) -> None:
+async def test_invoke_422_readable(fixture_spec: dict[str, Any], users_handler: Handler) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             422,
@@ -168,18 +158,14 @@ async def test_invoke_422_readable(
     assert "Пример корректного вызова" in result["hint"]
 
 
-async def test_invoke_401_readable(
-    fixture_spec: dict[str, Any], users_handler: Handler
-) -> None:
+async def test_invoke_401_readable(fixture_spec: dict[str, Any], users_handler: Handler) -> None:
     tools, _ = _make_tools(fixture_spec, lambda r: httpx.Response(401))
     result = await tools.invoke("listUsers", {})
     assert result["error"] == "unauthorized"
     assert "токен" in result["message"].lower()
 
 
-async def test_invoke_5xx_retry_after(
-    fixture_spec: dict[str, Any], users_handler: Handler
-) -> None:
+async def test_invoke_5xx_retry_after(fixture_spec: dict[str, Any], users_handler: Handler) -> None:
     tools, _ = _make_tools(
         fixture_spec,
         lambda r: httpx.Response(503, headers={"Retry-After": "60"}),

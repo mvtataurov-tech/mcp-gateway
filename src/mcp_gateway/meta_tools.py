@@ -34,9 +34,7 @@ class MetaTools:
     invoke: Callable[..., Awaitable[dict[str, Any]]]
 
 
-def _find_operation(
-    operations: list[OperationInfo], operation_id: str
-) -> OperationInfo | None:
+def _find_operation(operations: list[OperationInfo], operation_id: str) -> OperationInfo | None:
     for op in operations:
         if op.operation_id == operation_id:
             return op
@@ -194,9 +192,7 @@ def register_meta_tools(
         missing = [
             name
             for name, p in param_by_name.items()
-            if p.get("in") == "path"
-            and bool(p.get("required", True))
-            and name not in arguments
+            if p.get("in") == "path" and bool(p.get("required", True)) and name not in arguments
         ]
         if missing:
             return {
