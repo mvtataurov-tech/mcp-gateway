@@ -52,7 +52,7 @@ wait_for "http://localhost:$ORDERS_PORT/health" "orders"
 wait_for "http://localhost:$CUSTOMERS_PORT/health" "customers"
 
 log "3/4 gateway :$GATEWAY_PORT (auth + token exchange на dev IdP)"
-MCP_HOST=127.0.0. \
+MCP_HOST=127.0.0.1 \
 MCP_PORT="$GATEWAY_PORT" \
 MCP_AUTH_ENABLED=true \
 MCP_OIDC_ISSUER_URL="http://localhost:$IDP_PORT" \
