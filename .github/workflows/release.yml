@@ -1,0 +1,67 @@
+name: Release
+
+# Тег v* → тесты → buildx build+push в ghcr → (опционально) деплой в K8s.
+# Деплой включается, когда заданы secrets KUBE_CONFIG / K8S_NAMESPACE;
+# без них workflow останавливается на сборке образа.
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_REPO: mvtataurov-tech/mcp-gateway
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+      - run: uv python install 3.11
+      - name: Lint + tests (junit)
+        run: bash scripts/test.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: junit
+          path: reports/junit.xml
+
+  build-push:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build & push (tag = версия из git)
+        run: bash scripts/build.sh --push --latest
+        env:
+          TAG: ${{ refs.tags and '' || '' }}${GITHUB_REF_NAME#v}
+
+  deploy:
+    needs: build-push
+    if: ${{ vars.K8S_DEPLOY_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: kubeconfig из secret
+        run: |
+          mkdir -p "$HOME/.kube"
+          echo "$KUBE_CONFIG" | base64 -d > "$HOME/.kube/config"
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+      - name: Deploy (apply + set image + rollout status + smoke)
+        run: bash scripts/deploy.sh
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_REPO }}:${GITHUB_REF_NAME#v}
+          K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE }}
+          MCP_TOKEN_EXCHANGE_CLIENT_SECRET: ${{ secrets.MCP_TOKEN_EXCHANGE_CLIENT_SECRET }}

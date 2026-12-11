@@ -22,19 +22,13 @@ MCP-сервер для интеграции внутренних микросе
 
 ## Требования
 
-- Python 3.11+
-- `uv` для управления зависимостями
-- Docker (для контейнерной сборки)
+- Python 3.11+, `uv`, Docker; для деплоя — `kubectl` + доступ к кластеру.
 
 ## Установка и запуск
 
 ```bash
-# 1. Установка зависимостей (создаст .venv, поставит проект + dev-группу)
-make install
-
-# 2. Локальный запуск (нужен источник спеки: файл или URL)
-export MCP_OPENAPI_SPEC_PATH=./openapi.yaml   # или MCP_OPENAPI_SPEC_URL=...
-make dev
+make install   # uv sync (проект + dev-группа)
+make dev       # локальный запуск (нужен источник спеки)
 ```
 
 ### Эндпоинты
@@ -44,6 +38,56 @@ make dev
 | `/mcp` | Streamable HTTP транспорт MCP (stateless, Bearer-защита) |
 | `GET /health` | Liveness probe |
 | `GET /ready` | Readiness probe (спека загружена + Redis, если настроен) |
+
+## Скрипты: тесты, сборка, деплой
+
+Все скрипты в `scripts/`, вызываются через `bash` (файлы без exec-бита).
+Makefile делегирует на них — CI и локальный запуск идут одним путём.
+
+### Тесты — `scripts/test.sh`
+
+```bash
+bash scripts/test.sh              # lint (ruff check/format + mypy) + pytest, junit → reports/junit.xml
+bash scripts/test.sh --lint-only  # только линтеры
+bash scripts/test.sh --no-lint    # только pytest
+bash scripts/test.sh -k auth      # аргументы прокидываются в pytest
+```
+
+### Сборка — `scripts/build.sh`
+
+```bash
+bash scripts/build.sh             # тег = version+git sha (0.3.0+g1a2b3c4), --load в daemon
+bash scripts/build.sh --push      # + push в реестр (BuildKit cache-from)
+bash scripts/build.sh --latest    # + тег :latest
+TAG=v1.2.3 REGISTRY=ghcr.io IMAGE_REPO=mvtataurov-tech/mcp-gateway bash scripts/build.sh --push
+```
+
+### Деплой — `scripts/deploy.sh` (+ манифесты `deploy/k8s/`)
+
+```bash
+bash scripts/deploy.sh                              # image = version+git sha текущего checkout'а
+IMAGE=ghcr.io/mvtataurov-tech/mcp-gateway:v0.3.0 bash scripts/deploy.sh
+SMOKE_URL=https://mcp.internal bash scripts/deploy.sh   # smoke по внешнему URL
+```
+
+Порядок шагов: namespace (idempotent) → `kubectl apply` манифестов `0*.yaml`
+→ Secret из env (если задан `MCP_TOKEN_EXCHANGE_CLIENT_SECRET`) →
+`set image` → `rollout status` → smoke-check `/health` и `/ready`.
+
+| Манифест | Роль |
+| --- | --- |
+| `01-configmap.yaml` | Не-секретные env (auth, Redis, лимиты) — плейсхолдеры под окружение |
+| `02-services-configmap.yaml` | `services.yaml` per-service политик → `/etc/mcp-gateway/services.yaml` |
+| `03-deployment.yaml` | 2 реплики, probes, non-root, readOnlyRootFilesystem, rolling update без недоступности |
+| `04-service.yaml` | ClusterIP :80 → :8080 |
+| `secret.example.yaml` | Образец; **не** применяется — создаёт deploy.sh из env |
+
+### CI/CD
+
+- `ci.yml` — push в main + PR: lint, тесты (junit-артефакт), docker build.
+- `release.yml` — тег `v*`: тесты → buildx push в ghcr (`TAG=${GITHUB_REF_NAME#v}`)
+  → деплой, если включён repo variable `K8S_DEPLOY_ENABLED=true`
+  (нужны secrets `KUBE_CONFIG`, `MCP_TOKEN_EXCHANGE_CLIENT_SECRET`).
 
 ### Авторизация (неделя 2)
 
@@ -127,23 +171,14 @@ services:
 ### Команды Makefile
 
 ```bash
-make install       # установка зависимостей (uv sync)
+make install       # uv sync
 make dev           # локальный запуск сервера
-make test          # запуск pytest
-make lint          # ruff check + ruff format --check + mypy strict
-make docker-build  # сборка Docker-образа
-make docker-run    # запуск контейнера на порту 8080
-```
-
-### Docker
-
-```bash
-make docker-build
-docker run --rm -p 8080:8080 \
-  -e MCP_OPENAPI_SPEC_URL=http://spec.internal/openapi.json \
-  mcp-gateway:latest
-
-curl http://localhost:8080/health  # {"status":"ok"}
+make test          # pytest + junit (scripts/test.sh --no-lint)
+make lint          # ruff + mypy (scripts/test.sh --lint-only)
+make check         # полный прогон: lint + test (как в CI)
+make docker-build  # scripts/build.sh (TAG/REGISTRY/IMAGE_REPO — env)
+make deploy        # scripts/deploy.sh
+make docker-run    # контейнер на порту 8080
 ```
 
 ## Структура проекта
@@ -152,9 +187,7 @@ curl http://localhost:8080/health  # {"status":"ok"}
 .
 ├── src/
 │   └── mcp_gateway/
-│       ├── __init__.py
-│       ├── server.py          # корень: auth + meta/curated tools + mount, /mcp,
-│       │                      # graceful shutdown (SIGTERM)
+│       ├── server.py          # корень: auth + meta/curated tools + mount, /mcp
 │       ├── config.py          # настройки через pydantic-settings (factory)
 │       ├── spec_loader.py     # загрузка спеки из файла/URL (yaml/json)
 │       ├── preprocess.py      # гигиена контекста: description/enum/x-*
@@ -169,27 +202,23 @@ curl http://localhost:8080/health  # {"status":"ok"}
 │       ├── ratelimit.py       # distributed fixed-window rate limit  [н.2]
 │       ├── resilience.py      # circuit breaker + retry backoff      [н.2]
 │       ├── service_policy.py  # per-service audience/scopes policy   [н.2]
-│       ├── downstream.py      # httpx-клиент сервиса: Bearer от имени
-│       │                      # пользователя, scopes по методу        [н.2]
+│       ├── downstream.py      # httpx-клиент: Bearer от имени пользователя [н.2]
 │       └── services_server.py # per-service from_openapi + mount     [н.2]
-├── tests/
-│   ├── fixtures/gateway_spec.yaml
-│   ├── conftest.py            # спека + эфемерная RSA-пара для JWT-тестов
-│   ├── test_route_maps.py / test_meta_tools.py / test_shaping.py
-│   ├── test_preprocess.py / test_health.py / test_server.py
-│   ├── test_mcp_endpoint.py
-│   ├── test_auth.py               # [н.2] JWKS-валидация
-│   ├── test_token_exchange.py     # [н.2] RFC 8693 + кэш
-│   ├── test_ratelimit.py          # [н.2]
-│   ├── test_resilience.py         # [н.2]
-│   ├── test_service_policy.py     # [н.2]
-│   ├── test_downstream.py         # [н.2] Bearer от имени пользователя
-│   └── test_gateway_composition.py# [н.2] mount-композиция
+├── scripts/
+│   ├── common.sh              # хелперы: лог/die, версия, image ref
+│   ├── test.sh                # lint + pytest + junit
+│   ├── build.sh               # docker buildx (теги, --push/--latest)
+│   └── deploy.sh              # kubectl apply + secret + rollout + smoke
+├── deploy/
+│   └── k8s/                   # configmap'ы, deployment, service, secret.example
+├── tests/                     # unit-тесты (неделя 1 + неделя 2)
 ├── docs/
 │   └── week2-report.md        # аудит FastMCP API + архитектура + tech debt
+├── .github/workflows/
+│   ├── ci.yml                 # lint + tests + docker build (push/PR)
+│   └── release.yml            # тег v* → push в ghcr → деплой
 ├── .env.example               # плейсхолдеры конфигурации (без секретов)
 ├── Dockerfile                 # multi-stage, non-root, HEALTHCHECK
 ├── pyproject.toml             # зависимости + конфиги ruff/black/mypy
-├── .pre-commit-config.yaml    # ruff, mypy, detect-secrets
-└── Makefile                   # dev / test / lint / docker-*
+└── Makefile                   # делегирует на scripts/
 ```
