@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Отчёты (junit и пр. — артефакты CI, не код)
+reports/
+
+# Секреты/локальная конфигурация (.env.example — единственный в git)
+.env
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
