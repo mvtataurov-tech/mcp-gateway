@@ -1,0 +1,103 @@
+"""Per-service MCP-серверы из OpenAPI + композиция через mount.
+
+Каждый сервис — отдельный ``FastMCP.from_openapi`` со своим httpx-клиентом
+(auth-hook с audience/scopes этого сервиса) и монтируется в корневой сервер:
+``root.mount("/<name>", service_mcp)``. Транспорт, регистрация инструментов,
+парсинг спеки и route maps — заслуга fastmcp; кастомны только политики токенов.
+"""
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastmcp import FastMCP
+
+from .downstream import make_service_client
+from .preprocess import preprocess_spec
+from .resilience import CircuitBreaker
+from .route_maps import BASE_ROUTE_MAPS
+from .service_policy import ServicePolicy
+from .spec_loader import parse_spec
+from .token_exchange import TokenExchangeClient
+
+logger = logging.getLogger(__name__)
+
+
+def load_policy_spec(policy: ServicePolicy) -> dict[str, Any] | None:
+    """Спека сервиса из spec_path (приоритет) или spec_url; None при сбое.
+
+    Сломанная спека одного сервиса не роняет gateway — только логируется,
+    сервис пропускается (тот же принцип, что у legacy-пути в server.py).
+    """
+    try:
+        if policy.spec_path:
+            raw = Path(policy.spec_path).read_text(encoding="utf-8")
+            source = policy.spec_path
+        elif policy.spec_url:
+            response = httpx.get(policy.spec_url, timeout=policy.timeout)
+            response.raise_for_status()
+            raw = response.text
+            source = policy.spec_url
+        else:
+            logger.warning("Сервис %r: не задан ни spec_path, ни spec_url", policy.name)
+            return None
+        spec = parse_spec(raw, name=source)
+        logger.info("Спека сервиса %r загружена из %s", policy.name, source)
+        return spec
+    except Exception as exc:  # noqa: BLE001 — сбой загрузки ≠ падение gateway
+        logger.warning("Спека сервиса %r не загружена: %s", policy.name, exc)
+        return None
+
+
+def create_service_server(
+    policy: ServicePolicy,
+    *,
+    spec: dict[str, Any],
+    token_exchange: TokenExchangeClient | None = None,
+    rate_limiter: Any | None = None,
+) -> FastMCP:
+    """FastMCP-сервер одного сервиса: from_openapi + per-service auth-hook."""
+    breaker = CircuitBreaker(
+        name=policy.name,
+        failure_threshold=policy.cb_failure_threshold,
+        recovery_timeout=policy.cb_recovery_seconds,
+    )
+    client = make_service_client(policy, token_exchange, rate_limiter=rate_limiter, breaker=breaker)
+    return FastMCP.from_openapi(
+        openapi_spec=preprocess_spec(spec),
+        client=client,
+        name=f"{policy.name}-svc",
+        route_maps=BASE_ROUTE_MAPS,
+    )
+
+
+def mount_services(
+    root: FastMCP,
+    policies: list[ServicePolicy],
+    *,
+    token_exchange: TokenExchangeClient | None = None,
+    rate_limiter: Any | None = None,
+    specs: dict[str, dict[str, Any]] | None = None,
+) -> list[FastMCP]:
+    """Строит per-service серверы и монтирует их в root по ``/<name>``.
+
+    ``specs`` — переопределение спецификаций (тесты); иначе грузятся из политик.
+    Возвращает список смонтированных серверов (для отладки/тестов).
+    """
+    mounted: list[FastMCP] = []
+    for policy in policies:
+        spec = (specs or {}).get(policy.name) or load_policy_spec(policy)
+        if spec is None:
+            logger.warning("Сервис %r пропущен: спека недоступна", policy.name)
+            continue
+        service_mcp = create_service_server(
+            policy,
+            spec=spec,
+            token_exchange=token_exchange,
+            rate_limiter=rate_limiter,
+        )
+        root.mount(f"/{policy.name}", service_mcp)
+        mounted.append(service_mcp)
+        logger.info("Сервис %r смонтирован на /%s", policy.name, policy.name)
+    return mounted
