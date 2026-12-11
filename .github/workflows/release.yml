@@ -1,8 +1,8 @@
 name: Release
 
 # Тег v* → тесты → buildx build+push в ghcr → (опционально) деплой в K8s.
-# Деплой включается, когда заданы secrets KUBE_CONFIG / K8S_NAMESPACE;
-# без них workflow останавливается на сборке образа.
+# Деплой включается repo variable K8S_DEPLOY_ENABLED=true; без него workflow
+# останавливается на сборке образа.
 on:
   push:
     tags: ["v*"]
@@ -41,10 +41,10 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build & push (tag = версия из git)
-        run: bash scripts/build.sh --push --latest
-        env:
-          TAG: ${{ refs.tags and '' || '' }}${GITHUB_REF_NAME#v}
+      - name: Build & push (tag = версия из git, без префикса v)
+        # ${GITHUB_REF_NAME#v} — shell-подстановка, поэтому внутри run,
+        # а не в env-блоке (там её не раскроют).
+        run: TAG="${GITHUB_REF_NAME#v}" bash scripts/build.sh --push --latest
 
   deploy:
     needs: build-push
@@ -60,8 +60,11 @@ jobs:
         env:
           KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
       - name: Deploy (apply + set image + rollout status + smoke)
-        run: bash scripts/deploy.sh
+        run: |
+          IMAGE="${REGISTRY}/${IMAGE_REPO}:${GITHUB_REF_NAME#v}" \
+          bash scripts/deploy.sh
         env:
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_REPO }}:${GITHUB_REF_NAME#v}
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_REPO: ${{ env.IMAGE_REPO }}
           K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE }}
           MCP_TOKEN_EXCHANGE_CLIENT_SECRET: ${{ secrets.MCP_TOKEN_EXCHANGE_CLIENT_SECRET }}
