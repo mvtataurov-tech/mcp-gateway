@@ -1,0 +1,68 @@
+"""RateLimiter: memory и Redis (FakeRedis) ветки fixed-window."""
+
+from typing import Any
+
+from mcp_gateway.ratelimit import RateLimiter
+
+
+class FakeRedis:
+    """Мини-заглушка redis.asyncio: incr/expire/ttl."""
+
+    def __init__(self) -> None:
+        self.counters: dict[str, int] = {}
+        self.ttls: dict[str, int] = {}
+
+    async def incr(self, key: str) -> int:
+        self.counters[key] = self.counters.get(key, 0) + 1
+        return self.counters[key]
+
+    async def expire(self, key: str, seconds: int) -> None:
+        self.ttls[key] = seconds
+
+    async def ttl(self, key: str) -> int:
+        return self.ttls.get(key, -1)
+
+
+async def test_memory_limit_blocks_after_threshold() -> None:
+    limiter = RateLimiter(limit=3, window_seconds=60.0)
+    results = [await limiter.check("agent-1") for _ in range(4)]
+
+    assert [r.allowed for r in results] == [True, True, True, False]
+    assert results[0].remaining == 2
+    assert results[-1].retry_after > 0
+
+
+async def test_memory_window_resets() -> None:
+    limiter = RateLimiter(limit=1, window_seconds=0.05)
+    first = await limiter.check("agent-1")
+    second = await limiter.check("agent-1")
+    assert (first.allowed, second.allowed) == (True, False)
+
+    import asyncio
+
+    await asyncio.sleep(0.06)
+    third = await limiter.check("agent-1")
+    assert third.allowed is True
+
+
+async def test_redis_branch_uses_windowed_key() -> None:
+    fake: Any = FakeRedis()
+    limiter = RateLimiter(limit=2, window_seconds=60.0, redis=fake)
+
+    first = await limiter.check("agent-9")
+    second = await limiter.check("agent-9")
+    third = await limiter.check("agent-9")
+
+    assert (first.allowed, second.allowed, third.allowed) == (True, True, False)
+    # Ключ содержит номер окна и subject; expire выставлен на первый инкремент.
+    keys = list(fake.counters.keys())
+    assert len(keys) == 1
+    assert keys[0].startswith("mcp-gw:rl:") and keys[0].endswith(":agent-9")
+    assert fake.ttls[keys[0]] == 61
+
+
+async def test_different_subjects_independent() -> None:
+    limiter = RateLimiter(limit=1, window_seconds=60.0)
+    assert (await limiter.check("a")).allowed is True
+    assert (await limiter.check("b")).allowed is True
+    assert (await limiter.check("a")).allowed is False
