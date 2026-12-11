@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+import pytest
 
 from mcp_gateway import downstream
 from mcp_gateway.downstream import RateLimitedError, make_service_client
@@ -46,39 +47,41 @@ def _policy() -> ServicePolicy:
     )
 
 
-def _capture_client(exchange: StubExchange, monkeypatch, **kwargs: Any) -> tuple[httpx.AsyncClient, list[httpx.Request]]:
-    captured: list[httpx.Request] = []
+def _mock_client(
+    exchange: StubExchange,
+    monkeypatch: pytest.MonkeyPatch,
+    captured: list[httpx.Request],
+    **client_kwargs: Any,
+) -> httpx.AsyncClient:
+    """Клиент с MockTransport; auth-hook не трогаем (он и тестируется)."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
         return httpx.Response(200, json={"ok": True})
 
     monkeypatch.setattr(downstream, "_current_access_token", lambda: FakeAccess())
-    client = make_service_client(
-        _policy(), exchange, rate_limiter=kwargs.get("rate_limiter"), http_client=None
-    ) if False else make_service_client(_policy(), exchange, **{
-        k: v for k, v in kwargs.items() if k != "http_client"
-    })
-    # Подменяем транспорт Mock-ом, не трогая auth-hook.
+    client = make_service_client(_policy(), exchange, **client_kwargs)
     client._transport = httpx.MockTransport(handler)  # type: ignore[attr-defined]
-    return client, captured
+    return client
 
 
 async def test_get_uses_read_scopes_and_user_token(monkeypatch) -> None:
     exchange = StubExchange()
-    client, captured = _capture_client(exchange, monkeypatch)
+    captured: list[httpx.Request] = []
+    client = _mock_client(exchange, monkeypatch, captured)
     await client.get("/orders/1")
 
     assert captured[0].headers["Authorization"] == "Bearer svc-token"
     subject, audience, scopes = exchange.calls[0]
-    assert subject == "user-token"          # от имени пользователя, не общий токен
-    assert audience == "orders-api"         # правильная audience сервиса
-    assert scopes == ("orders.read",)       # GET → read scopes
+    assert subject == "user-token"  # от имени пользователя, не общий токен
+    assert audience == "orders-api"  # правильная audience сервиса
+    assert scopes == ("orders.read",)  # GET → read scopes
 
 
 async def test_post_uses_write_scopes(monkeypatch) -> None:
     exchange = StubExchange()
-    client, captured = _capture_client(exchange, monkeypatch)
+    captured: list[httpx.Request] = []
+    client = _mock_client(exchange, monkeypatch, captured)
     await client.post("/orders", json={})
 
     _, _, scopes = exchange.calls[0]
@@ -86,6 +89,7 @@ async def test_post_uses_write_scopes(monkeypatch) -> None:
 
 
 async def test_passthrough_without_auth_context(monkeypatch) -> None:
+    """Вне MCP-контекста (dev-mode) запрос идёт без Authorization."""
     exchange = StubExchange()
     captured: list[httpx.Request] = []
 
@@ -98,6 +102,7 @@ async def test_passthrough_without_auth_context(monkeypatch) -> None:
     client._transport = httpx.MockTransport(handler)  # type: ignore[attr-defined]
     await client.get("/orders/1")
 
+    assert len(captured) == 1
     assert "Authorization" not in captured[0].headers
     assert exchange.calls == []
 
@@ -105,8 +110,9 @@ async def test_passthrough_without_auth_context(monkeypatch) -> None:
 async def test_rate_limit_blocks_second_call(monkeypatch) -> None:
     exchange = StubExchange()
     limiter = RateLimiter(limit=1, window_seconds=60.0)
-    client, _ = _capture_client(exchange, monkeypatch, rate_limiter=limiter)
+    captured: list[httpx.Request] = []
+    client = _mock_client(exchange, monkeypatch, captured, rate_limiter=limiter)
 
     await client.get("/orders/1")
-    with __import__("pytest").raises(RateLimitedError):
+    with pytest.raises(RateLimitedError):
         await client.get("/orders/2")

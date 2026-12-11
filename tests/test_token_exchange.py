@@ -41,10 +41,21 @@ def _idp_client(handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
+def _client(handler, cache: StubCache | None = None, **kwargs: Any) -> TokenExchangeClient:
+    return TokenExchangeClient(
+        token_url="https://idp.test/token",
+        client_id="gw-client",
+        client_secret="test-only-secret",  # фикстура, не секрет
+        http_client=_idp_client(handler),
+        cache=cache,
+        **kwargs,
+    )
+
+
 @pytest.fixture
 def idp_handler():
     """IdP, который считает число обменных запросов."""
-    state = {"calls": 0, "requests": []}
+    state: dict[str, Any] = {"calls": 0, "requests": []}
 
     def handler(request: httpx.Request) -> httpx.Response:
         state["calls"] += 1
@@ -59,13 +70,7 @@ def idp_handler():
 
 async def test_exchange_request_fields(idp_handler) -> None:
     state, handler = idp_handler
-    client = TokenExchangeClient(
-        token_url="https://idp.test/token",
-        client_id="gw-client",
-        client_secret="test-only-secret",
-        http_client=_idp_client(handler),
-        cache=StubCache(),
-    )
+    client = _client(handler, cache=StubCache())
     token = await client.get_service_token("user-token", "orders-api", ["orders.read"])
 
     assert token.access_token == "svc-token-1"
@@ -82,13 +87,7 @@ async def test_exchange_request_fields(idp_handler) -> None:
 async def test_cache_hit_skips_idp(idp_handler) -> None:
     state, handler = idp_handler
     cache = StubCache()
-    client = TokenExchangeClient(
-        token_url="https://idp.test/token",
-        client_id="gw-client",
-        client_secret="test-only-secret",
-        http_client=_idp_client(handler),
-        cache=cache,
-    )
+    client = _client(handler, cache=cache)
     first = await client.get_service_token("user-token", "orders-api", ["orders.read"])
     second = await client.get_service_token("user-token", "orders-api", ["orders.read"])
 
@@ -100,14 +99,7 @@ async def test_cache_hit_skips_idp(idp_handler) -> None:
 async def test_ttl_floor_and_leeway(idp_handler) -> None:
     _, handler = idp_handler
     cache = StubCache()
-    client = TokenExchangeClient(
-        token_url="https://idp.test/token",
-        client_id="gw-client",
-        client_secret="test-only-secret",
-        http_client=_idp_client(handler),
-        cache=cache,
-        leeway=30,
-    )
+    client = _client(handler, cache=cache, leeway=30)
     await client.get_service_token("user-token", "orders-api", ["orders.read"])
     # expires_in=300, leeway=30 → TTL 270.
     assert cache.last_ttl == 270
@@ -117,12 +109,7 @@ async def test_idp_error_raises_without_token_leak() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(400, json={"error": "invalid_target", "detail": "nope"})
 
-    client = TokenExchangeClient(
-        token_url="https://idp.test/token",
-        client_id="gw-client",
-        client_secret="test-only-secret",
-        http_client=_idp_client(handler),
-    )
+    client = _client(handler)
     with pytest.raises(TokenExchangeError) as exc_info:
         await client.get_service_token("user-token", "orders-api", ["orders.read"])
     assert exc_info.value.status_code == 400
@@ -132,34 +119,10 @@ async def test_idp_error_raises_without_token_leak() -> None:
 def test_cache_key_hides_subject_token() -> None:
     key = _cache_key("super-secret-subject", "orders-api", ["orders.read"])
     assert "super-secret-subject" not in key
-    # Стабильность и учёт порядка scopes.
+    # Стабильность и учёт audience.
     assert key == _cache_key("super-secret-subject", "orders-api", ["orders.read"])
     other = _cache_key("super-secret-subject", "customers-api", ["orders.read"])
     assert other != key
-
-
-def test_cached_entry_is_json_with_expiry() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"access_token": "tok", "expires_in": 120})
-
-    cache = StubCache()
-
-    async def run() -> dict[str, Any]:
-        client = TokenExchangeClient(
-            token_url="https://idp.test/token",
-            client_id="c",
-            client_secret="s",
-            http_client=_idp_client(handler),
-            cache=cache,
-        )
-        await client.get_service_token("subj", "aud", ["read"])
-        raw = next(iter(cache.data.values()))[0]
-        data: dict[str, Any] = json.loads(raw)
-        return data
-
-    import asyncio
-
-    data = asyncio.run(run()) if False else None  # noqa: F841 — pytest-asyncio ниже
 
 
 async def test_cached_entry_structure() -> None:
@@ -167,13 +130,7 @@ async def test_cached_entry_structure() -> None:
         return httpx.Response(200, json={"access_token": "tok", "expires_in": 120})
 
     cache = StubCache()
-    client = TokenExchangeClient(
-        token_url="https://idp.test/token",
-        client_id="c",
-        client_secret="s",
-        http_client=_idp_client(handler),
-        cache=cache,
-    )
+    client = _client(handler, cache=cache)
     await client.get_service_token("subj", "aud", ["read"])
     raw = next(iter(cache.data.values()))[0]
     data: dict[str, Any] = json.loads(raw)

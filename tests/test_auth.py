@@ -4,7 +4,6 @@ import time
 from typing import Any
 
 import jwt as pyjwt
-import pytest
 
 from mcp_gateway.auth import (
     GatewayAuthProvider,
@@ -61,7 +60,7 @@ async def test_wrong_issuer_rejected(jwks, make_token) -> None:
     assert await provider.verify_token(token) is None
 
 
-async def test_bad_signature_rejected(jwks, make_token, other_rsa_keypair) -> None:
+async def test_bad_signature_rejected(jwks, other_rsa_keypair) -> None:
     """Токен подписан чужим ключом, но kid совпадает — подпись не проходит."""
     provider = _provider(jwks)
     token = pyjwt.encode(
@@ -93,7 +92,8 @@ async def test_missing_kid_falls_back_to_all_keys(jwks, rsa_keypair) -> None:
     )
     verified = await provider.verify_token(token)
     assert verified is not None
-    assert verified.client_id == "user-42" or verified.claims.get("sub") == "user-42"
+    # client_id отсутствует → fallback на sub.
+    assert verified.client_id == "user-42"
 
 
 def test_extract_scopes() -> None:
@@ -103,10 +103,9 @@ def test_extract_scopes() -> None:
 
 
 def test_build_auth_provider_dev_mode(monkeypatch) -> None:
-    """Без JWKS-URL и без issuer — None (dev-mode), сервер стартует."""
+    """Без JWKS-URL — None (dev-mode), сервер стартует."""
     monkeypatch.setenv("MCP_AUTH_ENABLED", "true")
-    for var in ("MCP_OIDC_JWKS_URL", "MCP_OIDC_ISSUER_URL"):
-        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("MCP_OIDC_JWKS_URL", raising=False)
     get_settings.cache_clear()
     try:
         assert build_auth_provider(get_settings()) is None
@@ -135,8 +134,16 @@ def test_build_auth_provider_from_settings(monkeypatch) -> None:
         get_settings.cache_clear()
 
 
-def test_settings_defaults() -> None:
+def test_settings_defaults(monkeypatch) -> None:
+    for var in (
+        "MCP_RESOURCE_AUDIENCE",
+        "MCP_JWT_ALGORITHM",
+        "MCP_RATE_LIMIT_RPM",
+        "MCP_AUTH_ENABLED",
+    ):
+        monkeypatch.delenv(var, raising=False)
     settings = Settings(_env_file=None)  # type: ignore[call-arg]
     assert settings.resource_audience == "mcp-gateway"
     assert settings.jwt_algorithm == "RS256"
     assert settings.rate_limit_rpm == 120
+    assert settings.auth_enabled is True
