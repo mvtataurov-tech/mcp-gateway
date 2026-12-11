@@ -1,0 +1,35 @@
+# Не-секретные настройки mcp-gateway (все значения — плейсхолдеры под окружение;
+# секреты вынесены в Secret mcp-gateway-secrets, который создаёт scripts/deploy.sh).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-gateway-config
+  namespace: mcp-gateway
+  labels:
+    app.kubernetes.io/name: mcp-gateway
+data:
+  MCP_HOST: "0.0.0.0"
+  MCP_PORT: "8080"
+  MCP_LOG_LEVEL: "INFO"
+
+  # --- OAuth 2.1 resource server (входящий Bearer) ---
+  MCP_AUTH_ENABLED: "true"
+  MCP_OIDC_ISSUER_URL: "https://idp.internal/realms/main"
+  MCP_OIDC_JWKS_URL: "https://idp.internal/realms/main/protocol/openid-connect/certs"
+  MCP_RESOURCE_AUDIENCE: "mcp-gateway"
+  MCP_JWT_ALGORITHM: "RS256"
+
+  # --- Per-service политики (файл монтируется из mcp-gateway-services) ---
+  MCP_SERVICES_CONFIG_PATH: "/etc/mcp-gateway/services.yaml"
+
+  # --- Redis: кэш обменных токенов + distributed rate limit ---
+  MCP_REDIS_URL: "redis://redis.mcp-gateway.svc.cluster.local:6379/0"
+  MCP_RATE_LIMIT_RPM: "120"
+  MCP_RATE_LIMIT_WINDOW: "60"
+
+  # --- Лимиты шейпера ---
+  MCP_MAX_RESPONSE_CHARS: "16000"
+  MCP_DEFAULT_LIST_LIMIT: "20"
+  MCP_REQUEST_TIMEOUT: "30.0"
+# Token exchange URL/client_id — тоже не секрет, но лежат рядом с secret'ом:
+#   kubectl -n mcp-gateway create configmap … или добавьте ключ сюда.

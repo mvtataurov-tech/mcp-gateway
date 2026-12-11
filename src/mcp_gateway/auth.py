@@ -1,0 +1,186 @@
+"""OAuth 2.1 resource server: валидация входящих Bearer-токенов.
+
+Переиспользование FastMCP: провайдер — подкласс ``fastmcp.server.auth.AuthProvider``
+и передаётся в конструктор ``FastMCP(..., auth=...)``; transport-level защита
+(401 на запросах к /mcp и проброс claims в contextvar для ``get_access_token()``)
+делается самим fastmcp. Кастомно — только подтверждение JWT под нашу IdP:
+
+* JWKS с TTL-кэшем (ключи публичные, секрета нет);
+* проверка iss/aud/exp + leeway;
+* scopes из ``scopes`` (list) или ``scope`` (space-separated string).
+
+Если kid из заголовка не найден в кэше — пробуем все ключи (защита от ротации,
+когда JWKS обновился между подписанием и запросом). Подпись — только RS-семейство;
+HS*-ключи из JWKS игнорируются (algorithm pinning против alg-confusion).
+"""
+
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import httpx
+import jwt as pyjwt
+from fastmcp.server.auth import AuthProvider, VerifiedToken
+from starlette.responses import JSONResponse, Response
+
+from .config import Settings
+
+logger = logging.getLogger(__name__)
+
+JwksFetcher = Callable[[], Awaitable[dict[str, Any]]]
+
+
+def _default_jwks_fetcher(jwks_url: str) -> JwksFetcher:
+    """Fetcher по умолчанию: GET JWKS-документа IdP свежим AsyncClient."""
+
+    async def fetch() -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(jwks_url)
+            response.raise_for_status()
+            data: dict[str, Any] = response.json()
+            return data
+
+    return fetch
+
+
+class JwksCache:
+    """Кэш JWKS с TTL: публичные ключи меняются редко (rotation)."""
+
+    def __init__(self, fetcher: JwksFetcher, ttl_seconds: float = 300.0) -> None:
+        self._fetcher = fetcher
+        self._ttl = ttl_seconds
+        self._keys: list[dict[str, Any]] | None = None
+        self._expires_at: float = 0.0
+
+    async def keys(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if self._keys is None or now >= self._expires_at:
+            data = await self._fetcher()
+            raw = data.get("keys") if isinstance(data, dict) else None
+            self._keys = [key for key in (raw or []) if isinstance(key, dict)]
+            self._expires_at = now + self._ttl
+            logger.debug("JWKS обновлён: %d ключей", len(self._keys))
+        return self._keys
+
+
+def _extract_scopes(claims: dict[str, Any]) -> list[str]:
+    """Scopes из ``scopes`` (list) или ``scope`` (space-separated), иначе []."""
+    scopes = claims.get("scopes")
+    if isinstance(scopes, list):
+        return [str(scope) for scope in scopes]
+    scope = claims.get("scope")
+    if isinstance(scope, str) and scope.strip():
+        return scope.split()
+    return []
+
+
+class GatewayAuthProvider(AuthProvider):
+    """JWT-провайдер: RS256 + JWKS(IdP), audience — наш resource identifier.
+
+    Реализует единственный абстрактный метод ``verify_token`` базового
+    AuthProvider; остальное (401/WWW-Authenticate, проброс claims) делает fastmcp.
+    """
+
+    def __init__(
+        self,
+        *,
+        jwks_fetcher: JwksFetcher | None = None,
+        jwks_url: str | None = None,
+        issuer_url: str | None = None,
+        audience: str | None = None,
+        algorithm: str = "RS256",
+        leeway: int = 30,
+        jwks_cache_ttl: float = 300.0,
+    ) -> None:
+        if jwks_fetcher is None and not jwks_url:
+            raise ValueError("Нужен jwks_fetcher или jwks_url")
+        self._jwks = JwksCache(
+            jwks_fetcher or _default_jwks_fetcher(str(jwks_url)),
+            ttl_seconds=jwks_cache_ttl,
+        )
+        self._issuer_url = issuer_url
+        self._audience = audience
+        self._algorithm = algorithm
+        self._leeway = leeway
+
+    async def verify_token(self, access_token: str) -> VerifiedToken | None:
+        """Подтверждает JWT и возвращает VerifiedToken либо None (→ 401)."""
+        try:
+            header = pyjwt.get_unverified_header(access_token)
+        except pyjwt.PyJWTError:
+            return None
+
+        kid = header.get("kid")
+        keys = await self._jwks.keys()
+        candidates = [key for key in keys if key.get("kid") == kid] if kid else list(keys)
+        if not candidates:
+            # Ротация: kid ещё не в кэше — пробуем все известные ключи.
+            candidates = list(keys)
+
+        for jwk in candidates:
+            claims = self._try_decode(access_token, jwk)
+            if claims is None:
+                continue
+            return VerifiedToken(
+                token=access_token,
+                claims=claims,
+                client_id=str(claims.get("client_id") or claims.get("sub") or "unknown"),
+                scopes=_extract_scopes(claims),
+            )
+        logger.debug("JWT не подтверждён ни одним ключом JWKS (kid=%s)", kid)
+        return None
+
+    def _try_decode(self, token: str, jwk: dict[str, Any]) -> dict[str, Any] | None:
+        """Декодирует токен одним JWK; None — ключ/claims не подошли."""
+        try:
+            key = pyjwt.algorithms.RSAAlgorithm.from_jwk(jwk)
+            claims: dict[str, Any] = pyjwt.decode(
+                token,
+                key,
+                algorithms=[self._algorithm],
+                audience=self._audience or None,
+                issuer=self._issuer_url or None,
+                leeway=self._leeway,
+                options={"require": ["exp"]},
+            )
+        except pyjwt.PyJWTError as exc:
+            logger.debug("JWK kid=%s не подошёл: %s", jwk.get("kid"), exc)
+            return None
+        if not isinstance(claims, dict):
+            return None
+        return claims
+
+    async def handle_auth_error(self, context: Any, error: Exception) -> Response:
+        """401/403 JSON для агента: понятный error_description без stacktrace."""
+        message = str(error) or "Неверный или просроченный access token"
+        status = 403 if "scope" in message.lower() else 401
+        return JSONResponse(
+            {"error": "invalid_token", "error_description": message[:300]},
+            status_code=status,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def build_auth_provider(settings: Settings) -> AuthProvider | None:
+    """Фабрика провайдера из настроек.
+
+    ``None`` (dev-mode без Bearer) — если auth выключен или не задан JWKS-URL;
+    предупреждение уходит в лог, сервер стартует. Секрета нет: JWKS публичный.
+    """
+    if not settings.auth_enabled:
+        logger.info("Auth выключен (MCP_AUTH_ENABLED=false) — dev-mode")
+        return None
+    if not settings.oidc_jwks_url:
+        logger.warning(
+            "MCP_OIDC_JWKS_URL не задан — MCP-сервер стартует без Bearer-защиты (dev-mode)"
+        )
+        return None
+    return GatewayAuthProvider(
+        jwks_url=settings.oidc_jwks_url,
+        issuer_url=settings.oidc_issuer_url,
+        audience=settings.resource_audience,
+        algorithm=settings.jwt_algorithm,
+        leeway=settings.jwt_leeway,
+        jwks_cache_ttl=float(settings.jwks_cache_ttl),
+    )

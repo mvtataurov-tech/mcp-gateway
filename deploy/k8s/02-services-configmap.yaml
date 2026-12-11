@@ -1,0 +1,32 @@
+# Per-service auth policies (MCP_SERVICES_CONFIG_PATH). Пример на два сервиса;
+# под реальное окружение заменить base_url/spec_path и scopes.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-gateway-services
+  namespace: mcp-gateway
+  labels:
+    app.kubernetes.io/name: mcp-gateway
+data:
+  services.yaml: |
+    services:
+      - name: orders
+        base_url: http://orders.mcp-gateway.svc.cluster.local:8081
+        audience: orders-api
+        spec_path: /etc/mcp-gateway/specs/orders.yaml
+        scopes_read: [orders.read]
+        scopes_write: [orders.write, orders.refund]
+        timeout: 15.0
+        max_retries: 2
+        cb_failure_threshold: 5
+        cb_recovery_seconds: 30.0
+      - name: customers
+        base_url: http://customers.mcp-gateway.svc.cluster.local:8082
+        audience: customers-api
+        spec_path: /etc/mcp-gateway/specs/customers.yaml
+        scopes_read: [customers.read]
+        scopes_write: [customers.write]
+        timeout: 15.0
+        max_retries: 2
+# Спеки сервисов кладутся отдельным ConfigMap'ом (или init-контейнером,
+# скачивающим spec_url) и монтируются в /etc/mcp-gateway/specs/.

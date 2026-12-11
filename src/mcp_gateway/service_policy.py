@@ -1,0 +1,120 @@
+"""Per-service auth policy: кому какой токен и с какими scopes.
+
+Политики описываются YAML-конфигурацией (MCP_SERVICES_CONFIG_PATH):
+
+.. code-block:: yaml
+
+    services:
+      - name: orders
+        base_url: http://orders.internal
+        audience: orders-api          # aud обменного токена для сервиса
+        spec_path: ./specs/orders.yaml
+        scopes_read: [orders.read]
+        scopes_write: [orders.write]
+        timeout: 15.0
+        max_retries: 2
+        cb_failure_threshold: 5
+        cb_recovery_seconds: 30.0
+
+Секретов в политике нет — только audience/scopes/URL и параметры устойчивости.
+"""
+
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_READ_METHODS = frozenset({"GET", "HEAD"})
+
+
+@dataclass(frozen=True)
+class ServicePolicy:
+    """Политика одного downstream-сервиса."""
+
+    name: str
+    base_url: str
+    audience: str
+    spec_path: str | None = None
+    spec_url: str | None = None
+    scopes_read: tuple[str, ...] = ("read",)
+    scopes_write: tuple[str, ...] = ("write",)
+    timeout: float = 30.0
+    max_retries: int = 2
+    cb_failure_threshold: int = 5
+    cb_recovery_seconds: float = 30.0
+
+    def scopes_for_method(self, method: str) -> tuple[str, ...]:
+        """Read- scopes для GET/HEAD, write — для остальных."""
+        if method.upper() in _READ_METHODS:
+            return self.scopes_read
+        return self.scopes_write
+
+
+@dataclass
+class _RawPolicy:  # pragma: no cover — промежуточная структура загрузчика
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+def _as_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(value, list) and value:
+        return tuple(str(item) for item in value)
+    return default
+
+
+def load_service_policies(path: str | None) -> list[ServicePolicy]:
+    """Загружает политики из YAML; пустой список, если путь не задан."""
+    if not path:
+        return []
+
+    import yaml  # ленивый импорт: нужен только при загрузке политик
+
+    raw_text = Path(path).read_text(encoding="utf-8")
+    data: Any = yaml.safe_load(raw_text)
+    entries = data.get("services") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError(f"В {path} нет списка 'services'")
+
+    policies: list[ServicePolicy] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        base_url = str(entry.get("base_url") or "").strip()
+        audience = str(entry.get("audience") or "").strip()
+        if not (name and base_url and audience):
+            raise ValueError(
+                f"Политика сервиса {name or '<без имени>'}: обязательны name, base_url, audience"
+            )
+        if name in seen:
+            raise ValueError(f"Дублирующееся имя сервиса в политиках: {name!r}")
+        seen.add(name)
+
+        timeout_raw = entry.get("timeout")
+        retries_raw = entry.get("max_retries")
+        cb_threshold_raw = entry.get("cb_failure_threshold")
+        cb_recovery_raw = entry.get("cb_recovery_seconds")
+        policies.append(
+            ServicePolicy(
+                name=name,
+                base_url=base_url.rstrip("/"),
+                audience=audience,
+                spec_path=(str(entry["spec_path"]) if entry.get("spec_path") else None),
+                spec_url=(str(entry["spec_url"]) if entry.get("spec_url") else None),
+                scopes_read=_as_tuple(entry.get("scopes_read"), ("read",)),
+                scopes_write=_as_tuple(entry.get("scopes_write"), ("write",)),
+                timeout=float(timeout_raw) if timeout_raw is not None else 30.0,
+                max_retries=int(retries_raw) if retries_raw is not None else 2,
+                cb_failure_threshold=(
+                    int(cb_threshold_raw) if cb_threshold_raw is not None else 5
+                ),
+                cb_recovery_seconds=(
+                    float(cb_recovery_raw) if cb_recovery_raw is not None else 30.0
+                ),
+            )
+        )
+
+    logger.info("Загружено политик сервисов: %d", len(policies))
+    return policies
