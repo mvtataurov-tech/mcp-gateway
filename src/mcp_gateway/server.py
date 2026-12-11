@@ -10,7 +10,7 @@
 import logging
 import signal
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import httpx
@@ -37,7 +37,7 @@ ROUTE_MAPS: list[RouteMap] = [
     #    fastmcp, но dataclass его не валидирует — runtime ок.
     RouteMap(
         methods=["DELETE", "TRACE", "OPTIONS"],
-        mcp_type=MCPType.EXCLUDE,  # type: ignore[list-item]
+        mcp_type=MCPType.EXCLUDE,
     ),
     # 3. Белый список: прямыми инструментами становятся только теги agent.
     RouteMap(tags={"agent"}, mcp_type=MCPType.TOOL),
@@ -115,9 +115,13 @@ def create_server(
 def _build_lifespan(
     mcp_app: StarletteWithLifespan,
     cleanup: Sequence[Callable[[], Awaitable[None]]] = (),
-) -> Callable[[FastAPI], AsyncIterator[dict[str, Any]]]:  # type: ignore[type-arg]
+) -> Callable[[FastAPI], AbstractAsyncContextManager[dict[str, Any]]]:
     """Lifespan родителя: пробрасывает lifespan смонтированного Starlette
-    (session manager) и выполняет очистку ресурсов при остановке."""
+    (session manager) и выполняет очистку ресурсов при остановке.
+
+    Возвращаемый тип — фабрика контекст-менеджеров (@asynccontextmanager),
+    а не AsyncIterator: именно такой сигнатуры ждёт FastAPI(lifespan=...).
+    """
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[dict[str, Any]]:
@@ -173,7 +177,7 @@ def create_app(
     app = FastAPI(
         title="mcp-gateway",
         description="MCP Streamable HTTP Gateway",
-        lifespan=_build_lifespan(mcp_app, cleanup),  # type: ignore[arg-type]
+        lifespan=_build_lifespan(mcp_app, cleanup),
     )
     app.include_router(get_health_router(spec_ready=lambda: spec is not None))
     app.mount("/", mcp_app)
