@@ -17,7 +17,7 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -202,7 +202,3 @@ class TokenExchangeClient:
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
-
-
-# Any используется в аннотации внутри get_service_token.
-from typing import Any  # noqa: E402  (после импортов модуля — ruff/isort ok)
