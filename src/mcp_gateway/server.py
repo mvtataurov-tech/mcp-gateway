@@ -60,6 +60,15 @@ def _base_url(spec: dict[str, Any]) -> str | None:
     return url or None
 
 
+def _make_http_client(base_url: str | None, timeout: float) -> httpx.AsyncClient:
+    """Фабрика клиента: в свежем httpx base_url=None больше не принимается,
+    поэтому передаём ключ только когда URL реально есть."""
+    kwargs: dict[str, Any] = {}
+    if base_url:
+        kwargs["base_url"] = base_url
+    return httpx.AsyncClient(timeout=timeout, **kwargs)
+
+
 def create_server(
     spec: dict[str, Any] | None = None,
     *,
@@ -78,7 +87,7 @@ def create_server(
     http_client = client
     if http_client is None:
         base_url = _base_url(spec) if spec is not None else None
-        http_client = httpx.AsyncClient(base_url=base_url, timeout=settings.request_timeout)
+        http_client = _make_http_client(base_url, settings.request_timeout)
 
     if spec is not None:
         # Весь OpenAPI-конвейер (парсер, $ref, pydantic-схемы) — заслуга fastmcp.
@@ -144,9 +153,7 @@ def create_app(
                 spec = None
         client: httpx.AsyncClient | None = None
         if spec is not None:
-            client = httpx.AsyncClient(
-                base_url=_base_url(spec), timeout=settings.request_timeout
-            )
+            client = _make_http_client(_base_url(spec), settings.request_timeout)
             cleanup.append(client.aclose)
         server = create_server(spec=spec, client=client, settings=settings)
 

@@ -1,7 +1,8 @@
 """Тесты meta-tools на фикстурной спеке (httpx.MockTransport, без сети)."""
 
 import json
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import httpx
 import pytest

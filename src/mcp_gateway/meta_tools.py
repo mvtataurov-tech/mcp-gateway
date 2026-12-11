@@ -23,7 +23,11 @@ from .shaping import DEFAULT_LIST_LIMIT, DEFAULT_MAX_CHARS, format_http_error, s
 
 @dataclass(frozen=True)
 class MetaTools:
-    """Ссылки на зарегистрированные meta-tools (нужны тестам и отладке)."""
+    """Ссылки на исходные функции meta-tools (нужны тестам и отладке).
+
+    Храним именно функции, а не результат @mcp.tool: в свежих fastmcp
+    декоратор возвращает FunctionTool-обёртку, а не саму функцию.
+    """
 
     search: Callable[..., Awaitable[list[dict[str, Any]]]]
     describe: Callable[..., Awaitable[dict[str, Any]]]
@@ -99,16 +103,13 @@ def register_meta_tools(
     limit: int = DEFAULT_LIST_LIMIT,
     max_chars: int = DEFAULT_MAX_CHARS,
 ) -> MetaTools:
-    """Регистрирует три meta-tools на экземпляре FastMCP."""
+    """Регистрирует три meta-tools на экземпляре FastMCP.
 
-    @mcp.tool(
-        name="search_operations",
-        description=(
-            "Поиск по эндпоинтам внутренних сервисов. Возвращает до 10 кандидатов "
-            "(operation_id, method, path, summary, tags). Используйте перед "
-            "describe_operation/invoke_operation, если не знаете точный operation_id."
-        ),
-    )
+    Декоратор вызываем явно (``mcp.tool(...)(fn)``), чтобы сохранить ссылки
+    на исходные функции для MetaTools: в fastmcp 2.14+ декоратор возвращает
+    FunctionTool, а не fn.
+    """
+
     async def search_operations_tool(
         query: str, service: str | None = None
     ) -> list[dict[str, Any]]:
@@ -124,13 +125,15 @@ def register_meta_tools(
             for op in found
         ]
 
-    @mcp.tool(
-        name="describe_operation",
+    mcp.tool(
+        name="search_operations",
         description=(
-            "Полное описание эндпоинта по operation_id: параметры, тело запроса, "
-            "коды ответов и пример корректного вызова."
+            "Поиск по эндпоинтам внутренних сервисов. Возвращает до 10 кандидатов "
+            "(operation_id, method, path, summary, tags). Используйте перед "
+            "describe_operation/invoke_operation, если не знаете точный operation_id."
         ),
-    )
+    )(search_operations_tool)
+
     async def describe_operation_tool(operation_id: str) -> dict[str, Any]:
         op = _find_operation(operations, operation_id)
         if op is None:
@@ -160,14 +163,14 @@ def register_meta_tools(
             "example_request": _example_request(op),
         }
 
-    @mcp.tool(
-        name="invoke_operation",
+    mcp.tool(
+        name="describe_operation",
         description=(
-            "Вызывает эндпоинт внутреннего сервиса по operation_id. Параметры: path/query — "
-            "по именам из describe_operation, остальное уходит в JSON-тело запроса. "
-            "fields — проекция полей ответа (через запятую), limit — размер страницы списка."
+            "Полное описание эндпоинта по operation_id: параметры, тело запроса, "
+            "коды ответов и пример корректного вызова."
         ),
-    )
+    )(describe_operation_tool)
+
     async def invoke_operation_tool(
         operation_id: str,
         params: dict[str, Any] | None = None,
@@ -253,6 +256,15 @@ def register_meta_tools(
             "status_code": response.status_code,
             "result": shaped,
         }
+
+    mcp.tool(
+        name="invoke_operation",
+        description=(
+            "Вызывает эндпоинт внутреннего сервиса по operation_id. Параметры: path/query — "
+            "по именам из describe_operation, остальное уходит в JSON-тело запроса. "
+            "fields — проекция полей ответа (через запятую), page_limit — размер страницы списка."
+        ),
+    )(invoke_operation_tool)
 
     return MetaTools(
         search=search_operations_tool,

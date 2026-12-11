@@ -3,9 +3,9 @@
 from typing import Any
 
 from mcp_gateway.preprocess import (
+    _TRUNCATION_MARKER,
     MAX_DESCRIPTION_LEN,
     MAX_ENUM_VALUES,
-    _TRUNCATION_MARKER,
     preprocess_spec,
 )
 

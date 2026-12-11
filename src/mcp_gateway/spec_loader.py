@@ -47,5 +47,5 @@ def parse_spec(raw: str, *, name: str = "") -> dict[str, Any]:
         data = yaml.safe_load(raw)
 
     if not isinstance(data, dict):
-        raise ValueError(f"Спека {name or '<spec>'} разобрана не в mapping")
+        raise TypeError(f"Спека {name or '<spec>'} разобрана не в mapping")
     return data
