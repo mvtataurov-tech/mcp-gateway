@@ -1,4 +1,5 @@
-.PHONY: install dev test lint check docker-build docker-run deploy
+.PHONY: install dev test lint check docker-build docker-run deploy \
+	dev-idp dev-service smoke
 
 install:
 	uv sync
@@ -25,3 +26,14 @@ deploy:          ## K8s: apply манифестов + set image + rollout status
 
 docker-run:
 	docker run --rm -p 8080:8080 -e MCP_OPENAPI_SPEC_URL=http://spec.internal/openapi.json mcp-gateway:latest
+
+# --- Локальная E2E-проверка (без реального IdP) ---
+
+dev-idp:         ## stub IdP: JWKS + token exchange + минт токенов (:8090)
+	uv run python scripts/dev_idp.py
+
+dev-service:     ## мок микросервиса: make dev-service NAME=orders PORT=8081
+	uv run python scripts/dev_services.py --name $(NAME) --port $(PORT)
+
+smoke:           ## E2E: поднимает IdP + моки + gateway, гоняет проверки, чистит
+	bash scripts/smoke.sh

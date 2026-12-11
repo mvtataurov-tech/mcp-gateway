@@ -201,6 +201,8 @@ def create_app(
     settings = get_settings()
     cleanup: list[Callable[[], Awaitable[None]]] = []
 
+    # Readiness: достаточно legacy-спеки ИЛИ смонтированных сервисов.
+    policies: list[ServicePolicy] = []
     if server is None:
         policies = load_service_policies(settings.services_config_path)
         token_exchange = _build_token_exchange(settings)
@@ -248,7 +250,8 @@ def create_app(
         description="MCP Streamable HTTP Gateway",
         lifespan=_build_lifespan(mcp_app, cleanup),
     )
-    app.include_router(get_health_router(spec_ready=lambda: spec is not None))
+    services_ready = bool(policies) or spec is not None
+    app.include_router(get_health_router(spec_ready=lambda: services_ready))
     app.mount("/", mcp_app)
     return app
 
