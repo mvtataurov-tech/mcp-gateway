@@ -2,14 +2,14 @@
 # Сборка Docker-образа mcp-gateway.
 #
 # Использование:
-#   bash scripts/build.sh              # тег = version+git sha, локально
+#   bash scripts/build.sh              # тег = version+git sha, локально (--load)
 #   bash scripts/build.sh --push       # + push в реестр (нужен docker login)
 #   bash scripts/build.sh --latest     # + дополнительный тег :latest
 #   TAG=v1.2.3 bash scripts/build.sh   # явный тег
 #
 # Env: REGISTRY (ghcr.io), IMAGE_REPO (mvtataurov-tech/mcp-gateway), TAG.
-# BuildKit-кэш: --cache-from предыдущего образа реестра (best effort —
-# если его ещё нет в реестре, кэш просто не используется).
+# BuildKit-кэш при --push: --cache-from предыдущего образа реестра
+# (best effort — если образа ещё нет, кэш просто не используется).
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -31,23 +31,22 @@ require_cmd docker
 IMAGE="$(image_ref)"
 TAGS=(-t "$IMAGE:$TAG")
 if [ "$LATEST" = true ]; then
-    TAGS+=(-t "$IMAGE:latest")
+    TAGS+=( -t "$IMAGE:latest" )
+fi
+
+BUILD_ARGS=(--platform linux/amd64 "${TAGS[@]}")
+if [ "$PUSH" = true ]; then
+    BUILD_ARGS+=(
+        --cache-from "$IMAGE:$TAG"
+        --cache-from "$IMAGE:latest"
+        --push
+    )
+else
+    # Локальная сборка: кладём результат в docker daemon.
+    BUILD_ARGS+=(--load)
 fi
 
 log "Сборка $IMAGE:$TAG (latest=$LATEST push=$PUSH)"
-
-# BuildKit через docker buildx (default builder); --load кладёт образ
-# в локальный daemon для одноархитектурной сборки.
-CACHED_FROM=()
-if [ "$PUSH" = true ]; then
-    CACHED_FROM=(--cache-from "$IMAGE:$TAG" --cache-from "$IMAGE:latest")
-fi
-
-DOCKER_BUILDKIT=1 docker buildx build \
-    --platform linux/amd64 \
-    "${CACHED_FROM[@]}" \
-    "${TAGS[@]}" \
-    ${PUSH:+--push} \
-    ${PUSH:-} || true  # placeholder-разбор ниже
+DOCKER_BUILDKIT=1 docker buildx build "${BUILD_ARGS[@]}" .
 
 log "Готово: ${IMAGE}:${TAG}"

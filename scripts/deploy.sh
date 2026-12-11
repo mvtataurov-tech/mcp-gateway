@@ -7,11 +7,11 @@
 #   TAG=v1.2.3 bash scripts/deploy.sh         # тег подставится к дефолтному репо
 #
 # Что делает:
-#   1. kubectl apply манифестов deploy/k8s/0*.yaml (configmap'ы, deployment, service);
+#   1. создаёт namespace (idempotent) и применяет манифесты deploy/k8s/0*.yaml;
 #   2. если задан MCP_TOKEN_EXCHANGE_CLIENT_SECRET — создаёт/обновляет Secret
 #      mcp-gateway-secrets из env (секрет живёт в CI/K8s, не в git);
 #   3. kubectl set image + rollout status;
-#   4. smoke-check: curl /health и /ready внутри пода.
+#   4. smoke-check: curl /health и /ready внутри пода (или по SMOKE_URL).
 #
 # Env: K8S_NAMESPACE (mcp-gateway), DEPLOYMENT (mcp-gateway), CONTAINER
 # (mcp-gateway), ROLLOUT_TIMEOUT (180s), SMOKE_URL (опционально — внешний URL).
@@ -29,22 +29,20 @@ IMAGE="${IMAGE:-$(image_ref):$TAG}"
 MANIFEST_DIR="$ROOT_DIR/deploy/k8s"
 
 require_cmd kubectl
-kubectl version --client >/dev/null 2>&1 || die "kubectl сломан"
-kubectl -n "$K8S_NAMESPACE" get ksvc >/dev/null 2>&1 # прогрев kube-контекста (best effort)
 
 log "Namespace: $K8S_NAMESPACE | Image: $IMAGE"
+
+# --- 0. Namespace (idempotent) — до apply, иначе манифесты упадут ---
+if ! kubectl get namespace "$K8S_NAMESPACE" >/dev/null 2>&1; then
+    log "Создаю namespace $K8S_NAMESPACE"
+    kubectl create namespace "$K8S_NAMESPACE"
+fi
 
 # --- 1. Манифесты (только пронумерованные; secret.example.yaml — образец) ---
 for manifest in "$MANIFEST_DIR"/0*.yaml; do
     log "kubectl apply -f $(basename "$manifest")"
     kubectl apply -f "$manifest"
 done
-
-# Namespace на случай первого деплоя (idempotent).
-kubectl get namespace "$K8S_NAMESPACE" >/dev/null 2>&1 || {
-    log "Создаю namespace $K8S_NAMESPACE"
-    kubectl create namespace "$K8S_NAMESPACE"
-}
 
 # --- 2. Secret из env (если задан) ---
 if [ -n "${MCP_TOKEN_EXCHANGE_CLIENT_SECRET:-}" ]; then

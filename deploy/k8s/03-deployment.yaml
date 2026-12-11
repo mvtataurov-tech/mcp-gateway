@@ -47,6 +47,8 @@ spec:
               mountPath: /etc/mcp-gateway/services.yaml
               subPath: services.yaml
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /ready
