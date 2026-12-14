@@ -157,6 +157,44 @@
 неизвестные id; «внутренние» поля в ответах — чтобы проекция шейпера была
 видна в smoke.
 
+## Итерация 4 (шаг 9): локальная проверка и документация
+
+### `scripts/check_auth_flow.py` (`make check-auth`)
+
+End-to-end проверка auth flow **в одном процессе**, без внешних сервисов,
+Docker и реальных секретов:
+
+- mock IdP — `dev_idp.DevIdP` (JWKS + token exchange; RSA-пара генерируется
+  в памяти процесса);
+- mock billing — FastAPI внутри скрипта с эхом decoded claims обменного
+  токена (`aud/scope/sub/token_prefix`) — видно, что вниз ушёл обменный
+  токен, а не входящий;
+- gateway — `create_app()` c env-конфигом и временным `services.yaml`
+  (billing → mock, audience `api://billing`).
+
+Проверки: `/ready`; **401 без Bearer**; billing-tools в tools/list;
+`find_customer_by_identifier` (1 запись, truncated=false);
+`get_customer_recent_payments` (5 платежей через 2 downstream-эндпоинта);
+downstream получил токен с `aud=api://billing`, `scope=billing.read`,
+`sub=user-42` и **другим token_prefix** (нет passthrough). Вывод —
+redacted-отчёт (scopes, audience, число записей; токены только префиксами).
+
+### `docs/auth.md`
+
+Схема auth flow, таблица «какой токен где используется», обоснование
+отсутствия token passthrough (audience RFC 8707 + сужение scopes +
+изоляция пользователей), детали валидации JWT, требования к IdP и клиенту
+gateway'а, чеклист добавления нового микросервиса, гигиена секретов/логов
+и ограничения текущей версии.
+
+### Прочее
+
+- `Makefile`: target `check-auth`;
+- `billing_tools.get_customer_recent_payments`: убрана мёртвая ветка if/else
+  (обе возвращали одинаковый dict);
+- README: секции про check_auth_flow и docs/auth.md, обновлённое дерево
+  проекта.
+
 ## Технический долг / риски
 
 1. **`from_openapi(..., auth=...)`** — kwarg форвардится в конструктор FastMCP;
