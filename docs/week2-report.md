@@ -6,46 +6,29 @@
 
 - `pyproject.toml`: пин `fastmcp>=2.12,<3` (+ `mcp>=1.0,<2` — в mcp 2.x
   `FastMCP` переименован в `MCPServer`, миграция отложена).
-- Коммит `176a973` «fix: совместимость с fastmcp 2.14» → в lock-файле
-  разрешена **fastmcp 2.14.x**.
+- В lock-файле разрешена **fastmcp 2.14.x**.
 
 ### Подтверждённые сигнатуры (используются в коде)
 
 | API | Где подтверждено | Использование |
 | --- | --- | --- |
 | `FastMCP.from_openapi(openapi_spec=, client=, name=, route_maps=)` | server.py недели 1 (работает в CI) | корневой сервер + per-service серверы |
-| `RouteMap(pattern=/methods=/tags=, mcp_type=MCPType.EXCLUDE/TOOL)` | server.py недели 1 | вынесены в `route_maps.BASE_ROUTE_MAPS` + `build_service_route_maps(policy)` |
+| `RouteMap(pattern=/methods=/tags=, mcp_type=MCPType.EXCLUDE/TOOL)` | server.py недели 1 | `route_maps.BASE_ROUTE_MAPS` + `build_service_route_maps(policy)` |
 | `create_streamable_http_app(server=, streamable_http_path=, stateless_http=True)` | server.py недели 1 | транспорт /mcp |
-| `FastMCP(name, auth=AuthProvider)` | публичный API fastmcp 2.x (`fastmcp.server.auth`) | защита resource server'а |
-| `fastmcp.server.auth.AuthProvider` (абстр. `verify_token(access_token) -> VerifiedToken \| None`, `handle_auth_error(context, error)`) + `VerifiedToken(token=, claims=, client_id=, scopes=)` | публичный API 2.x | база для `GatewayAuthProvider` |
-| `fastmcp.server.dependencies.get_access_token()` → `AccessToken(token, claims, client_id, scopes) \| None` | публичный API 2.x (contextvar заполняет транспорт) | auth-hook в downstream.py, whoami |
+| `FastMCP(name, auth=AuthProvider)` | публичный API fastmcp 2.x | защита resource server'а |
+| `fastmcp.server.auth.AuthProvider` (`verify_token -> VerifiedToken \| None`, `handle_auth_error`) + `VerifiedToken(token=, claims=, client_id=, scopes=)` | публичный API 2.x | база для `GatewayAuthProvider`; 401/403 через handle_auth_error |
+| `fastmcp.server.dependencies.get_access_token()` → contextvar | публичный API 2.x | auth-hook в downstream.py, executor.py, whoami |
 | `FastMCP.mount(prefix, server)` | публичный API 2.x | композиция per-service серверов |
+| `mcp.tool(name=, description=)(fn)` | meta_tools/curated_tools (CI) | регистрация tools со строгими pydantic-схемами из сигнатур |
 
-⚠️ Пункты auth/dependencies/mount сверены по публичному API fastmcp 2.x
-(репозиторий не содержит vendored docs/source установленной версии; проверка
-«вживую» — шаг CI: `uv run pytest` поднимает реальный импорт).
-
-### Что переиспользовано из FastMCP (не писали с нуля)
+## Что переиспользовано из FastMCP (не писали с нуля)
 
 - MCP-транспорт (streamable HTTP, stateless), регистрация инструментов;
 - OpenAPI-парсер, резолв `$ref`, pydantic-схемы (`from_openapi`);
 - route maps (`RouteMap`/`MCPType`);
-- **JWT/Bearer-валидация на транспортном уровне**: `FastMCP(auth=...)` сам
-  отдаёт 401 на запросах к `/mcp` и кладёт claims в contextvar — свой ASGI
-  middleware НЕ писали (fallback не понадобился, т.к. в 2.14 auth-провайдер есть);
+- JWT/Bearer-валидация на транспортном уровне: `FastMCP(auth=...)` отдаёт
+  401 и кладёт claims в contextvar — свой ASGI middleware не писали;
 - композиция серверов: `mount(prefix, sub_server)`.
-
-### Кастомный код и почему
-
-| Модуль | Почему кастомный |
-| --- | --- |
-| `auth.GatewayAuthProvider` | В 2.14 есть готовый `JWTVerifier`, но: (а) нужен доступ к claims для per-service политики; (б) JWKS-кэш с TTL и fallback «kid не найден → все ключи» (rotation); (в) тестируемость без сети (`jwks_fetcher` инъектируется). Наследуемся от `AuthProvider`, т.е. переиспользуем auth-plumbing fastmcp, кастомно только подтверждение JWT под нашу IdP |
-| `token_exchange.TokenExchangeClient` | RFC 8693 grant под нашу IdP + Redis/memory-кэш обменных токенов — в fastmcp отсутствует в принципе |
-| `ratelimit.RateLimiter` | Distributed fixed-window по client_id (+namespace сервиса) (Redis) — кастом |
-| `resilience.CircuitBreaker/retry_async` | В fastmcp нет breaker'а; retry только транспортный |
-| `service_policy.ServicePolicy` | Per-service audience/scopes/timeout/expose_destructive/rate limit — наша доменная сущность |
-| `downstream.make_service_client` | Event hook: required scopes + Bearer от имени пользователя + scopes по методу |
-| `curated_tools.whoami/list_services` | Курированные tools под сценарий |
 
 ## Архитектура
 
@@ -54,134 +37,147 @@
         │  POST /mcp (streamable http, stateless)
         ▼
 ┌─ FastAPI ────────────────────────────────────────────────┐
-│  /health /ready                                          │
+│  /health  /ready (spec+redis+jwks, кэш TTL)  /metrics    │
 │  mount("/", create_streamable_http_app(root))            │
 │                                                          │
 │  root = FastMCP("mcp-gateway", auth=GatewayAuthProvider) │
 │    ├─ meta-tools: search/describe/invoke_operation       │
 │    ├─ curated: whoami, list_services                     │
+│    ├─ curated billing: find_customer_by_identifier,      │
+│    │   get_customer_recent_payments, get_order_status,   │
+│    │   search_invoices  (→ DownstreamExecutor)           │
 │    ├─ mount("/billing", billing-svc)                     │
 │    └─ mount("/crm",     crm-svc)                         │
 └──────────────────────────────────────────────────────────┘
          │ tool call → contextvar (get_access_token)
          ▼
-  per-service httpx client (event hook):
+  DownstreamExecutor / per-service httpx hook:
     1. REQUIRED_SCOPES: caller имеет ≥1 из обязательных?
-    2. RateLimiter.check(client_id)          [Redis/memory, ns=сервис]
+    2. RateLimiter.check(client_id)      [Redis/memory, ns=сервис]
     3. scopes = read|write по методу
     4. TokenExchangeClient.get_service_token(
          subject=входящий токен, audience=<сервиса>, scopes)
-       └─ Redis-кэш (ключ = sha256(subject)|audience|scopes,
-          TTL = min(expires_in−leeway, MCP_TOKEN_CACHE_MAX_TTL))
-       └─ breaker + retry (transport + 5xx IdP) на обмен
-    5. Authorization: Bearer <service-token>
+       └─ Redis-кэш (sha256(subject)|audience|scopes,
+          TTL=min(expires_in−leeway, MCP_TOKEN_CACHE_MAX_TTL))
+       └─ breaker + retry (transport/5xx IdP) на обмен
+    5. Authorization: Bearer <service-token> + скрытые
+       X-Tenant-ID / X-API-Version / X-Request-ID
 ```
-
-### Ключевые свойства
-
-1. **Resource server**: входящий токен проверяется по JWKS IdP (iss/aud/exp/nbf,
-   RS256 pinning против alg-confusion), 401 отдаёт сам fastmcp; scopes для
-   вызова tools дополнительно проверяются в auth-hook'е (`MCP_REQUIRED_SCOPES`).
-2. **On-behalf-of**: вниз уходит не общий статический токен, а обменный —
-   subject = входящий Bearer пользователя, audience = конкретный сервис.
-3. **Per-service токены**: `ServicePolicy.audience` + read/write scopes по
-   HTTP-методу; кэш раздельный на (subject, audience, scopes).
-4. **Stateless / N реплик**: транспорт stateless; кэш обменных токенов и
-   rate limit — в Redis (memory fallback для одной реплики); breaker —
-   per-replica (расхождение допустимо, см. tech debt).
-5. **Секреты**: `MCP_TOKEN_EXCHANGE_CLIENT_SECRET` только из env/K8s Secret;
-   ключ кэша — хэш subject-токена; в логах префикс cache-key + audience/scopes;
-   в тестах RSA-пара генерируется в рантайме (detect-secrets не палит);
-   `.env.example` и `services.example.yaml` — без секретов.
 
 ## Итерация 2 (шаги 1–4): закрытые пробелы
 
-После сверки ветки с ТЗ найдены и закрыты следующие пробелы:
+### Шаг 1 — `MCP_REQUIRED_SCOPES` + проверка в auth-hook'е до exchange
+(`InsufficientScopesError` с actionable-текстом без утечки токена).
 
-### Шаг 1 (защита MCP-сервера)
-- **`MCP_REQUIRED_SCOPES`** — scopes, обязательные для вызова tools. Проверяются
-  в auth-hook'е per-service клиента ДО token exchange; при нехватке —
-  `InsufficientScopesError` с actionable-текстом (какие scopes нужны / что есть,
-  без утечки токена). Парсинг comma-separated env — `field_validator`.
+### Шаг 2 — token exchange
+- `requested_token_type` в форме обмена (полный RFC 8693);
+- стратегии client auth: `BasicClientAuth`/`PostClientAuth` + заглушки
+  `PrivateKeyJwtClientAuth`/`MtlsClientAuth`, конфиг
+  `MCP_TOKEN_EXCHANGE_CLIENT_AUTH`;
+- маппинг ошибок IdP (invalid_grant/invalid_scope/unauthorized_client/
+  invalid_target/unsupported_grant_type) в LLM-friendly текст;
+- `RetryableTokenExchangeError` для 5xx — retry по типу, attempts из политики;
+- TTL кэша `min(expires_in − leeway, MCP_TOKEN_CACHE_MAX_TTL)`.
 
-### Шаг 2 (token exchange)
-- В форму обмена добавлен **`requested_token_type=urn:...:access_token`**
-  (полное соответствие RFC 8693).
-- **Стратегии аутентификации клиента к IdP**: `ClientAuthenticator` protocol +
-  `BasicClientAuth` (дефолт), `PostClientAuth` (dev), заглушки
-  `PrivateKeyJwtClientAuth`/`MtlsClientAuth` с понятными NotImplementedError;
-  конфиг `MCP_TOKEN_EXCHANGE_CLIENT_AUTH`, фабрика `make_client_authenticator`.
-- **Маппинг ошибок IdP** (`invalid_grant` / `invalid_scope` /
-  `unauthorized_client` / `invalid_target` / `unsupported_grant_type`) в
-  LLM-friendly текст с подсказкой, без токенов и stacktrace.
-- **Retry на 5xx IdP**: `RetryableTokenExchangeError` (подкласс) — retry_async
-  повторяет только его и транспортные ошибки, attempts ограничен политикой
-  сервиса (не бесконечно), backoff экспоненциальный.
-- **Потолок TTL кэша**: `min(expires_in − leeway, MCP_TOKEN_CACHE_MAX_TTL)`;
-  in-memory fallback теперь явно логирует предупреждение «not production-ready».
+### Шаг 3 — per-service policy
+- `expose_destructive`, `rate_limit_per_minute`, `api_version` в политике;
+- `RateLimiter(namespace=...)`; `services.example.yaml` (обезличенный).
 
-### Шаг 3 (per-service auth policy)
-- `ServicePolicy`: **`expose_destructive`** и **`rate_limit_per_minute`**
-  (+ парсинг YAML, дефолты False/None).
-- `RateLimiter(namespace=...)`: ключ счётчика = namespace(сервис) + client_id —
-  лимиты разных сервисов не засчитываются друг другу.
-- **`services.example.yaml`** в корне: обезличенные billing/crm, секретов нет
-  (client secret — только env/K8s Secret).
+### Шаг 4 — from_openapi + mount
+- `build_service_route_maps(policy)` (DELETE под флагом expose_destructive);
+- per-service rate limiter через фабрику в `mount_services/create_app`.
 
-### Шаг 4 (from_openapi + mount)
-- **`build_service_route_maps(policy)`**: пока `expose_destructive=false`,
-  DELETE исключается наряду с TRACE/OPTIONS; `/internal|/admin|/health` и
-  длинный хвост — всегда exclude. Sub-серверы строят route maps из политики,
-  а не из глобального списка.
-- **Per-service rate limiter** через `rate_limiter_factory` в
-  `mount_services`/`create_server`/`create_app`: лимит из политики или
-  глобальный дефолт, namespace = имя сервиса, один общий Redis-клиент.
+## Итерация 3 (шаги 5–8): курированные tools, метрики, ready, тесты
 
-### Тесты итерации 2
+### Шаг 5 — курированные tools первого реального сервиса (billing)
 
-| Файл | Покрытие |
-| --- | --- |
-| `test_token_exchange.py` (расширен) | requested_token_type; client_secret_post в теле без Basic-заголовка; маппинг invalid_scope; retryable-флаг 5xx vs 4xx; потолок max_cache_ttl; фабрика стратегий |
-| `tests/test_authz_hardening.py` (новый) | route maps expose_destructive true/false; новые поля политик + дефолты; namespace изолирует счётчики rate limit; required scopes: deny до exchange и happy path |
+- **`executor.DownstreamExecutor`** — вариант Б из ТЗ: явные per-request
+  вызовы. Auth-контекст берётся из fastmcp contextvar на каждый вызов;
+  Authorization передаётся per-request (не через hook и не глобальной
+  переменной) → общий httpx-клиент безопасен, токены пользователей не
+  смешиваются. Пайплайн: required scopes → rate limit → exchange через
+  breaker+retry → HTTP с timeout.
+- **`billing_tools.register_billing_tools`** — 4 tools:
+  `find_customer_by_identifier`, `get_customer_recent_payments` (2 эндпоинта),
+  `get_order_status` (2 эндпоинта + graceful degradation), `search_invoices`.
+- Скрытые параметры не в схеме: `X-Tenant-ID` из claims токена,
+  `X-API-Version` из политики, `X-Request-ID` генерит executor.
+- Шейпинг: `shape_response` (limit/fields/max_chars → truncated/hint);
+  проекция полей отсекает «внутренние» поля billing'а.
+- Ошибки: 400/401/403/**404**/422/5xx → actionable-dict (`format_http_error`,
+  новый分支 404); устойчивость — `rate_limited`/`insufficient_scopes`/
+  `circuit_open`/`request_failed` dict'ами с retry_after.
 
-## Тесты недели 2
+### Шаг 6 — метрики и устойчивость
 
-| Файл | Покрытие |
-| --- | --- |
-| `test_auth.py` | valid/expired/aud/iss/bad-sig/garbage/no-kid, scopes list vs string, фабрика из Settings |
-| `test_token_exchange.py` | поля RFC 8693, Basic/post-auth, cache hit, TTL=expires_in−leeway и потолок, ошибки IdP без утечки subject, ключ кэша |
-| `test_ratelimit.py` | memory + FakeRedis ветки, независимость subject'ов |
-| `test_resilience.py` | breaker open/half-open/reopen/close, retry backoff и non-transport skip |
-| `test_service_policy.py` | YAML, дефолты, валидация name/base_url/audience, дубликаты |
-| `test_authz_hardening.py` | expose_destructive route maps, required scopes, namespace rate limit |
-| `test_downstream.py` | Bearer от имени пользователя, read/write scopes по методу, passthrough без контекста, rate limit |
-| `test_gateway_composition.py` | from_openapi per service, route maps в sub-сервере, mount в корень, пропуск сервиса без спеки |
+- **`metrics.MetricsRegistry`**: counters (`requests_total`, `errors_total`,
+  `token_exchange_total`, `token_exchange_errors_total`), latency
+  (count/sum/max), gauges (`circuit_breaker` per service). Ключи prometheus-
+  style; `GET /metrics` → JSON-снимок.
+- Retry только для идемпотентных методов: GET/HEAD — один транспортный retry,
+  POST и остальные не повторяются никогда (атем в executor'ах обоих путей).
+- Timeout на каждый вызов — из политики сервиса; circuit breaker per-service
+  (не глобальный); открытый breaker → dict с `retry_after_seconds`.
+
+### Шаг 7 — /ready
+
+- Проверки: спека + Redis (если настроен) + **JWKS-probe** (если задан
+  `MCP_OIDC_JWKS_URL`); результаты кэшируются на `checks_cache_ttl=10s`,
+  чтобы K8s-пробы не долбили IdP/Redis.
+- Downstream живым вызовом НЕ пингуется: состояние сервисов видно через
+  gauge `circuit_breaker` в /metrics (кэшированный статус вместо探针).
+
+### Шаг 8 — тесты (матрица сценариев ТЗ)
+
+| # | Сценарий | Где покрыт |
+| --- | --- | --- |
+| 1 | Валидный JWT → доступ | test_auth.py |
+| 2 | Невалидный iss/aud/exp → 401 | test_auth.py |
+| 3 | Недостаточно scopes → 403 | test_auth.py (handle_auth_error) + test_authz_hardening.py (InsufficientScopesError) |
+| 4 | Exchange с правильной audience/scopes | test_token_exchange.py, test_downstream.py |
+| 5 | Нет passthrough входящего токена | test_curated_tools.py (`Bearer svc::user-token-A`), test_log_redaction.py |
+| 6 | Два пользователя — свои токены | test_curated_tools.py (subjects/auth-заголовки раздельные) |
+| 7 | Ключ кэша по sub/audience/scopes | test_token_exchange.py |
+| 8 | TTL ≤ exp токена | test_token_exchange.py (leeway + max_cache_ttl) |
+| 9 | Rate limit срабатывает | test_ratelimit.py, test_downstream.py, namespace в test_authz_hardening.py |
+| 10 | Breaker open после fail_max / close после reset | test_resilience.py |
+| 11 | Логи без Authorization/токенов/секрета | **test_log_redaction.py** (caplog DEBUG, маркеры-секреты) |
+| 12 | Route maps исключают /internal и destructive | test_route_maps.py, test_authz_hardening.py |
+| 13 | Курированный tool: truncated/hint | test_curated_tools.py (30 элементов → 5 + hint) |
+| 14 | 422 → понятная ошибка для LLM | test_curated_tools.py (validation_failed + server_detail) |
+
+Дополнительно: метрики executor'а (test_metrics.py), ready-кэш и JWKS-probe
+(test_health.py), регистрация tools на FastMCP и скрытые параметры в схемах
+(test_curated_tools.py).
+
+### Dev-стенд
+
+`scripts/dev_services.py --name billing` — мок первого реального сервиса:
+поиск клиентов, карточка+платежи, заказ+события, поиск счетов; 404 на
+неизвестные id; «внутренние» поля в ответах — чтобы проекция шейпера была
+видна в smoke.
 
 ## Технический долг / риски
 
 1. **`from_openapi(..., auth=...)`** — kwarg форвардится в конструктор FastMCP;
-   если конкретная сборка 2.x не примет — падение на CI, фикс: собрать root
-   как `FastMCP(auth=...)` и смонтировать legacy-spec сервер внутрь (1 строка).
-2. **Circuit breaker per-replica** — состояние не шарится через Redis.
-   Допустимо (каждая реплика независимо щадит IdP), но при N репликах порог
-   ошибок эффективнно ×N. Вариант: счётчик неудач в Redis.
-3. **Rate limit fixed-window** — граничный всплеск до 2×limit на стыке окон.
-   Acceptable для недели 2; вариант — sliding window (ZSET) при необходимости.
-4. **`RateLimitedError`/`InsufficientScopesError`** всплывают как ошибка
-   инструмента fastmcp, а не через шейпер `format_http_error` (hook живёт в
-   httpx-слое). Кандидат на неделю 3: перехват и форматирование в
-   LLM-friendly вид.
-5. **Имена смонтированных инструментов** (`billing_get_invoice` vs префикс с
-   `__`) зависят от версии fastmcp — фиксируется тестом композиции.
-6. **Redis-кэш обменных токенов хранит значения открытыми** (internal Redis,
-   network policy + ACL assumed). Вариант: envelope-шифрование ключом из KMS.
-7. **`JWTVerifier` fastmcp не используется намеренно** — если команда решит
-   вернуться к нему, `GatewayAuthProvider` заменяется одним конструктором
-   (интерфейс `verify_token` тот же).
-8. **Mиграция mcp 1.x → 2.x** (FastMCP→MCPServer) — по-прежнему отложена,
-   пин в pyproject.
-9. **private_key_jwt/mTLS — заглушки**: интерфейс `ClientAuthenticator` готов,
-   реализация ждёт тестового стенда с JWKS клиента и mTLS-терминацией.
-10. **REQUIRED_SCOPES проверяется только на сервисных вызовах** (auth-hook
-    per-service клиента); meta-tools/curated tools его не требуют — кандидат
-    на неделю 3: единый middleware/обёртка tool-вызова.
+   фикс при несовместимости: root `FastMCP(auth=...)` + mount legacy-сервера.
+2. **Circuit breaker per-replica** — состояние не шарится через Redis
+   (порог эффективнно ×N). Вариант: счётчик неудач в Redis.
+3. **Rate limit fixed-window** — всплеск до 2×limit на стыке окон.
+4. **Ошибки устойчивости** в hook-пути (`from_openapi` tools) всплывают как
+   ошибки инструмента fastmcp; в executor-пути уже dict'и. Кандидат на
+   неделю 3: единый middleware/обёртка для обоих путей.
+5. **Имена смонтированных инструментов** зависят от версии fastmcp —
+   фиксируется тестом композиции.
+6. **Redis-кэш обменных токенов хранит значения открытыми** (internal Redis +
+   ACL assumed). Вариант: envelope-шифрование ключом из KMS.
+7. **`JWTVerifier` fastmcp не используется намеренно** — замена одним
+   конструктором при желании команды.
+8. **Миграция mcp 1.x → 2.x** — отложена, пин в pyproject.
+9. **private_key_jwt/mTLS — заглушки**: интерфейс готов, реализация ждёт стенда.
+10. **REQUIRED_SCOPES проверяется на сервисных вызовах и executor'ах**;
+    meta-tools его не требуют — кандидат: единый tool-call middleware.
+11. **Метрики in-process**: /metrics отдаёт JSON-снимок одной реплики;
+    для агрегации нужен Prometheus scrape (ключи уже prom-style) или Redis.
+12. **Курированные tools только для billing** — регистрация по имени политики
+    (`BILLING_SERVICE_NAME`); обобщение на произвольный сервис — неделя 3.
