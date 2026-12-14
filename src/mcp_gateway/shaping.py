@@ -24,9 +24,7 @@ def project_fields(obj: Any, fields: Sequence[str]) -> Any:
     if isinstance(obj, Mapping):
         return {key: value for key, value in obj.items() if key in wanted}
     if isinstance(obj, list):
-        return [project_fields(item, fields) for item in items] if False else [
-            project_fields(item, fields) for item in obj
-        ]
+        return [project_fields(item, fields) for item in obj]
     return obj
 
 

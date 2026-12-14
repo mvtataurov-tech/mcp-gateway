@@ -1,4 +1,4 @@
-# mcp-gateway — пример per-service auth-политик (MCP_SERVICES_CONFIG).yaml).
+# mcp-gateway — пример per-service auth-политик (MCP_SERVICES_CONFIG_PATH).
 #
 # Значения обезличены (.example). Секретов здесь нет по определению:
 # client secret для token exchange живёт только в env/K8s Secret

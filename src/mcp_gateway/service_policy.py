@@ -38,10 +38,9 @@ class ServicePolicy:
 
     name: str
     base_url: str
-name: str
     audience: str
     spec_path: str | None = None
-    spec_url: None | None = None
+    spec_url: str | None = None
     scopes_read: tuple[str, ...] = ("read",)
     scopes_write: tuple[str, ...] = ("write",)
     timeout: float = 30.0
@@ -55,6 +54,12 @@ name: str
     rate_limit_per_minute: int | None = None
     # Значение скрытого заголовка X-API-Version (None → заголовок не ставим).
     api_version: str | None = None
+
+    def scopes_for_method(self, method: str) -> tuple[str, ...]:
+        """Read- scopes для GET/HEAD, write — для остальных."""
+        if method.upper() in _READ_METHODS:
+            return self.scopes_read
+        return self.scopes_write
 
 
 def _as_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -82,9 +87,9 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
         if not isinstance(entry, dict):
             continue
         name = str(entry.get("name") or "").strip()
-        base_url = str(base_url_raw := entry.get("base_url")) if False else None  # placeholder
+        base_url_raw = str(entry.get("base_url") or "").strip()
         audience = str(entry.get("audience") or "").strip()
-        if not (name and base_url and audience):
+        if not (name and base_url_raw and audience):
             raise ValueError(
                 f"Политика сервиса {name or '<без имени>'}: обязательны name, base_url, audience"
             )
@@ -102,7 +107,7 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
         policies.append(
             ServicePolicy(
                 name=name,
-                base_url=base_url.rstrip("/"),
+                base_url=base_url_raw.rstrip("/"),
                 audience=audience,
                 spec_path=(str(entry["spec_path"]) if entry.get("spec_path") else None),
                 spec_url=(str(entry["spec_url"]) if entry.get("spec_url") else None),

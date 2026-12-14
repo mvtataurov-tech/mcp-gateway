@@ -34,7 +34,7 @@ from .downstream import InsufficientScopesError, RateLimitedError
 from .metrics import MetricsRegistry
 from .resilience import CircuitBreaker, retry_async
 from .service_policy import ServicePolicy
-from .token_exchange import RetryableTokenExchangeError, TokenExchangeClient
+from .token_exchange import RetryableTokenExchangeError, TokenExchangeClient, ServiceToken
 
 logger = logging.getLogger(__name__)
 
@@ -72,10 +72,6 @@ def current_executor_context() -> ExecutorContext | None:
         access = get_access_token()
     except Exception:  # noqa: BLE001 — нет контекста ≠ падение запроса
         return None
-    return _context_from_access(access)
-
-
-def _context_from_access(access: Any) -> ExecutorContext | None:
     if access is None or not getattr(access, "token", None):
         return None
     return ExecutorContext(
@@ -111,8 +107,8 @@ class DownstreamExecutor:
         self._required_scopes = tuple(required_scopes)
         self._metrics = metrics
         if metrics is not None:
-            # Gauge состояния breaker'а виден в /metrics (кэшированный статус —
-            # readiness не дёргает downstream живым вызовом).
+            # Gauge состояния breaker'а виден в /metrics: readiness не дёргает
+            # downstream живым вызовом, состояние видно здесь.
             metrics.register_gauge(
                 "circuit_breaker", lambda: {policy.name: self._breaker.state}
             )
@@ -128,14 +124,12 @@ class DownstreamExecutor:
     def breaker(self) -> CircuitBreaker:
         return self._breaker
 
-    async def _service_token(self, subject_token: str, scopes: Sequence[str]):
+    async def _service_token(self, subject_token: str, scopes: Sequence[str]) -> ServiceToken:
         """Exchange с метриками и retry (transport + 5xx IdP)."""
         assert self._exchange is not None  # noqa: S101 — гарантировано вызывающим
         if self._metrics is not None:
-            self._metrics.incr("token_exchange_total", service=policy_name(self))
+            self._metrics.incr("token_exchange_total", service=self._policy.name)
         try:
-            from .resilience import retry_async as _retry  # noqa: F401 — alias-страховка
-
             return await retry_async(
                 lambda: self._exchange.get_service_token(
                     subject_token=subject_token,
@@ -147,7 +141,7 @@ class DownstreamExecutor:
             )
         except Exception:
             if self._metrics is not None:
-                self._metrics.incr("token_exchange_errors_total", service=policy_name(self))
+                self._metrics.incr("token_exchange_errors_total", service=self._policy.name)
             raise
 
     async def call(
@@ -227,12 +221,7 @@ class DownstreamExecutor:
             "latency_seconds", time.monotonic() - started, service=self._policy.name
         )
         if error:
-            self._metrics.incr("errors_total", service=policy_name(self))
+            self._metrics.incr("errors_total", service=self._policy.name)
 
     async def aclose(self) -> None:
         await self._client.aclose()
-
-
-def policy_name(executor: DownstreamExecutor) -> str:
-    """Имя сервиса из политики executor'а (для меток метрик)."""
-    return executor._policy.name  # noqa: SLF001 — доступ внутри одного модуля

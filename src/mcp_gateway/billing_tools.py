@@ -17,7 +17,7 @@ request_failed) — тоже dict'и с retry_after, а не stacktrace.
 """
 
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 import httpx

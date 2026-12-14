@@ -7,7 +7,7 @@
 Результаты проверок кэшируются на ``checks_cache_ttl`` секунд, чтобы K8s-пробы
 не долбили IdP и Redis на каждый readiness. Downstream-сервисы живым вызовом
 НЕ пингуются: их состояние видно через gauge circuit_breaker в /metrics —
-иначе readiness-探针 роняли бы боевой API.
+иначе readiness-пробы роняли бы боевой API.
 """
 
 import logging
@@ -46,20 +46,17 @@ class _CheckCache:
         return self._result
 
 
-class _CheckCache:
-
-class _CheckCache:
-
-class _CheckCache:
-
-class _CheckCache:  # noqa: F811 — артефакт генерации
-
 def get_health_router(
     spec_ready: Callable[[], bool] | None = None,
     *,
     jwks_probe: Callable[[], Awaitable[None]] | None = None,
     checks_cache_ttl: float = 10.0,
 ) -> APIRouter:
+    """Роутер /health + /ready без глобального состояния.
+
+    Проверку спеки передают колбэком из ``create_app()``; JWKS-пробу —
+    фабрикой там же (только если MCP_OIDC_JWKS_URL настроен).
+    """
     router = APIRouter()
     cache = _CheckCache(checks_cache_ttl)
 
@@ -98,7 +95,9 @@ def get_health_router(
     @router.get("/ready")
     async def readiness_check() -> dict[str, Any]:
         if cache.fresh():
-            return cache.result  # type: ignore[return-value]
+            cached = cache.result
+            assert cached is not None  # noqa: S101 — fresh ⇒ result задан
+            return cached
         result = await _run_checks()
         cache.store(result)
         return result
