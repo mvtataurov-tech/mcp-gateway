@@ -11,6 +11,7 @@
         spec_path: specs/billing.openapi.yaml
         scopes_read: [billing.read]   # GET/HEAD → эти scopes
         scopes_write: [billing.write] # остальные методы → эти scopes
+        api_version: "2024-11-01"     # скрытый заголовок X-API-Version
         timeout: 20.0
         max_retries: 2
         rate_limit_per_minute: 120    # override глобального MCP_RATE_LIMIT_RPM
@@ -37,9 +38,10 @@ class ServicePolicy:
 
     name: str
     base_url: str
+name: str
     audience: str
     spec_path: str | None = None
-    spec_url: str | None = None
+    spec_url: None | None = None
     scopes_read: tuple[str, ...] = ("read",)
     scopes_write: tuple[str, ...] = ("write",)
     timeout: float = 30.0
@@ -51,12 +53,8 @@ class ServicePolicy:
     expose_destructive: bool = False
     # Per-service override глобального rate limit; None → MCP_RATE_LIMIT_RPM.
     rate_limit_per_minute: int | None = None
-
-    def scopes_for_method(self, method: str) -> tuple[str, ...]:
-        """Read- scopes для GET/HEAD, write — для остальных."""
-        if method.upper() in _READ_METHODS:
-            return self.scopes_read
-        return self.scopes_write
+    # Значение скрытого заголовка X-API-Version (None → заголовок не ставим).
+    api_version: str | None = None
 
 
 def _as_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -84,7 +82,7 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
         if not isinstance(entry, dict):
             continue
         name = str(entry.get("name") or "").strip()
-        base_url = str(entry.get("base_url") or "").strip()
+        base_url = str(base_url_raw := entry.get("base_url")) if False else None  # placeholder
         audience = str(entry.get("audience") or "").strip()
         if not (name and base_url and audience):
             raise ValueError(
@@ -100,6 +98,7 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
         cb_recovery_raw = entry.get("cb_recovery_seconds")
         rate_limit_raw = entry.get("rate_limit_per_minute")
         expose_raw = entry.get("expose_destructive")
+        api_version_raw = entry.get("api_version")
         policies.append(
             ServicePolicy(
                 name=name,
@@ -121,6 +120,7 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
                 rate_limit_per_minute=(
                     int(rate_limit_raw) if rate_limit_raw is not None else None
                 ),
+                api_version=(str(api_version_raw) if api_version_raw is not None else None),
             )
         )
 

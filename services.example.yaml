@@ -1,4 +1,4 @@
-# mcp-gateway — пример per-service auth-политик (MCP_SERVICES_CONFIG_PATH).
+# mcp-gateway — пример per-service auth-политик (MCP_SERVICES_CONFIG).yaml).
 #
 # Значения обезличены (.example). Секретов здесь нет по определению:
 # client secret для token exchange живёт только в env/K8s Secret
@@ -10,6 +10,7 @@ services:
     spec_path: specs/billing.openapi.yaml  # pinned-спека (файл в образе)
     scopes_read: [billing.read]            # GET/HEAD → эти scopes обмена
     scopes_write: [billing.write]          # остальные методы → эти scopes
+    api_version: "2024-11-01"              # скрытый заголовок X-API-Version
     timeout: 20.0
     max_retries: 2
     rate_limit_per_minute: 120             # override MCP_RATE_LIMIT_RPM
@@ -23,6 +24,7 @@ services:
     spec_path: specs/crm.openapi.yaml
     scopes_read: [crm.read]
     scopes_write: [crm.write]
+    api_version: "2025-01-15"
     timeout: 15.0
     max_retries: 2
     rate_limit_per_minute: 200
