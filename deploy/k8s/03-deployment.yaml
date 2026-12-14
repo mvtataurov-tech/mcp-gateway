@@ -1,6 +1,6 @@
-# Deployment mcp-gateway: 2 реплики, stateless (Redis для кэша/rate limit),
-# rolling update без недоступности. Image перезаписывает scripts/deploy.sh
-# через kubectl set image.
+# Deployment mcp-gateway: 2 реплики, stateless (Redis — опциональный backend,
+# в baseline memory/local не нужен), rolling update без недоступности.
+# Image перезаписывает scripts/deploy.sh через kubectl set image.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -50,6 +50,8 @@ spec:
             - name: tmp
               mountPath: /tmp
           readinessProbe:
+            # Redis проверяется только если какой-то backend=redis;
+            # в baseline (memory/local) /ready не зависит от Redis.
             httpGet:
               path: /ready
               port: http
@@ -57,6 +59,7 @@ spec:
             periodSeconds: 10
             failureThreshold: 3
           livenessProbe:
+            # Чистый liveness процесса — Redis никогда не проверяет.
             httpGet:
               path: /health
               port: http

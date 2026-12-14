@@ -1,0 +1,13 @@
+apiVersion: v2
+name: mcp-gateway
+description: >-
+  MCP Streamable HTTP Gateway для внутренних микросервисов.
+  Redis — опциональный backend (token cache / rate limit), не зависимость:
+  в baseline (memory/local) чарт деплоится без него.
+type: application
+version: 0.4.0
+appVersion: "0.4.0"
+keywords:
+  - mcp
+  - gateway
+  - llm

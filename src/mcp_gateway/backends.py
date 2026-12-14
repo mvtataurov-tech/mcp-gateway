@@ -1,0 +1,295 @@
+"""State/limit backends: кэш обменных токенов + rate limiter. Redis — опционален.
+
+Главное правило: mcp-gateway стартует, проходит /ready и выполняет tools
+без REDIS_URL. Redis — явный выбор backend'а (backend=redis), а не зависимость:
+
+  * TokenCache:   none (NoopTokenCache) | memory (MemoryTTLCache) | redis;
+  * RateLimiter:  off (DisabledRateLimiter) | local (LocalTokenBucketRateLimiter,
+    per-pod) | redis (RedisRateLimiter — точный distributed limit);
+  * Circuit breaker всегда local per-pod — см. resilience.py.
+
+Нет silent fallback redis → memory/local: переключение backend'а меняет
+семантику лимита/кэша (глобальный vs per-pod), поэтому это явный выбор в
+конфигурации. Если backend=redis без MCP_REDIS_URL — fail fast на старте
+(валидатор Settings + guard здесь, вторая линия обороны).
+"""
+
+import asyncio
+import logging
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from .config import Settings
+
+logger = logging.getLogger(__name__)
+
+_TOKEN_CACHE_PREFIX = "mcp-gw:tx:"
+_RATE_LIMIT_PREFIX = "mcp-gw:rl:"
+
+
+# --- TokenCache -------------------------------------------------------------------
+
+
+class TokenCache(Protocol):
+    """Кэш обменных токенов: get/set/delete с TTL."""
+
+    async def get(self, key: str) -> str | None: ...
+    async def set(self, key: str, value: str, ttl_seconds: int) -> None: ...
+    async def delete(self, key: str) -> None: ...
+
+
+class NoopTokenCache:
+    """backend=none: не кэшировать; каждый вызов идёт в token exchange.
+
+    Допустимый режим (IdP выдерживает нагрузку), но число обменом может вырасти
+    до числа активных реплик на пользователя/audience/scopes — следите за
+    token_exchange_total и latency IdP (docs/state-backends.md).
+    """
+
+    async def get(self, key: str) -> str | None:
+        return None
+
+    async def set(self, key: str, value: str, ttl_seconds: int) -> None:
+        return None
+
+    async def delete(self, key: str) -> None:
+        return None
+
+
+class MemoryTTLCache:
+    """Bounded TTL/LRU кэш внутри процесса (backend=memory).
+
+    * Ограничен по размеру (token_cache_max_entries), при переполнении
+      вытесняется LRU-запись;
+    * TTL по monotonic-часам; просроченная запись удаляется на чтении;
+    * asyncio.Lock — безопасность при конкурентных tool-вызовах одного loop'а;
+    * очищается при рестарте: это per-pod кэш, а не общее состояние.
+    """
+
+    def __init__(self, max_entries: int = 5000) -> None:
+        self._max_entries = max(1, max_entries)
+        self._data: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._lock = asyncio.Lock()
+
+    async def get(self, key: str) -> str | None:
+        async with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                return None
+            value, expires_at = entry
+            if time.monotonic() >= expires_at:
+                del self._data[key]
+                return None
+            self._data.move_to_end(key)  # LRU touch
+            return value
+
+    async def set(self, key: str, value: str, ttl_seconds: int) -> None:
+        ttl = max(1.0, float(ttl_seconds))
+        async with self._lock:
+            self._data.pop(key, None)
+            self._data[key] = (value, time.monotonic() + ttl)
+            while len(self._data) > self._max_entries:
+                self._data.popitem(last=False)  # самая старая / LRU
+
+    async def delete(self, key: str) -> None:
+        async with self._lock:
+            self._data.pop(key, None)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+class RedisTokenCache:
+    """Общий кэш между репликами (backend=redis). Требует MCP_REDIS_URL."""
+
+    def __init__(self, redis_url: str | None = None, *, client: Any | None = None) -> None:
+        if client is not None:
+            self._client = client  # инъекция для тестов
+        else:
+            _require_redis_url(redis_url, "TOKEN_CACHE_BACKEND=redis")
+            import redis.asyncio as aioredis  # ленивый импорт: нужен только с Redis
+
+            self._client = aioredis.from_url(redis_url)
+
+    async def get(self, key: str) -> str | None:
+        value = await self._client.get(_TOKEN_CACHE_PREFIX + key)
+        if isinstance(value, bytes):
+            return value.decode()
+        return value
+
+    async def set(self, key: str, value: str, ttl_seconds: int) -> None:
+        await self._client.set(
+            _TOKEN_CACHE_PREFIX + key, value, ex=max(1, int(ttl_seconds))
+        )
+
+    async def delete(self, key: str) -> None:
+        await self._client.delete(_TOKEN_CACHE_PREFIX + key)
+
+    async def ping(self) -> None:
+        """Readiness-проба: Redis обязателен только при backend=redis."""
+        pong = await self._client.ping()
+        if not pong:
+            raise ConnectionError("Redis PING вернул falsy")
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+
+# --- RateLimiter ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RateLimitDecision:
+    """Результат одной проверки allow()."""
+
+    allowed: bool
+    remaining: int
+    retry_after: float  # секунд до пополнения окна (0 если разрешено)
+
+
+class RateLimiterBackend(Protocol):
+    async def allow(
+        self, key: str, limit: int, window_seconds: float
+    ) -> RateLimitDecision: ...
+
+
+class DisabledRateLimiter:
+    """backend=off: gateway не лимитит; полагаемся на IdP/ingress/downstream."""
+
+    async def allow(
+        self, key: str, limit: int, window_seconds: float
+    ) -> RateLimitDecision:
+        return RateLimitDecision(allowed=True, remaining=limit, retry_after=0.0)
+
+
+class LocalTokenBucketRateLimiter:
+    """Per-pod token bucket (backend=local).
+
+    * Ключ = sub/client_id (+ namespace сервиса); capacity = limit,
+      пополнение = limit / window_seconds токенов в секунду;
+    * Защищает процесс от залётного вызывающего — НЕ точный глобальный
+      security boundary: effective global limit ≈ local_limit × replicas
+      (docs/state-backends.md);
+    * Ограниченное число ключей с вытеснением наименее активных.
+    """
+
+    def __init__(self, max_keys: int = 10_000) -> None:
+        self._buckets: dict[str, list[float]] = {}
+        self._max_keys = max(1, max_keys)
+        self._lock = asyncio.Lock()
+
+    async def allow(
+        self, key: str, limit: int, window_seconds: float
+    ) -> RateLimitDecision:
+        capacity = max(1.0, float(limit))
+        refill_per_sec = capacity / max(1.0, float(window_seconds))
+        now = time.monotonic()
+        async with self._lock:
+            tokens, last_refill = self._buckets.get(key, (capacity, now))
+            tokens = min(capacity, tokens + max(0.0, now - last_refill) * refill_per_sec)
+            allowed = tokens >= 1.0
+            if allowed:
+                tokens -= 1.0
+            self._buckets[key] = [tokens, now]
+            self._evict_if_needed()
+        retry_after = 0.0 if allowed else (1.0 - tokens) / refill_per_sec
+        return RateLimitDecision(
+            allowed=allowed, remaining=max(0, int(tokens)), retry_after=retry_after
+        )
+
+    def _evict_if_needed(self) -> None:
+        while len(self._buckets) > self._max_keys:
+            oldest = min(self._buckets, key=lambda k: self._buckets[k][1])
+            del self._buckets[oldest]
+
+
+class RedisRateLimiter:
+    """Fixed-window limiter в Redis (backend=redis): точный distributed limit.
+
+    Ключ содержит номер окна ``now // window_seconds``; счётчик сбрасывается
+    сам по TTL. Одно соединение на процесс (общее для per-service лимитеров).
+    """
+
+    def __init__(self, redis_url: str | None = None, *, client: Any | None = None) -> None:
+        if client is not None:
+            self._client = client  # инъекция для тестов
+        else:
+            _require_redis_url(redis_url, "RATE_LIMIT_BACKEND=redis")
+            import redis.asyncio as aioredis
+
+            self._client = aioredis.from_url(redis_url)
+
+    async def allow(
+        self, key: str, limit: int, window_seconds: float
+    ) -> RateLimitDecision:
+        window = max(1.0, float(window_seconds))
+        window_id = int(time.time() // window)
+        rl_key = f"{_RATE_LIMIT_PREFIX}{key}:{window_id}"
+        count = int(await self._client.incr(rl_key))
+        if count == 1:
+            await self._client.expire(rl_key, int(window) + 1)
+        ttl_raw = await self._client.ttl(rl_key)
+        retry_after = (
+            float(ttl_raw) if isinstance(ttl_raw, (int, float)) and ttl_raw > 0 else window
+        )
+        allowed = count <= limit
+        return RateLimitDecision(
+            allowed=allowed,
+            remaining=max(0, limit - count),
+            retry_after=retry_after if not allowed else 0.0,
+        )
+
+
+# --- Фабрики ---------------------------------------------------------------------------
+
+
+def _require_redis_url(redis_url: str | None, what: str) -> None:
+    """Fail-fast guard (вторая линия обороны после валидатора Settings)."""
+    if not redis_url:
+        raise ValueError(
+            f"Backend {what} требует MCP_REDIS_URL. Задайте REDIS_URL или "
+            "переключите backend на memory/local/off — silent fallback не "
+            "делается (меняется семантика лимита/кэша)."
+        )
+
+
+def redis_required_by_backends(settings: Settings) -> bool:
+    """Redis обязателен для readiness только если какой-то backend=redis."""
+    return (
+        settings.token_cache_backend == "redis"
+        or settings.rate_limit_backend == "redis"
+    )
+
+
+def build_token_cache(settings: Settings) -> TokenCache:
+    """Кэш токенов по конфигу: none | memory | redis. Без silent fallback."""
+    backend = settings.token_cache_backend
+    if backend == "none":
+        return NoopTokenCache()
+    if backend == "memory":
+        return MemoryTTLCache(max_entries=settings.token_cache_max_entries)
+    _require_redis_url(settings.redis_url, "TOKEN_CACHE_BACKEND=redis")
+    return RedisTokenCache(settings.redis_url)
+
+
+def build_rate_limiter_backend(settings: Settings) -> RateLimiterBackend:
+    """Rate limiter по конфигу: off | local | redis. Без silent fallback."""
+    backend = settings.rate_limit_backend
+    if backend == "off":
+        return DisabledRateLimiter()
+    if backend == "local":
+        return LocalTokenBucketRateLimiter()
+    _require_redis_url(settings.redis_url, "RATE_LIMIT_BACKEND=redis")
+    return RedisRateLimiter(settings.redis_url)
+
+
+def describe_backends(settings: Settings) -> str:
+    """Одна строка для лога старта (наблюдаемость выбора backend'ов)."""
+    return (
+        f"token_cache={settings.token_cache_backend} "
+        f"rate_limit={settings.rate_limit_backend} "
+        f"circuit_breaker={settings.circuit_breaker_backend} "
+        f"redis={'set' if settings.redis_url else 'unset'}"
+    )

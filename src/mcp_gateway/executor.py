@@ -10,8 +10,9 @@ X-API-Version (из политики) и X-Request-ID (генерится на �
 
 Пайплайн ``call()``:
   1. REQUIRED_SCOPES gate (scopes вызывающего);
-  2. Rate limit по client_id (namespace = сервис);
-  3. Token exchange через breaker + retry (transport / 5xx IdP);
+  2. Rate limit по client_id (backend off|local|redis; namespace = сервис);
+  3. Token exchange через breaker + retry (transport / 5xx IdP); tenant из
+     claims уходит в ключ кэша обменного токена;
   4. HTTP-вызов с timeout; идемпотентные методы (GET/HEAD) получают один
      транспортный retry — неидемпотентные не повторяются никогда;
   5. Метрики: requests_total / errors_total / latency_seconds /
@@ -124,8 +125,14 @@ class DownstreamExecutor:
     def breaker(self) -> CircuitBreaker:
         return self._breaker
 
-    async def _service_token(self, subject_token: str, scopes: Sequence[str]) -> ServiceToken:
-        """Exchange с метриками и retry (transport + 5xx IdP)."""
+    async def _service_token(
+        self, subject_token: str, scopes: Sequence[str], *, tenant: str | None = None
+    ) -> ServiceToken:
+        """Exchange с метриками и retry (transport + 5xx IdP).
+
+        token_exchange_total инкрементится на КАЖДЫЙ вызов — при
+        TOKEN_CACHE_BACKEND=none это число и есть число реальных обменом.
+        """
         assert self._exchange is not None  # noqa: S101 — гарантировано вызывающим
         if self._metrics is not None:
             self._metrics.incr("token_exchange_total", service=self._policy.name)
@@ -135,6 +142,7 @@ class DownstreamExecutor:
                     subject_token=subject_token,
                     audience=self._policy.audience,
                     scopes=scopes,
+                    tenant=tenant,
                 ),
                 attempts=self._policy.max_retries,
                 retry_on=(httpx.TransportError, RetryableTokenExchangeError),
@@ -170,25 +178,29 @@ class DownstreamExecutor:
             headers.update(extra_headers)
 
         context = current_executor_context()
+        tenant: str | None = None
         if context is not None:
             # 1. Scopes gateway'а: хотя бы один из required_scopes.
             if self._required_scopes and not set(context.scopes) & set(self._required_scopes):
                 raise InsufficientScopesError(
                     policy.name, list(self._required_scopes), sorted(context.scopes)
                 )
-            # 2. Rate limit по вызывающему (namespace = сервис).
+            # 2. Rate limit по вызывающему (backend off|local|redis).
             if self._rate_limiter is not None:
                 result = await self._rate_limiter.check(context.client_id)
                 if not result.allowed:
                     raise RateLimitedError(context.client_id, result.retry_after)
             # Скрытые параметры: tenant из claims, не из схемы tool'а.
-            tenant = context.claims.get("tenant_id")
-            if tenant:
-                headers["X-Tenant-ID"] = str(tenant)
+            raw_tenant = context.claims.get("tenant_id")
+            if raw_tenant:
+                tenant = str(raw_tenant)
+                headers["X-Tenant-ID"] = tenant
             # 3. Exchange под целевой сервис (через breaker).
             token = await self._breaker.call(
                 lambda: self._service_token(
-                    context.token, tuple(scopes or policy.scopes_for_method(method))
+                    context.token,
+                    tuple(scopes or policy.scopes_for_method(method)),
+                    tenant=tenant,
                 )
             )
             headers["Authorization"] = f"Bearer {token.access_token}"

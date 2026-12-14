@@ -31,7 +31,12 @@ class StubExchange:
         self.calls: list[tuple[str, str, tuple[str, ...]]] = []
 
     async def get_service_token(
-        self, subject_token: str, audience: str, scopes: Any
+        self,
+        subject_token: str,
+        audience: str,
+        scopes: Any,
+        *,
+        tenant: str | None = None,
     ) -> ServiceToken:
         self.calls.append((subject_token, audience, tuple(scopes)))
         return ServiceToken(access_token="svc-token", expires_at=time.time() + 300)

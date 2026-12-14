@@ -2,8 +2,13 @@
 
 Вызовы вниз идут от имени пользователя/клиента: входящий Bearer используется
 как ``subject_token``, а сервису выдаётся новый токен с ``audience=<сервис>``
-и его scopes. Кэш — Redis (shared между репликами, stateless-гейтвей) или
-in-process fallback для одиночной реплики.
+и его scopes. Кэш выбирается backend'ом (backends.py, Redis опционален):
+  * none   — NoopTokenCache: каждый вызов делает exchange (видимо в
+    token_exchange_total); допустимо, но следите за IdP latency/throttling;
+  * memory — MemoryTTLCache: bounded TTL/LRU внутри процесса (per-pod);
+  * redis  — RedisTokenCache: общий кэш между репликами.
+Trade-off без общего кэша: число exchange может вырасти до числа активных
+реплик на одного пользователя/audience/scopes — docs/state-backends.md.
 
 Аутентификация клиента перед IdP — стратегия: client_secret_basic (дефолт),
 client_secret_post (dev); private_key_jwt/mTLS — интерфейс + заглушки под
@@ -12,7 +17,8 @@ client_secret_post (dev); private_key_jwt/mTLS — интерфейс + загл
 
 Гигиена секретов:
   * client_id/client_secret — только из env (MCP_TOKEN_EXCHANGE_*), не в коде;
-  * ключ кэша строится из SHA-256 subject-токена — сам subject в Redis не светится;
+  * ключ кэша строится из sub/client_id JWT (или SHA-256 токена, если это
+    не JWT) + audience + scopes + tenant — сам subject-токен нигде не светится;
   * в логах — лишь префикс cache-key, audience и scopes.
 """
 
@@ -27,12 +33,13 @@ from typing import Any, Protocol
 
 import httpx
 
+from .backends import MemoryTTLCache, RedisTokenCache, TokenCache
+
 logger = logging.getLogger(__name__)
 
 GRANT_TYPE_TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 SUBJECT_TOKEN_TYPE_ACCESS = "urn:ietf:params:oauth:token-type:access_token"
 REQUESTED_TOKEN_TYPE_ACCESS = "urn:ietf:params:oauth:token-type:access_token"
-_CACHE_PREFIX = "mcp-gw:tx:"
 # Пол обменных токенов в кэше: даже если IdP врёт про expires_in — не кладём надолго.
 _MIN_TTL_SECONDS = 30
 
@@ -84,75 +91,44 @@ class ServiceToken:
     expires_at: float  # unix time
 
 
-class TokenCache(Protocol):
-    async def get(self, key: str) -> str | None: ...
-    async def set(self, key: str, value: str, ttl_seconds: int) -> None: ...
+def _identity_from_subject(subject_token: str) -> str:
+    """Идентичность для ключа кэша: sub/client_id из JWT payload ИЛИ sha256.
 
-
-class MemoryTokenCache:
-    """In-process кэш (одна реплика / тесты). TTL — по monotonic-часам.
-
-    ⚠️ Не production-ready для N реплик: каждый pod кэширует у себя и ходит
-    на IdP независимо. Production — RedisTokenCache (MCP_REDIS_URL).
+    Верификация здесь не нужна: ключ используется только для поиска записи
+    в собственном кэше, а значение перепроверяется по expires_at на чтении.
+    sub вместо хэша subject-токена даёт устойчивость кэша к ротации входящего
+    токена (новый токен того же пользователя — тот же ключ).
     """
-
-    def __init__(self) -> None:
-        self._data: dict[str, tuple[str, float]] = {}
-
-    async def get(self, key: str) -> str | None:
-        entry = self._data.get(key)
-        if entry is None:
-            return None
-        value, expires_at = entry
-        if time.monotonic() >= expires_at:
-            del self._data[key]
-            return None
-        return value
-
-    async def set(self, key: str, value: str, ttl_seconds: int) -> None:
-        self._data[key] = (value, time.monotonic() + max(1, int(ttl_seconds)))
+    parts = subject_token.split(".")
+    if len(parts) == 3:
+        try:
+            padded = parts[1] + "=" * (-len(parts[1]) % 4)
+            payload: Any = json.loads(base64.urlsafe_b64decode(padded))
+            for claim in ("sub", "client_id"):
+                value = payload.get(claim) if isinstance(payload, dict) else None
+                if value:
+                    return f"{claim}:{value}"
+        except (ValueError, TypeError):
+            pass
+    return "sha256:" + hashlib.sha256(subject_token.encode()).hexdigest()[:32]
 
 
-class RedisTokenCache:
-    """Redis-кэш: общий для всех реплик K8s (stateless-требование недели 2)."""
+def _cache_key(
+    subject_token: str, audience: str, scopes: Sequence[str], *, tenant: str | None = None
+) -> str:
+    """Ключ = hash(identity(sub/client_id) | audience | sorted scopes | tenant).
 
-    def __init__(self, redis_url: str) -> None:
-        import redis.asyncio as aioredis  # ленивый импорт: нужен только с Redis
-
-        self._client = aioredis.from_url(redis_url)
-
-    async def get(self, key: str) -> str | None:
-        value = await self._client.get(_CACHE_PREFIX + key)
-        if isinstance(value, bytes):
-            return value.decode()
-        return value
-
-    async def set(self, key: str, value: str, ttl_seconds: int) -> None:
-        await self._client.set(_CACHE_PREFIX + key, value, ex=max(1, int(ttl_seconds)))
-
-    async def aclose(self) -> None:
-        await self._client.aclose()
-
-
-def make_token_cache(redis_url: str | None) -> TokenCache:
-    """Redis при настроенном URL, иначе in-process fallback."""
-    if redis_url:
-        return RedisTokenCache(redis_url)
-    logger.warning(
-        "REDIS_URL не задан — кэш обменных токенов in-memory "
-        "(не production-ready для нескольких реплик)"
+    Сам subject-токен в ключ не попадает — только идентичность или её хэш;
+    разные пользователи/audience/scopes не попадают в один ключ.
+    """
+    material = "|".join(
+        (
+            _identity_from_subject(subject_token),
+            audience,
+            " ".join(sorted(scopes)),
+            tenant or "",
+        )
     )
-    return MemoryTokenCache()
-
-
-def _cache_key(subject_token: str, audience: str, scopes: Sequence[str]) -> str:
-    """Ключ из хэша subject-токена + audience + отсортированных scopes.
-
-    Сам subject-токен в ключ не попадает — только его SHA-256 (пересечение
-    пользователя/клиента и целевого токена без утечки секрета в Redis).
-    """
-    subject_hash = hashlib.sha256(subject_token.encode()).hexdigest()[:32]
-    material = f"{subject_hash}|{audience}|{' '.join(sorted(scopes))}"
     return hashlib.sha256(material.encode()).hexdigest()
 
 
@@ -282,8 +258,8 @@ class TokenExchangeClient:
     """Обмен subject-токена на токен конкретного сервиса (RFC 8693).
 
     Client-авторизация к IdP — стратегия ``ClientAuthenticator`` (по умолчанию
-    HTTP Basic). Кэш учитывает leeway и потолок TTL: токен кладётся с
-    ``min(expires_in - leeway, max_cache_ttl)``, чтобы не отдать почти
+    HTTP Basic). Кэш учитывает safety margin и потолок TTL: токен кладётся с
+    ``min(expires_in - margin, max_cache_ttl)``, чтобы не отдать почти
     истёкший токен и не пережить ротацию ключей надолго.
     """
 
@@ -310,9 +286,14 @@ class TokenExchangeClient:
         self._max_cache_ttl = max_cache_ttl
 
     async def get_service_token(
-        self, subject_token: str, audience: str, scopes: Sequence[str]
+        self,
+        subject_token: str,
+        audience: str,
+        scopes: Sequence[str],
+        *,
+        tenant: str | None = None,
     ) -> ServiceToken:
-        key = _cache_key(subject_token, audience, tuple(scopes))
+        key = _cache_key(subject_token, audience, tuple(scopes), tenant=tenant)
 
         if self._cache is not None:
             cached = await self._cache.get(key)
@@ -373,3 +354,23 @@ class TokenExchangeClient:
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
+
+
+# --- Legacy-алиасы (неделя 2) ---------------------------------------------------------
+
+MemoryTokenCache = MemoryTTLCache
+
+
+def make_token_cache(redis_url: str | None) -> TokenCache:
+    """Legacy-фабрика: Redis при настроенном URL, иначе in-process кэш.
+
+    Канонический путь теперь — ``build_token_cache(settings)`` из backends.py
+    (явный выбор backend'а); обёртка оставлена для скриптов и тестов.
+    """
+    if redis_url:
+        return RedisTokenCache(redis_url)
+    logger.warning(
+        "REDIS_URL не задан — кэш обменных токенов in-memory "
+        "(per-pod; общий кэш — TOKEN_CACHE_BACKEND=redis)"
+    )
+    return MemoryTTLCache()

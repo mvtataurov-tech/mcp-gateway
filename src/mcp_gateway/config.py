@@ -6,11 +6,24 @@
 
 Секреты (client secret token exchange) приходят только из env / K8s Secret —
 в коде и .env.example их нет, только пустые плейсхолдеры.
+
+State backends (Redis — опциональный backend, не зависимость):
+  * ``token_cache_backend``: none | memory | redis;
+  * ``rate_limit_backend``: off | local | redis;
+  * ``circuit_breaker_backend``: local (per-pod; Redis — кандидат недели 3+).
+Backend=redis требует ``redis_url`` — валидатор роняет старт с понятной ошибкой
+(fail fast). Silent fallback redis → memory/local НЕ делается намеренно:
+меняется семантика лимита/кэша (глобальный vs per-pod) — см. docs/state-backends.md.
+
+Поля backend'ов принимают оба имени env-переменной: с префиксом ``MCP_``
+(конвенция репозитория) и без него (имена из ТЗ, как в .env.example):
+``AliasChoices("TOKEN_CACHE_BACKEND", "MCP_TOKEN_CACHE_BACKEND")``.
 """
 
 from functools import lru_cache
+from typing import Literal
 
-from pydantic import field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -29,7 +42,11 @@ class Settings(BaseSettings):
     openapi_spec_url: str | None = None
     openapi_spec_path: str | None = None
 
-    redis_url: str | None = None
+    # Redis — опциональный backend. Задаётся ТОЛЬКО если какой-то backend=redis;
+    # для Redis-free baseline (memory/local/off) не требуется и не проверяется.
+    redis_url: str | None = Field(
+        None, validation_alias=AliasChoices("MCP_REDIS_URL", "REDIS_URL")
+    )
     log_level: str = "INFO"
 
     # Лимиты шейпера ответов (invoke_operation и meta-tools).
@@ -54,17 +71,58 @@ class Settings(BaseSettings):
     token_exchange_url: str | None = None        # token endpoint IdP
     token_exchange_client_id: str | None = None
     token_exchange_client_secret: str | None = None  # только env/Secret, не код
-    token_exchange_leeway: int = 30              # TTL кэша = expires_in - leeway
     # Стратегия аутентификации клиента перед IdP:
     #   basic — client_secret_basic (дефолт); post — client_secret_post (dev);
     #   private_key_jwt / mtls — интерфейс готов, реализация на неделе 3+.
     token_exchange_client_auth: str = "basic"
-    # Потолок TTL кэша обменных токенов: min(expires_in - leeway, max_ttl).
-    token_cache_max_ttl: int = 300
 
-    # --- Distributed rate limit (Redis) ---
+    # --- Кэш обменных токенов (Redis опционален) ---
+    # none   — не кэшировать; каждый вызов делает token exchange;
+    # memory — bounded TTL/LRU кэш внутри процесса (per-pod, дефолт);
+    # redis  — общий кэш между репликами; требует REDIS_URL.
+    token_cache_backend: Literal["none", "memory", "redis"] = Field(
+        "memory",
+        validation_alias=AliasChoices("MCP_TOKEN_CACHE_BACKEND", "TOKEN_CACHE_BACKEND"),
+    )
+    token_cache_max_entries: int = Field(
+        5000,
+        validation_alias=AliasChoices(
+            "MCP_TOKEN_CACHE_MAX_ENTRIES", "TOKEN_CACHE_MAX_ENTRIES"
+        ),
+    )
+    # Запас до истечения токена: TTL кэша = min(expires_in - margin, max_ttl).
+    token_cache_safety_margin_seconds: int = Field(
+        30,
+        validation_alias=AliasChoices(
+            "MCP_TOKEN_CACHE_SAFETY_MARGIN_SECONDS", "TOKEN_CACHE_SAFETY_MARGIN_SECONDS"
+        ),
+    )
+    token_cache_max_ttl_seconds: int = Field(
+        300,
+        validation_alias=AliasChoices(
+            "MCP_TOKEN_CACHE_MAX_TTL_SECONDS", "TOKEN_CACHE_MAX_TTL_SECONDS"
+        ),
+    )
+
+    # --- Rate limit (Redis опционален) ---
+    # off   — gateway не лимитит; полагаемся на IdP/ingress/downstream;
+    # local — per-pod limiter для защиты процесса; НЕ точный глобальный
+    #         security boundary (effective global ≈ local_limit × replicas);
+    # redis — точный distributed limit; требует REDIS_URL.
+    rate_limit_backend: Literal["off", "local", "redis"] = Field(
+        "local",
+        validation_alias=AliasChoices("MCP_RATE_LIMIT_BACKEND", "RATE_LIMIT_BACKEND"),
+    )
     rate_limit_rpm: int = 120                   # запросов вниз в минуту на client_id
     rate_limit_window: int = 60                 # размер окна, секунд
+
+    # --- Circuit breaker (всегда local per-pod) ---
+    circuit_breaker_backend: Literal["local"] = Field(
+        "local",
+        validation_alias=AliasChoices(
+            "MCP_CIRCUIT_BREAKER_BACKEND", "CIRCUIT_BREAKER_BACKEND"
+        ),
+    )
 
     # --- Per-service auth policies ---
     services_config_path: str | None = None     # YAML со списком сервисов
@@ -72,7 +130,7 @@ class Settings(BaseSettings):
     @field_validator("required_scopes", mode="before")
     @classmethod
     def _split_required_scopes(cls, value: object) -> object:
-        """``MCP_REQUIRED_SCOPES="a,b"`` → ``["a", "b"]``.
+        """``MCP_REQUIRED_SCOPES=\"a,b"`` → ``["a", "b"]``.
 
         Env — всегда строка; pydantic-settings пытается распарсить complex-поле
         как JSON и при неудаче отдаёт сырую строку сюда.
@@ -80,6 +138,31 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
+
+    @model_validator(mode="after")
+    def _validate_redis_dependency(self) -> "Settings":
+        """Fail fast: backend=redis без REDIS_URL — ошибка конфигурации.
+
+        Падает на старте процесса (а не тихо деградирует в memory/local):
+        смена backend'а меняет семантику лимита/кэша, поэтому fallback
+        redis → memory считается silent-поломкой и запрещён.
+        """
+        redis_dependent = [
+            name
+            for name, value in (
+                ("TOKEN_CACHE_BACKEND", self.token_cache_backend),
+                ("RATE_LIMIT_BACKEND", self.rate_limit_backend),
+            )
+            if value == "redis"
+        ]
+        if redis_dependent and not self.redis_url:
+            raise ValueError(
+                f"{', '.join(redis_dependent)}=redis требует REDIS_URL. "
+                "Задайте REDIS_URL (или MCP_REDIS_URL) или переключите backend "
+                "на memory/local — silent fallback не делается (меняется "
+                "семантика лимита/кэша)."
+            )
+        return self
 
 
 @lru_cache

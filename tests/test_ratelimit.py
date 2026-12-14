@@ -1,4 +1,8 @@
-"""RateLimiter: memory и Redis (FakeRedis) ветки fixed-window."""
+"""RateLimiter-адаптер: local (token bucket) и Redis (FakeRedis) ветки.
+
+Backend выбирается автоматически: redis=клиент → RedisRateLimiter,
+иначе LocalTokenBucketRateLimiter (per-pod, дефолт backend=local).
+"""
 
 from typing import Any
 
@@ -23,7 +27,7 @@ class FakeRedis:
         return self.ttls.get(key, -1)
 
 
-async def test_memory_limit_blocks_after_threshold() -> None:
+async def test_local_limit_blocks_after_threshold() -> None:
     limiter = RateLimiter(limit=3, window_seconds=60.0)
     results = [await limiter.check("agent-1") for _ in range(4)]
 
@@ -32,7 +36,7 @@ async def test_memory_limit_blocks_after_threshold() -> None:
     assert results[-1].retry_after > 0
 
 
-async def test_memory_window_resets() -> None:
+async def test_local_window_refills() -> None:
     limiter = RateLimiter(limit=1, window_seconds=0.05)
     first = await limiter.check("agent-1")
     second = await limiter.check("agent-1")
@@ -54,10 +58,10 @@ async def test_redis_branch_uses_windowed_key() -> None:
     third = await limiter.check("agent-9")
 
     assert (first.allowed, second.allowed, third.allowed) == (True, True, False)
-    # Ключ содержит номер окна и subject; expire выставлен на первый инкремент.
+    # Ключ содержит subject и номер окна; expire выставлен на первый инкремент.
     keys = list(fake.counters.keys())
     assert len(keys) == 1
-    assert keys[0].startswith("mcp-gw:rl:") and keys[0].endswith(":agent-9")
+    assert keys[0].startswith("mcp-gw:rl:") and "agent-9" in keys[0]
     assert fake.ttls[keys[0]] == 61
 
 

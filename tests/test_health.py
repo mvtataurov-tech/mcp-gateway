@@ -1,5 +1,10 @@
-"""Тесты health-эндпоинтов /health и /ready (Redis мокается, спека — фикстура,
-JWKS-probe и кэш проверок — юнит-тесты фабрики роутера)."""
+"""Тесты health-эндпоинтов /health и /ready.
+
+/health — чистый liveness (Redis никогда). /ready проверяет Redis только
+когда какой-то backend=redis (TOKEN_CACHE_BACKEND или RATE_LIMIT_BACKEND);
+в baseline memory/local Redis не требуется. Спека — фикстура, JWKS-probe
+и кэш проверок — юнит-тесты фабрики роутера.
+"""
 
 from typing import Any
 
@@ -51,7 +56,7 @@ def test_health_check(client: TestClient) -> None:
 
 
 def test_readiness_check_no_redis(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Мокаем настройки, чтобы redis_url был None.
+    # Baseline memory/local/off: redis_url=None — Redis не проверяется.
     def mock_settings() -> Settings:
         settings = get_settings()
         settings.redis_url = None
@@ -65,8 +70,10 @@ def test_readiness_check_no_redis(client: TestClient, monkeypatch: pytest.Monkey
 
 
 def test_readiness_check_with_redis_ok(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Redis обязателен для readiness только при backend=redis.
     def mock_settings() -> Settings:
         settings = get_settings()
+        settings.token_cache_backend = "redis"  # type: ignore[assignment]
         settings.redis_url = REDIS_URL
         return settings
 
@@ -84,6 +91,7 @@ def test_readiness_check_with_redis_down(
 ) -> None:
     def mock_settings() -> Settings:
         settings = get_settings()
+        settings.token_cache_backend = "redis"  # type: ignore[assignment]
         settings.redis_url = REDIS_URL
         return settings
 

@@ -1,5 +1,6 @@
 """Курированные tools billing (шаг 5): шейпинг, скрытые параметры,
-ошибки в actionable-dict и изоляция пользователей."""
+ошибки в actionable-dict и изоляция пользователей.
+"""
 
 import inspect
 import time
@@ -34,7 +35,12 @@ class StubExchange:
         self.calls: list[tuple[str, str, tuple[str, ...]]] = []
 
     async def get_service_token(
-        self, subject_token: str, audience: str, scopes: Any
+        self,
+        subject_token: str,
+        audience: str,
+        scopes: Any,
+        *,
+        tenant: str | None = None,
     ) -> ServiceToken:
         self.calls.append((subject_token, audience, tuple(scopes)))
         return ServiceToken(
