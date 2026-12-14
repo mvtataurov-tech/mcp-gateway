@@ -5,10 +5,11 @@ MCP-вызова (``get_access_token()`` — contextvar, который запо
 
 1. REQUIRED_SCOPES: у вызывающего должен быть хотя бы один из обязательных
    scopes gateway'а (иначе InsufficientScopesError до похода к IdP).
-2. Rate limit по client_id (+ namespace сервиса) — Redis/memory.
+2. Rate limit по client_id (+ namespace сервиса) — backend off|local|redis.
 3. Scopes по методу: GET/HEAD → scopes_read, остальные → scopes_write.
 4. Token exchange (subject = входящий токен пользователя) через breaker+retry;
-   ретраятся только транспортные ошибки и 5xx IdP (RetryableTokenExchangeError).
+   ретраятся только транспортные ошибки и 5xx IdP (RetryableTokenExchangeError);
+   tenant из claims уходит в ключ кэша обменного токена.
 
 Без auth-контекста (dev-mode, фоновые задачи) запрос идёт без Bearer —
 passthrough. Токены в логах не фигурируют: hook логирует только на уровне
@@ -110,6 +111,9 @@ def make_service_client(
                 raise RateLimitedError(client_id, result.retry_after)
 
         scopes = policy.scopes_for_method(request.method)
+        claims = getattr(access, "claims", None) or {}
+        raw_tenant = claims.get("tenant_id") if hasattr(claims, "get") else None
+        tenant = str(raw_tenant) if raw_tenant else None
 
         async def _exchange() -> ServiceToken:
             assert token_exchange is not None  # noqa: S101 — гарантировано вызывающим
@@ -118,6 +122,7 @@ def make_service_client(
                     subject_token=str(token_value),
                     audience=policy.audience,
                     scopes=scopes,
+                    tenant=tenant,
                 ),
                 attempts=policy.max_retries,
                 # Повторяем только безопасное: транспорт и 5xx IdP.

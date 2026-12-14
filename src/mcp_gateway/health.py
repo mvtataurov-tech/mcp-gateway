@@ -1,13 +1,17 @@
 """Health check эндпоинты.
 
-- ``GET /health`` — liveness: процесс жив, отдаёт 200 всегда.
-- ``GET /ready``  — readiness: кэшированная OpenAPI-спека загружена +
-  Redis (если настроен) + JWKS/IdP (если передан jwks_probe).
+- ``GET /health`` — liveness процесса: отдаёт 200 всегда; Redis НЕ проверяет
+  никогда (иначе рестарт Redis ронял бы pod'ы по liveness).
+- ``GET /ready``  — readiness: только обязательные зависимости текущего режима:
+    * OpenAPI-спека загружена (или смонтированы сервисы);
+    * JWKS/IdP — если передан jwks_probe;
+    * Redis — ТОЛЬКО если какой-то backend=redis (TOKEN_CACHE_BACKEND или
+      RATE_LIMIT_BACKEND). В Redis-free baseline (memory/local/off) Redis
+      не проверяется и не требуется.
 
-Результаты проверок кэшируются на ``checks_cache_ttl`` секунд, чтобы K8s-пробы
-не долбили IdP и Redis на каждый readiness. Downstream-сервисы живым вызовом
-НЕ пингуются: их состояние видно через gauge circuit_breaker в /metrics —
-иначе readiness-пробы роняли бы боевой API.
+Downstream-сервисы живым вызовом НЕ пингуются: их состояние видно через
+gauge circuit_breaker в /metrics — иначе readiness-пробы роняли бы боевой API.
+Результаты проверок кэшируются на ``checks_cache_ttl`` секунд.
 """
 
 import logging
@@ -17,6 +21,7 @@ from typing import Any
 
 from fastapi import APIRouter
 
+from .backends import redis_required_by_backends
 from .config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -62,9 +67,14 @@ def get_health_router(
 
     async def _check_redis() -> None:
         settings = get_settings()
-        if not settings.redis_url:
+        if not redis_required_by_backends(settings):
+            # Redis-free baseline: memory/local/off — проверять нечего.
             return
-        # Ленивый импорт: redis нужен только если настроен redis_url.
+        if not settings.redis_url:
+            # Guard: в нормальном потоке сюда не попадаем (fail fast на старте),
+            # но /ready не должен падать из-за кривого мока настроек.
+            return
+        # Ленивый импорт: redis нужен только если backend=redis.
         import redis.asyncio as redis
 
         client = redis.from_url(settings.redis_url)
@@ -89,7 +99,7 @@ def get_health_router(
 
     @router.get("/health")
     async def health_check() -> dict[str, str]:
-        """Liveness probe: процесс жив."""
+        """Liveness probe: процесс жив. Redis никогда не проверяется."""
         return {"status": "ok"}
 
     @router.get("/ready")
