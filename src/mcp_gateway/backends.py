@@ -172,7 +172,7 @@ class LocalTokenBucketRateLimiter:
     * Защищает процесс от залётного вызывающего — НЕ точный глобальный
       security boundary: effective global limit ≈ local_limit × replicas
       (docs/state-backends.md);
-    * Ограниченное число ключей с вытеснением最不активных.
+    * Ограниченное число ключей с вытеснением наименее активных.
     """
 
     def __init__(self, max_keys: int = 10_000) -> None:
@@ -281,4 +281,15 @@ def build_rate_limiter_backend(settings: Settings) -> RateLimiterBackend:
         return DisabledRateLimiter()
     if backend == "local":
         return LocalTokenBucketRateLimiter()
-    _require_redis_url(settings.redis_url, 
+    _require_redis_url(settings.redis_url, "RATE_LIMIT_BACKEND=redis")
+    return RedisRateLimiter(settings.redis_url)
+
+
+def describe_backends(settings: Settings) -> str:
+    """Одна строка для лога старта (наблюдаемость выбора backend'ов)."""
+    return (
+        f"token_cache={settings.token_cache_backend} "
+        f"rate_limit={settings.rate_limit_backend} "
+        f"circuit_breaker={settings.circuit_breaker_backend} "
+        f"redis={'set' if settings.redis_url else 'unset'}"
+    )
