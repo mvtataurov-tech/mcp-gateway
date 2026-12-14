@@ -18,7 +18,8 @@ MCP-сервер для интеграции внутренних микросе
 - Транспорт — **Streamable HTTP** (`/mcp`), не stdio.
 
 Отчёт недели 2 (аудит FastMCP API, архитектура auth, tech debt):
-[`docs/week2-report.md`](docs/week2-report.md).
+[`docs/week2-report.md`](docs/week2-report.md); схема авторизации:
+[`docs/auth.md`](docs/auth.md).
 
 ## Требования
 
@@ -106,6 +107,21 @@ downstream hook:
 (предупреждение в лог). Без `MCP_TOKEN_EXCHANGE_*` вызовы сервисам идут
 без Bearer (passthrough).
 
+Полная схема auth flow, таблица токенов, настройка IdP и чеклист добавления
+микросервиса — [`docs/auth.md`](docs/auth.md).
+
+### Локальная проверка auth flow — `scripts/check_auth_flow.py`
+
+Один процесс, без внешних сервисов и секретов: mock IdP (JWKS + token exchange,
+RSA-пара в памяти) + mock billing с эхом decoded claims обменного токена +
+gateway с временными политиками. Минтит входящий JWT, вызывает курированные
+billing-tools и печатает redacted-отчёт: scopes, audience обменного токена
+вниз, число записей, проверка «нет token passthrough».
+
+```bash
+make check-auth   # или uv run python scripts/check_auth_flow.py [--keep-alive]
+```
+
 ### Per-service политики (`services.yaml`, `MCP_SERVICES_CONFIG_PATH`)
 
 ```yaml
@@ -179,6 +195,10 @@ make check         # полный прогон: lint + test (как в CI)
 make docker-build  # scripts/build.sh (TAG/REGISTRY/IMAGE_REPO — env)
 make deploy        # scripts/deploy.sh
 make docker-run    # контейнер на порту 8080
+make dev-idp       # stub IdP: JWKS + token exchange (:8090)
+make dev-service   # мок микросервиса (NAME=orders PORT=8081)
+make smoke         # E2E всего стека (IdP + моки + gateway)
+make check-auth    # auth flow end-to-end в одном процессе (шаг 9)
 ```
 
 ## Структура проекта
@@ -195,8 +215,11 @@ make docker-run    # контейнер на порту 8080
 │       ├── route_maps.py      # BASE_ROUTE_MAPS (общие для всех from_openapi)
 │       ├── meta_tools.py      # search/describe/invoke_operation
 │       ├── curated_tools.py   # whoami / list_services          [неделя 2]
+│       ├── billing_tools.py   # курированные tools billing'а    [неделя 2]
+│       ├── executor.py        # DownstreamExecutor: per-request auth [н.2]
 │       ├── shaping.py         # шейпер ответов + форматтер ошибок
 │       ├── health.py          # /health и /ready роутеры
+│       ├── metrics.py         # in-process counters/latency/gauges [н.2]
 │       ├── auth.py            # GatewayAuthProvider (JWKS, iss/aud/exp) [н.2]
 │       ├── token_exchange.py  # RFC 8693 exchange + Redis/memory кэш [н.2]
 │       ├── ratelimit.py       # distributed fixed-window rate limit  [н.2]
@@ -208,15 +231,24 @@ make docker-run    # контейнер на порту 8080
 │   ├── common.sh              # хелперы: лог/die, версия, image ref
 │   ├── test.sh                # lint + pytest + junit
 │   ├── build.sh               # docker buildx (теги, --push/--latest)
-│   └── deploy.sh              # kubectl apply + secret + rollout + smoke
+│   ├── deploy.sh              # kubectl apply + secret + rollout + smoke
+│   ├── dev_idp.py             # stub IdP: JWKS + token exchange + минт токенов
+│   ├── dev_services.py        # мок downstream-сервиса (orders/customers/billing)
+│   ├── check_auth_flow.py     # шаг 9: auth flow end-to-end в одном процессе
+│   └── smoke.sh / smoke.py    # E2E-проверки поднятого стека
 ├── deploy/
 │   └── k8s/                   # configmap'ы, deployment, service, secret.example
+├── examples/
+│   └── services.local.yaml    # политики для локального smoke
 ├── tests/                     # unit-тесты (неделя 1 + неделя 2)
 ├── docs/
-│   └── week2-report.md        # аудит FastMCP API + архитектура + tech debt
+│   ├── week2-report.md        # аудит FastMCP API + архитектура + tech debt
+│   ├── auth.md                # auth flow: токены, exchange, настройка IdP
+│   └── runbook.md             # эксплуатация
 ├── .github/workflows/
 │   ├── ci.yml                 # lint + tests + docker build (push/PR)
 │   └── release.yml            # тег v* → push в ghcr → деплой
+├── services.example.yaml      # обезличенные per-service политики
 ├── .env.example               # плейсхолдеры конфигурации (без секретов)
 ├── Dockerfile                 # multi-stage, non-root, HEALTHCHECK
 ├── pyproject.toml             # зависимости + конфиги ruff/black/mypy
