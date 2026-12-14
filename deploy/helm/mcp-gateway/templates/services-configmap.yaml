@@ -1,0 +1,12 @@
+{{- if .Values.servicesConfig }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-gateway-services
+  labels:
+    app.kubernetes.io/name: mcp-gateway
+    app.kubernetes.io/instance: {{ .Release.Name }}
+data:
+  services.yaml: |
+    {{- .Values.servicesConfig | nindent 4 }}
+{{- end }}

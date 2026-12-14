@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-gateway-config
+  labels:
+    app.kubernetes.io/name: mcp-gateway
+    app.kubernetes.io/instance: {{ .Release.Name }}
+data:
+  MCP_HOST: "0.0.0.0"
+  MCP_PORT: {{ .Values.service.port | quote }}
+  MCP_LOG_LEVEL: {{ .Values.logLevel | quote }}
+
+  # --- OAuth 2.1 resource server (входящий Bearer) ---
+  MCP_AUTH_ENABLED: "true"
+  MCP_OIDC_ISSUER_URL: {{ .Values.oidc.issuerUrl | quote }}
+  MCP_OIDC_JWKS_URL: {{ .Values.oidc.jwksUrl | quote }}
+  MCP_RESOURCE_AUDIENCE: {{ .Values.oidc.audience | quote }}
+  MCP_JWT_ALGORITHM: {{ .Values.oidc.jwtAlgorithm | quote }}
+  MCP_REQUIRED_SCOPES: {{ .Values.oidc.requiredScopes | quote }}
+
+  # --- Per-service политики ---
+  MCP_SERVICES_CONFIG_PATH: {{ .Values.servicesConfigPath | quote }}
+
+  # --- State backends (Redis опционален; docs/state-backends.md) ---
+  MCP_TOKEN_CACHE_BACKEND: {{ .Values.backends.tokenCache | quote }}
+  MCP_TOKEN_CACHE_MAX_ENTRIES: {{ .Values.tokenCache.maxEntries | quote }}
+  MCP_TOKEN_CACHE_SAFETY_MARGIN_SECONDS: {{ .Values.tokenCache.safetyMarginSeconds | quote }}
+  MCP_TOKEN_CACHE_MAX_TTL_SECONDS: {{ .Values.tokenCache.maxTtlSeconds | quote }}
+  MCP_RATE_LIMIT_BACKEND: {{ .Values.backends.rateLimit | quote }}
+  MCP_CIRCUIT_BREAKER_BACKEND: {{ .Values.backends.circuitBreaker | quote }}
+  MCP_RATE_LIMIT_RPM: {{ .Values.rateLimit.rpm | quote }}
+  MCP_RATE_LIMIT_WINDOW: {{ .Values.rateLimit.window | quote }}
+  {{- if or .Values.redis.enabled (not (empty .Values.redis.url)) }}
+  # Задаётся только при redis.enabled=true или явном url — в Redis-free
+  # baseline этой переменной нет, и /ready её не требует.
+  MCP_REDIS_URL: {{ .Values.redis.url | quote }}
+  {{- end }}
+
+  # --- Лимиты шейпера ---
+  MCP_MAX_RESPONSE_CHARS: {{ .Values.shaping.maxResponseChars | quote }}
+  MCP_DEFAULT_LIST_LIMIT: {{ .Values.shaping.defaultListLimit | quote }}
+  MCP_REQUEST_TIMEOUT: {{ .Values.shaping.requestTimeout | quote }}

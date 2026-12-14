@@ -1,0 +1,77 @@
+# Default values for mcp-gateway.
+# Redis-free baseline: redis.enabled=false, backends memory/local —
+# REDIS_URL не задаётся и /ready его не проверяет (docs/state-backends.md).
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/mvtataurov-tech/mcp-gateway
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# --- State backends (Redis опционален) ---
+backends:
+  tokenCache: memory        # none | memory | redis
+  rateLimit: local          # off | local (per-pod) | redis
+  circuitBreaker: local     # local (per-pod; Redis — кандидат недели 3+)
+
+tokenCache:
+  maxEntries: 5000
+  safetyMarginSeconds: 30
+  maxTtlSeconds: 300
+
+rateLimit:
+  rpm: 120
+  window: 60
+
+# Redis — опциональный backend. Subchart НЕ обязателен: включите enabled=true
+# и укажите url (внешний инстанс или свой релиз) только когда какой-то
+# backend переключён на redis. Без URL приложение падает fail fast на старте.
+redis:
+  enabled: false
+  url: ""
+
+# --- OAuth 2.1 resource server ---
+oidc:
+  issuerUrl: https://idp.internal/realms/main
+  jwksUrl: https://idp.internal/realms/main/protocol/openid-connect/certs
+  audience: mcp-gateway
+  jwtAlgorithm: RS256
+  requiredScopes: ""
+
+# Путь к services.yaml внутри pod'а (ConfigMap mcp-gateway-services ниже).
+servicesConfigPath: /etc/mcp-gateway/services.yaml
+
+# Содержимое services.yaml per-service политик; пусто → ConfigMap не рендерится,
+# volume монтируется optional (gateway стартует без сервисных политик).
+servicesConfig: ""
+
+logLevel: INFO
+
+shaping:
+  maxResponseChars: 16000
+  defaultListLimit: 20
+  requestTimeout: "30.0"
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# HPA/PDB остаются всегда — отсутствие Redis деплой не ломает.
+hpa:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 8
+  targetCPUUtilizationPercentage: 70
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi

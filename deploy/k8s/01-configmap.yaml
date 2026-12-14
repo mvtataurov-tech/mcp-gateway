@@ -22,10 +22,19 @@ data:
   # --- Per-service политики (файл монтируется из mcp-gateway-services) ---
   MCP_SERVICES_CONFIG_PATH: "/etc/mcp-gateway/services.yaml"
 
-  # --- Redis: кэш обменных токенов + distributed rate limit ---
-  MCP_REDIS_URL: "redis://redis.mcp-gateway.svc.cluster.local:6379/0"
+  # --- State backends (Redis опционален; docs/state-backends.md) ---
+  # Redis-free baseline: memory/local, REDIS_URL не задан и не проверяется.
+  MCP_TOKEN_CACHE_BACKEND: "memory"        # none | memory | redis
+  MCP_TOKEN_CACHE_MAX_ENTRIES: "5000"
+  MCP_TOKEN_CACHE_SAFETY_MARGIN_SECONDS: "30"
+  MCP_TOKEN_CACHE_MAX_TTL_SECONDS: "300"
+  MCP_RATE_LIMIT_BACKEND: "local"          # off | local (per-pod) | redis
+  MCP_CIRCUIT_BREAKER_BACKEND: "local"
   MCP_RATE_LIMIT_RPM: "120"
   MCP_RATE_LIMIT_WINDOW: "60"
+  # MCP_REDIS_URL — только если какой-то backend переключён на redis
+  # (backend=redis без URL — fail fast на старте, silent fallback нет):
+  # MCP_REDIS_URL: "redis://redis.mcp-gateway.svc.cluster.local:6379/0"
 
   # --- Лимиты шейпера ---
   MCP_MAX_RESPONSE_CHARS: "16000"
