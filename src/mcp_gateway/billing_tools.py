@@ -151,8 +151,8 @@ def register_billing_tools(
             params={"limit": _clamp(limit)},
             fields=_PAYMENT_FIELDS,
         )
-        if isinstance(payments, dict) and "error" in payments:
-            return {"customer": customer, "recent_payments": payments}
+        # Ошибка платежей не «съедается»: возвращается вместе с карточкой —
+        # LLM видит и клиента, и причину (error-dict от шейпера).
         return {"customer": customer, "recent_payments": payments}
 
     async def get_order_status(order_id: str) -> dict[str, Any]:
