@@ -1,0 +1,16 @@
+# ClusterIP для Ingress/gateway'а: /mcp (streamable http), /health, /ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-gateway
+  namespace: mcp-gateway
+  labels:
+    app.kubernetes.io/name: mcp-gateway
+spec:
+  type: ClusterIP
+  selector:
+    app: mcp-gateway
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

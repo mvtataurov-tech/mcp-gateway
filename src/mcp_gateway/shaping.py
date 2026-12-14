@@ -2,11 +2,11 @@
 
 Шейпер:
   * списки: default limit=20, при обрезке truncated=true + hint;
- * кап ~4000 токенов (~16000 символов) на сериализованный ответ;
+  * кап ~4000 токенов (~16000 символов) на сериализованный ответ;
   * параметр fields для проекции полей (верхний уровень и элементы списков).
 
 Ошибки: 422 → читаемый текст с примером; 401/403 → понятное сообщение;
-5xx → retry_after из заголовка Retry-After.
+404 → not_found с подсказкой; 5xx → retry_after из заголовка Retry-After.
 """
 
 import json
@@ -59,6 +59,8 @@ def shape_payload(
             )
     elif isinstance(data, Mapping):
         result = dict(data)
+    elif data is None:
+        result = {}
     else:
         result = {"result": data}
 
@@ -130,6 +132,17 @@ def format_http_error(
             "server_detail": detail,
         }
 
+    if status_code == 404:
+        return {
+            "error": "not_found",
+            "status_code": 404,
+            "message": (
+                "Ресурс не найден. Проверьте идентификатор (регистр, формат) или "
+                "найдите сущность поисковым инструментом (find_customer_by_identifier)."
+            ),
+            "server_detail": detail,
+        }
+
     if status_code >= 500:
         retry_raw = hdrs.get("retry-after")
         retry_after = int(retry_raw) if isinstance(retry_raw, str) and retry_raw.isdigit() else None
@@ -147,3 +160,29 @@ def format_http_error(
         "message": f"Ошибка HTTP {status_code}.",
         "server_detail": detail,
     }
+
+
+def shape_response(
+    response: Any,
+    *,
+    limit: int = DEFAULT_LIST_LIMIT,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    fields: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """httpx.Response → shaped dict: ошибка (≥400) или спроецированный payload.
+
+    Тип response — duck-typed (status_code/text/json/headers), чтобы модуль
+    не тянул импорт httpx и тестировался заглушками.
+    """
+    status = int(getattr(response, "status_code", 200))
+    if status >= 400:
+        return format_http_error(
+            status,
+            body=str(getattr(response, "text", "") or ""),
+            headers=dict(getattr(response, "headers", {}) or {}),
+        )
+    try:
+        payload: Any = response.json()
+    except ValueError:
+        payload = getattr(response, "text", None)
+    return shape_payload(payload, limit=limit, max_chars=max_chars, fields=fields)

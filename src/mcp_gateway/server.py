@@ -1,10 +1,16 @@
 """Основной MCP-сервер mcp-gateway.
 
-Собирает FastMCP из OpenAPI-спеки внутренного сервиса через
-``FastMCP.from_openapi`` (парсинг спеки, резолв $ref и генерацию схем
-делает fastmcp — своего парсера здесь нет), регистрирует meta-tools
-поверх индекса эндпоинтов и монтирует Streamable HTTP транспорт
-в ASGI-приложение (FastAPI). Путь MCP — ``/mcp``, режим stateless.
+Собирает корневой FastMCP как OAuth 2.1 resource server (``auth=...``),
+регистрирует meta-tools, курированные tools (whoami/list_services + billing)
+и монтирует per-service sub-серверы (``FastMCP.from_openapi`` + ``mount``);
+транспорт — Streamable HTTP в ASGI-приложении (FastAPI), путь ``/mcp``,
+режим stateless. Плюс /health, /ready и /metrics.
+
+Конфигурация недели 2 (всё опционально, дефолты = поведение недели 1):
+  * MCP_OIDC_JWKS_URL / MCP_RESOURCE_AUDIENCE — защита входящих Bearer;
+  * MCP_REQUIRED_SCOPES — scopes, обязательные для вызова tools;
+  * MCP_TOKEN_EXCHANGE_* + MCP_SERVICES_CONFIG_PATH — вызовы сервисам
+    от имени пользователя с правильной audience/scopes.
 """
 
 import logging
@@ -17,34 +23,33 @@ import httpx
 import uvicorn
 from fastapi import FastAPI
 from fastmcp import FastMCP
+from fastmcp.server.auth import AuthProvider
 from fastmcp.server.http import StarletteWithLifespan, create_streamable_http_app
 from fastmcp.server.openapi import MCPType, RouteMap
 
+from .billing_tools import register_billing_tools
 from .config import Settings, get_settings
+from .curated_tools import register_curated_tools
 from .health import get_health_router
 from .index import build_index
 from .meta_tools import register_meta_tools
+from .metrics import MetricsRegistry
 from .preprocess import preprocess_spec
+from .ratelimit import RateLimiter
+from .route_maps import BASE_ROUTE_MAPS
+from .service_policy import ServicePolicy, load_service_policies
+from .services_server import mount_services
 from .spec_loader import load_spec
+from .token_exchange import (
+    TokenExchangeClient,
+    make_client_authenticator,
+    make_token_cache,
+)
 
 logger = logging.getLogger(__name__)
 
-# Route maps: первое совпадение побеждает — порядок важен.
-ROUTE_MAPS: list[RouteMap] = [
-    # 1. Служебные пути — никогда не инструменты (даже с тегом agent).
-    RouteMap(pattern=r"^/(internal|admin|health)/.*", mcp_type=MCPType.EXCLUDE),
-    # 2. Деструктивные/служебные методы. TRACE нет в Literal HttpMethod
-    #    fastmcp, но dataclass его не валидирует — runtime ок.
-    RouteMap(
-        methods=["DELETE", "TRACE", "OPTIONS"],
-        mcp_type=MCPType.EXCLUDE,
-    ),
-    # 3. Белый список: прямыми инструментами становятся только теги agent.
-    RouteMap(tags={"agent"}, mcp_type=MCPType.TOOL),
-    # 4. Длинный хвост — не инструменты, а цель для invoke_operation.
-    #    (В fastmcp 2.x IGNORE переименован в EXCLUDE.)
-    RouteMap(pattern=r".*", mcp_type=MCPType.EXCLUDE),
-]
+# Алиас для существующих тестов/отладки; источник истины — route_maps.py.
+ROUTE_MAPS: list[RouteMap] = BASE_ROUTE_MAPS
 
 
 def _base_url(spec: dict[str, Any]) -> str | None:
@@ -70,19 +75,82 @@ def _make_http_client(base_url: str | None, timeout: float) -> httpx.AsyncClient
     return httpx.AsyncClient(timeout=timeout, **kwargs)
 
 
+def _make_redis(settings: Settings) -> Any | None:
+    """Redis-клиент для RateLimiter (None → in-process fallback)."""
+    if not settings.redis_url:
+        return None
+    import redis.asyncio as aioredis  # ленивый импорт: нужен только с Redis
+
+    return aioredis.from_url(settings.redis_url)
+
+
+def _make_jwks_probe(jwks_url: str) -> Callable[[], Awaitable[None]]:
+    """Probe JWKS для /ready (шаг 7): один GET, бросает при не-2xx."""
+
+    async def probe() -> None:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(jwks_url)
+            response.raise_for_status()
+
+    return probe
+
+
+def _build_token_exchange(settings: Settings) -> TokenExchangeClient | None:
+    """TokenExchangeClient из настроек; None — dev-mode без обмена.
+
+    Секрет берётся только из env (MCP_TOKEN_EXCHANGE_CLIENT_SECRET);
+    стратегия аутентификации клиента — MCP_TOKEN_EXCHANGE_CLIENT_AUTH;
+    кэш — Redis при настроенном redis_url, иначе in-process.
+    """
+    if not (
+        settings.token_exchange_url
+        and settings.token_exchange_client_id
+        and settings.token_exchange_client_secret
+    ):
+        logger.info(
+            "Token exchange не настроен (MCP_TOKEN_EXCHANGE_*) — "
+            "вызовы сервисам пойдут без Bearer (dev-mode)"
+        )
+        return None
+    return TokenExchangeClient(
+        token_url=settings.token_exchange_url,
+        client_id=settings.token_exchange_client_id,
+        client_secret=settings.token_exchange_client_secret,
+        cache=make_token_cache(settings.redis_url),
+        leeway=settings.token_exchange_leeway,
+        client_auth=make_client_authenticator(
+            settings.token_exchange_client_auth,
+            client_id=settings.token_exchange_client_id,
+            client_secret=settings.token_exchange_client_secret,
+        ),
+        max_cache_ttl=settings.token_cache_max_ttl,
+    )
+
+
 def create_server(
     spec: dict[str, Any] | None = None,
     *,
     client: httpx.AsyncClient | None = None,
     settings: Settings | None = None,
+    services: Sequence[ServicePolicy] = (),
+    service_specs: dict[str, dict[str, Any]] | None = None,
+    token_exchange: TokenExchangeClient | None = None,
+    rate_limiter: RateLimiter | None = None,
+    rate_limiter_factory: Callable[[ServicePolicy], RateLimiter] | None = None,
+    auth_provider: AuthProvider | None = None,
+    metrics: MetricsRegistry | None = None,
 ) -> FastMCP:
-    """Создаёт FastMCP-сервер: инструменты из спеки (from_openapi) + meta-tools.
+    """Создаёт корневой FastMCP: meta-tools + curated tools + mount сервисов.
 
     Если ``spec`` не передана (или упала на загрузке) — сервер стартует
     только с meta-tools; проблема специфицируется вызывающей стороной и
     попадает в лог/отчёт, а не чинится самописным резолвером.
+
+    ``auth_provider`` передаётся в конструктор/from_openapi: transport-level
+    защиту (401 на /mcp) и проброс claims делает fastmcp.
     """
     settings = settings or get_settings()
+    registry = metrics if metrics is not None else MetricsRegistry()
     operations = build_index(spec) if spec is not None else []
 
     http_client = client
@@ -97,10 +165,11 @@ def create_server(
             client=http_client,
             name="mcp-gateway",
             route_maps=ROUTE_MAPS,
+            auth=auth_provider,
         )
     else:
         logger.warning("OpenAPI-спека отсутствует — стартуем только с meta-tools")
-        mcp = FastMCP("mcp-gateway")
+        mcp = FastMCP("mcp-gateway", auth=auth_provider)
 
     register_meta_tools(
         mcp,
@@ -109,6 +178,30 @@ def create_server(
         limit=settings.default_list_limit,
         max_chars=settings.max_response_chars,
     )
+    register_curated_tools(mcp, policies=tuple(services))
+    # Курированные tools первого реального сервиса (шаг 5): None и лог,
+    # если в политиках нет billing — тогда просто не регистрируются.
+    register_billing_tools(
+        mcp,
+        policies=services,
+        token_exchange=token_exchange,
+        rate_limiter_factory=rate_limiter_factory,
+        metrics=registry,
+        required_scopes=settings.required_scopes,
+        limit=settings.default_list_limit,
+        max_chars=settings.max_response_chars,
+    )
+
+    if services:
+        mount_services(
+            mcp,
+            list(services),
+            token_exchange=token_exchange,
+            rate_limiter=rate_limiter,
+            rate_limiter_factory=rate_limiter_factory,
+            specs=service_specs,
+            required_scopes=settings.required_scopes,
+        )
     return mcp
 
 
@@ -149,7 +242,39 @@ def create_app(
     settings = get_settings()
     cleanup: list[Callable[[], Awaitable[None]]] = []
 
+    # Readiness: достаточно legacy-спеки ИЛИ смонтированных сервисов.
+    policies: list[ServicePolicy] = []
+    registry = MetricsRegistry()
+    jwks_probe: Callable[[], Awaitable[None]] | None = None
     if server is None:
+        policies = load_service_policies(settings.services_config_path)
+        token_exchange = _build_token_exchange(settings)
+        redis_client = _make_redis(settings)
+        rate_limiter = RateLimiter(
+            limit=settings.rate_limit_rpm,
+            window_seconds=float(settings.rate_limit_window),
+            redis=redis_client,
+        )
+
+        def limiter_factory(policy: ServicePolicy) -> RateLimiter:
+            """Per-service лимитер: override из политики или глобальный дефолт.
+
+            Namespace = имя сервиса: счётчики разных сервисов не пересекаются.
+            Redis-клиент общий (одно соединение на процесс, не на сервис).
+            """
+            return RateLimiter(
+                limit=policy.rate_limit_per_minute or settings.rate_limit_rpm,
+                window_seconds=float(settings.rate_limit_window),
+                redis=redis_client,
+                namespace=policy.name,
+            )
+
+        auth_provider = build_auth_provider(settings)
+        if settings.oidc_jwks_url:
+            # Шаг 7: readiness проверяет доступность JWKS IdP; результат
+            # кэшируется на checks_cache_ttl секунд внутри роутера.
+            jwks_probe = _make_jwks_probe(settings.oidc_jwks_url)
+
         if spec is None:
             try:
                 spec = load_spec(settings)
@@ -160,14 +285,24 @@ def create_app(
         if spec is not None:
             client = _make_http_client(_base_url(spec), settings.request_timeout)
             cleanup.append(client.aclose)
-        server = create_server(spec=spec, client=client, settings=settings)
+        server = create_server(
+            spec=spec,
+            client=client,
+            settings=settings,
+            services=policies,
+            token_exchange=token_exchange,
+            rate_limiter=rate_limiter,
+            rate_limiter_factory=limiter_factory,
+            auth_provider=auth_provider,
+            metrics=registry,
+        )
 
     # Streamable HTTP транспорт MCP (не stdio). Stateless — несколько реплик
     # в K8s без sticky-сессий. Внутри mcp_app роут уже "/mcp"
     # (streamable_http_path), поэтому mount("/mcp", ...) дал бы рабочий URL
     # /mcp/mcp: Starlette срезает префикс mount'а, и клиент на /mcp получал 404
-    # → McpError("Session terminated"). Монтируем в корень, а /health и /ready
-    # регистрируем ДО mount'а (Starlette матчит роуты по порядку вставки).
+    # → McpError("Session terminated"). Монтируем в корень, а /health, /ready
+    # и /metrics регистрируем ДО mount'а (Starlette матчит роуты по порядку).
     mcp_app = create_streamable_http_app(
         server=server,
         streamable_http_path="/mcp",
@@ -179,7 +314,16 @@ def create_app(
         description="MCP Streamable HTTP Gateway",
         lifespan=_build_lifespan(mcp_app, cleanup),
     )
-    app.include_router(get_health_router(spec_ready=lambda: spec is not None))
+    services_ready = bool(policies) or spec is not None
+    app.include_router(
+        get_health_router(spec_ready=lambda: services_ready, jwks_probe=jwks_probe)
+    )
+
+    @app.get("/metrics")
+    async def metrics_snapshot() -> dict[str, Any]:
+        """JSON-снимок метрик (шаг 6): counters/latency/gauges per process."""
+        return registry.snapshot()
+
     app.mount("/", mcp_app)
     return app
 

@@ -1,0 +1,227 @@
+"""Per-request downstream executor — вариант Б из ТЗ шага 4.
+
+Сгенерированные ``from_openapi``-tools получают per-user Authorization через
+event hook httpx (downstream.py): hook читает contextvar на каждый запрос, и
+токены пользователей не смешиваются. Для курированных tools используется
+явный executor: каждый вызов сам собирает заголовки — Authorization из token
+exchange для ТЕКУЩЕГО вызывающего плюс скрытые X-Tenant-ID (из claims),
+X-API-Version (из политики) и X-Request-ID (генерится на вызов). httpx-клиент
+может быть общим: Authorization передаётся per-request, а не через hook.
+
+Пайплайн ``call()``:
+  1. REQUIRED_SCOPES gate (scopes вызывающего);
+  2. Rate limit по client_id (namespace = сервис);
+  3. Token exchange через breaker + retry (transport / 5xx IdP);
+  4. HTTP-вызов с timeout; идемпотентные методы (GET/HEAD) получают один
+     транспортный retry — неидемпотентные не повторяются никогда;
+  5. Метрики: requests_total / errors_total / latency_seconds /
+     token_exchange_total / token_exchange_errors_total + gauge состояния
+     circuit breaker'а.
+
+Без auth-контекста (dev-mode) вызов идёт без Bearer — тот же passthrough,
+что и у hook-пути.
+"""
+
+import logging
+import time
+import uuid
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import httpx
+
+from .downstream import InsufficientScopesError, RateLimitedError
+from .metrics import MetricsRegistry
+from .resilience import CircuitBreaker, retry_async
+from .service_policy import ServicePolicy
+from .token_exchange import RetryableTokenExchangeError, TokenExchangeClient, ServiceToken
+
+logger = logging.getLogger(__name__)
+
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD"})
+
+
+class ExecutorContext:
+    """Снимок auth-контекста текущего MCP-вызова (из fastmcp contextvar)."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        client_id: str = "anonymous",
+        scopes: Sequence[str] = (),
+        claims: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.token = token
+        self.client_id = client_id
+        self.scopes = tuple(scopes)
+        self.claims: Mapping[str, Any] = claims or {}
+
+
+def current_executor_context() -> ExecutorContext | None:
+    """AccessToken из контекста fastmcp → ExecutorContext либо None.
+
+    Ленивый импорт + guard — модуль должен импортироваться и в юнитах,
+    где fastmcp-контекст не поднят (тот же приём, что в downstream.py).
+    """
+    try:
+        from fastmcp.server.dependencies import get_access_token
+    except ImportError:  # pragma: no cover
+        return None
+    try:
+        access = get_access_token()
+    except Exception:  # noqa: BLE001 — нет контекста ≠ падение запроса
+        return None
+    if access is None or not getattr(access, "token", None):
+        return None
+    return ExecutorContext(
+        token=str(access.token),
+        client_id=str(getattr(access, "client_id", None) or "anonymous"),
+        scopes=tuple(str(scope) for scope in (getattr(access, "scopes", None) or [])),
+        claims=getattr(access, "claims", None) or {},
+    )
+
+
+class DownstreamExecutor:
+    """Явный executor одного сервиса: exchange + resilience + метрики."""
+
+    def __init__(
+        self,
+        policy: ServicePolicy,
+        token_exchange: TokenExchangeClient | None = None,
+        *,
+        rate_limiter: Any | None = None,
+        breaker: CircuitBreaker | None = None,
+        required_scopes: Sequence[str] = (),
+        metrics: MetricsRegistry | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._policy = policy
+        self._exchange = token_exchange
+        self._rate_limiter = rate_limiter
+        self._breaker = breaker or CircuitBreaker(
+            name=policy.name,
+            failure_threshold=policy.cb_failure_threshold,
+            recovery_timeout=policy.cb_recovery_seconds,
+        )
+        self._required_scopes = tuple(required_scopes)
+        self._metrics = metrics
+        if metrics is not None:
+            # Gauge состояния breaker'а виден в /metrics: readiness не дёргает
+            # downstream живым вызовом, состояние видно здесь.
+            metrics.register_gauge(
+                "circuit_breaker", lambda: {policy.name: self._breaker.state}
+            )
+        if client is None:
+            kwargs: dict[str, Any] = {"timeout": policy.timeout}
+            if policy.base_url:
+                kwargs["base_url"] = policy.base_url
+            self._client = httpx.AsyncClient(**kwargs)
+        else:
+            self._client = client
+
+    @property
+    def breaker(self) -> CircuitBreaker:
+        return self._breaker
+
+    async def _service_token(self, subject_token: str, scopes: Sequence[str]) -> ServiceToken:
+        """Exchange с метриками и retry (transport + 5xx IdP)."""
+        assert self._exchange is not None  # noqa: S101 — гарантировано вызывающим
+        if self._metrics is not None:
+            self._metrics.incr("token_exchange_total", service=self._policy.name)
+        try:
+            return await retry_async(
+                lambda: self._exchange.get_service_token(
+                    subject_token=subject_token,
+                    audience=self._policy.audience,
+                    scopes=scopes,
+                ),
+                attempts=self._policy.max_retries,
+                retry_on=(httpx.TransportError, RetryableTokenExchangeError),
+            )
+        except Exception:
+            if self._metrics is not None:
+                self._metrics.incr("token_exchange_errors_total", service=self._policy.name)
+            raise
+
+    async def call(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+        scopes: Sequence[str] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> httpx.Response:
+        """Один downstream-вызов от имени текущего вызывающего."""
+        policy = self._policy
+        started = time.monotonic()
+        if self._metrics is not None:
+            self._metrics.incr("requests_total", service=policy.name)
+
+        headers: dict[str, str] = {
+            "X-Request-ID": uuid.uuid4().hex,
+            "Accept": "application/json",
+        }
+        if policy.api_version:
+            headers["X-API-Version"] = policy.api_version
+        if extra_headers:
+            headers.update(extra_headers)
+
+        context = current_executor_context()
+        if context is not None:
+            # 1. Scopes gateway'а: хотя бы один из required_scopes.
+            if self._required_scopes and not set(context.scopes) & set(self._required_scopes):
+                raise InsufficientScopesError(
+                    policy.name, list(self._required_scopes), sorted(context.scopes)
+                )
+            # 2. Rate limit по вызывающему (namespace = сервис).
+            if self._rate_limiter is not None:
+                result = await self._rate_limiter.check(context.client_id)
+                if not result.allowed:
+                    raise RateLimitedError(context.client_id, result.retry_after)
+            # Скрытые параметры: tenant из claims, не из схемы tool'а.
+            tenant = context.claims.get("tenant_id")
+            if tenant:
+                headers["X-Tenant-ID"] = str(tenant)
+            # 3. Exchange под целевой сервис (через breaker).
+            token = await self._breaker.call(
+                lambda: self._service_token(
+                    context.token, tuple(scopes or policy.scopes_for_method(method))
+                )
+            )
+            headers["Authorization"] = f"Bearer {token.access_token}"
+
+        # 4. HTTP-вызов; retry только для идемпотентных методов.
+        idempotent = method.upper() in _IDEMPOTENT_METHODS
+
+        async def _send() -> httpx.Response:
+            return await self._client.request(
+                method, path, params=params or None, json=json_body, headers=headers
+            )
+
+        try:
+            response = await retry_async(
+                _send,
+                attempts=1 if idempotent else 0,
+                base_delay=0.25,
+                retry_on=(httpx.TransportError,),
+            )
+        except Exception:
+            self._observe(started, error=True)
+            raise
+        self._observe(started, error=response.status_code >= 400)
+        return response
+
+    def _observe(self, started: float, *, error: bool) -> None:
+        if self._metrics is None:
+            return
+        self._metrics.observe_latency(
+            "latency_seconds", time.monotonic() - started, service=self._policy.name
+        )
+        if error:
+            self._metrics.incr("errors_total", service=self._policy.name)
+
+    async def aclose(self) -> None:
+        await self._client.aclose()

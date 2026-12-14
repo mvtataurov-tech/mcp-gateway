@@ -1,0 +1,22 @@
+# Per-service политики для локального smoke (scripts/smoke.sh):
+# мок-сервисы из scripts/dev_services.py, спеки берутся по spec_url
+# (FastAPI отдаёт /openapi.json сам).
+#
+# В проде — реальные base_url/spec_path и scopes из IdP-реестра.
+services:
+  - name: orders
+    base_url: http://localhost:8081
+    audience: orders-api
+    spec_url: http://localhost:8081/openapi.json
+    scopes_read: [orders.read]
+    scopes_write: [orders.write]
+    timeout: 15.0
+    max_retries: 2
+  - name: customers
+    base_url: http://localhost:8082
+    audience: customers-api
+    spec_url: http://localhost:8082/openapi.json
+    scopes_read: [customers.read]
+    scopes_write: [customers.write]
+    timeout: 15.0
+    max_retries: 2

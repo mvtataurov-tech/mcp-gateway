@@ -1,11 +1,14 @@
-"""Тесты health-эндпоинтов /health и /ready (Redis мокается, спека — фикстура)."""
+"""Тесты health-эндпоинтов /health и /ready (Redis мокается, спека — фикстура,
+JWKS-probe и кэш проверок — юнит-тесты фабрики роутера)."""
 
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from mcp_gateway.config import Settings, get_settings
+from mcp_gateway.health import get_health_router
 from mcp_gateway.server import create_app
 from tests.conftest import SPEC_PATH
 
@@ -112,3 +115,47 @@ def test_readiness_not_ready_when_spec_broken(
     body: dict[str, Any] = response.json()
     assert body["status"] == "not_ready"
     assert "спека" in body["error"].lower()
+
+
+# --- JWKS-probe и кэш проверок (шаг 7): юнит-тесты фабрики роутера ------------
+
+
+def _router_app(probe: Any, ttl: float = 10.0) -> TestClient:
+    app = FastAPI()
+    app.include_router(
+        get_health_router(spec_ready=lambda: True, jwks_probe=probe, checks_cache_ttl=ttl)
+    )
+    return TestClient(app)
+
+
+def test_ready_jwks_probe_ok() -> None:
+    async def probe() -> None:
+        return None
+
+    response = _router_app(probe).get("/ready")
+    assert response.json() == {"status": "ready"}
+
+
+def test_ready_jwks_probe_failure_is_not_ready() -> None:
+    async def probe() -> None:
+        raise ConnectionError("idp unreachable")
+
+    body = _router_app(probe).get("/ready").json()
+    assert body["status"] == "not_ready"
+    assert body["error"].startswith("jwks:")
+    assert "idp unreachable" in body["error"]
+
+
+def test_ready_checks_cached_within_ttl() -> None:
+    """Два /ready подряд → probe вызван один раз (кэш на TTL)."""
+    calls = {"count": 0}
+
+    async def probe() -> None:
+        calls["count"] += 1
+
+    test_client = _router_app(probe, ttl=60.0)
+    first = test_client.get("/ready")
+    second = test_client.get("/ready")
+
+    assert first.json() == second.json() == {"status": "ready"}
+    assert calls["count"] == 1
