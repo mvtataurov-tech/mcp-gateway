@@ -1,5 +1,6 @@
-"""GatewayAuthProvider: JWKS-валидация входящих Bearer-токенов."""
+"""GatewayAuthProvider: JWKS-валидация входящих Bearer + 401/403 ошибки."""
 
+import json
 import time
 from typing import Any
 
@@ -94,6 +95,34 @@ async def test_missing_kid_falls_back_to_all_keys(jwks, rsa_keypair) -> None:
     assert verified is not None
     # client_id отсутствует → fallback на sub.
     assert verified.client_id == "user-42"
+
+
+# --- handle_auth_error: 401 vs 403 без утечки деталей токена (шаг 8, п.3) ----
+
+
+async def test_handle_auth_error_scope_maps_to_403(jwks) -> None:
+    """Недостаточно scopes → 403: сообщение содержит 'scope'."""
+    provider = _provider(jwks)
+    response = await provider.handle_auth_error(
+        None, RuntimeError("Token lacks required scope for tool call")
+    )
+    assert response.status_code == 403
+    body = json.loads(response.body)
+    assert body["error"] == "invalid_token"
+
+
+async def test_handle_auth_error_generic_maps_to_401(jwks) -> None:
+    provider = _provider(jwks)
+    response = await provider.handle_auth_error(
+        None, RuntimeError("Invalid or expired token")
+    )
+    assert response.status_code == 401
+    body = json.loads(response.body)
+    assert body["error"] == "invalid_token"
+    # Ни stacktrace, ни деталей токена в ответе.
+    decoded = response.body.decode()
+    assert "eyJ" not in decoded
+    assert len(body["error_description"]) <= 300
 
 
 def test_extract_scopes() -> None:
