@@ -1,0 +1,31 @@
+# mcp-gateway — пример per-service auth-политик (MCP_SERVICES_CONFIG_PATH).
+#
+# Значения обезличены (.example). Секретов здесь нет по определению:
+# client secret для token exchange живёт только в env/K8s Secret
+# (MCP_TOKEN_EXCHANGE_CLIENT_SECRET), а audience/scopes — публичные метаданные.
+services:
+  - name: billing
+    base_url: https://billing.internal.example
+    audience: api://billing                # aud обменного токена для сервиса
+    spec_path: specs/billing.openapi.yaml  # pinned-спека (файл в образе)
+    scopes_read: [billing.read]            # GET/HEAD → эти scopes обмена
+    scopes_write: [billing.write]          # остальные методы → эти scopes
+    timeout: 20.0
+    max_retries: 2
+    rate_limit_per_minute: 120             # override MCP_RATE_LIMIT_RPM
+    cb_failure_threshold: 5
+    cb_recovery_seconds: 60.0
+    expose_destructive: false              # DELETE не публикуется как tool
+
+  - name: crm
+    base_url: https://crm.internal.example
+    audience: api://crm
+    spec_path: specs/crm.openapi.yaml
+    scopes_read: [crm.read]
+    scopes_write: [crm.write]
+    timeout: 15.0
+    max_retries: 2
+    rate_limit_per_minute: 200
+    cb_failure_threshold: 5
+    cb_recovery_seconds: 60.0
+    expose_destructive: false

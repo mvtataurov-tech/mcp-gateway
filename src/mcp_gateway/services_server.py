@@ -3,10 +3,12 @@
 Каждый сервис — отдельный ``FastMCP.from_openapi`` со своим httpx-клиентом
 (auth-hook с audience/scopes этого сервиса) и монтируется в корневой сервер:
 ``root.mount("/<name>", service_mcp)``. Транспорт, регистрация инструментов,
-парсинг спеки и route maps — заслуга fastmcp; кастомны только политики токенов.
+парсинг спеки и route maps — заслуга fastmcp; кастомны только политики токенов
+и route maps с учётом ``expose_destructive``.
 """
 
 import logging
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,7 @@ from fastmcp import FastMCP
 from .downstream import make_service_client
 from .preprocess import preprocess_spec
 from .resilience import CircuitBreaker
-from .route_maps import BASE_ROUTE_MAPS
+from .route_maps import build_service_route_maps
 from .service_policy import ServicePolicy
 from .spec_loader import parse_spec
 from .token_exchange import TokenExchangeClient
@@ -56,6 +58,7 @@ def create_service_server(
     spec: dict[str, Any],
     token_exchange: TokenExchangeClient | None = None,
     rate_limiter: Any | None = None,
+    required_scopes: Sequence[str] = (),
 ) -> FastMCP:
     """FastMCP-сервер одного сервиса: from_openapi + per-service auth-hook."""
     breaker = CircuitBreaker(
@@ -63,12 +66,18 @@ def create_service_server(
         failure_threshold=policy.cb_failure_threshold,
         recovery_timeout=policy.cb_recovery_seconds,
     )
-    client = make_service_client(policy, token_exchange, rate_limiter=rate_limiter, breaker=breaker)
+    client = make_service_client(
+        policy,
+        token_exchange,
+        rate_limiter=rate_limiter,
+        breaker=breaker,
+        required_scopes=required_scopes,
+    )
     return FastMCP.from_openapi(
         openapi_spec=preprocess_spec(spec),
         client=client,
         name=f"{policy.name}-svc",
-        route_maps=BASE_ROUTE_MAPS,
+        route_maps=build_service_route_maps(policy),
     )
 
 
@@ -78,11 +87,15 @@ def mount_services(
     *,
     token_exchange: TokenExchangeClient | None = None,
     rate_limiter: Any | None = None,
+    rate_limiter_factory: Callable[[ServicePolicy], Any] | None = None,
     specs: dict[str, dict[str, Any]] | None = None,
+    required_scopes: Sequence[str] = (),
 ) -> list[FastMCP]:
     """Строит per-service серверы и монтирует их в root по ``/<name>``.
 
     ``specs`` — переопределение спецификаций (тесты); иначе грузятся из политик.
+    ``rate_limiter_factory`` — per-service лимитер (лимит из политики,
+    namespace = имя сервиса); без фабрики используется общий ``rate_limiter``.
     Возвращает список смонтированных серверов (для отладки/тестов).
     """
     mounted: list[FastMCP] = []
@@ -91,11 +104,17 @@ def mount_services(
         if spec is None:
             logger.warning("Сервис %r пропущен: спека недоступна", policy.name)
             continue
+        limiter = (
+            rate_limiter_factory(policy)
+            if rate_limiter_factory is not None
+            else rate_limiter
+        )
         service_mcp = create_service_server(
             policy,
             spec=spec,
             token_exchange=token_exchange,
-            rate_limiter=rate_limiter,
+            rate_limiter=limiter,
+            required_scopes=required_scopes,
         )
         root.mount(f"/{policy.name}", service_mcp)
         mounted.append(service_mcp)

@@ -1,4 +1,4 @@
-"""Route maps для FastMCP.from_openapi — общие для gateway и per-service серверов.
+"""Route maps для FastMCP.from_openapi — общие и per-service.
 
 Порядок важен: первое совпадение побеждает (семантика fastmcp 2.x):
 
@@ -7,9 +7,15 @@
    fastmcp, но dataclass его не валидирует — runtime ок.
 3. Белый список: теги ``agent`` → прямые инструменты.
 4. Длинный хвост → exclude (доступен через invoke_operation).
+
+``build_service_route_maps(policy)`` отличается от BASE только пунктом 2:
+пока ``expose_destructive=false``, DELETE исключается наряду с TRACE/OPTIONS;
+при true DELETE с тегом agent может стать инструментом.
 """
 
 from fastmcp.server.openapi import MCPType, RouteMap
+
+from .service_policy import ServicePolicy
 
 BASE_ROUTE_MAPS: list[RouteMap] = [
     # 1. Служебные пути — никогда не инструменты.
@@ -21,3 +27,16 @@ BASE_ROUTE_MAPS: list[RouteMap] = [
     # 4. Длинный хвост — не инструменты, а цель для invoke_operation.
     RouteMap(pattern=r".*", mcp_type=MCPType.EXCLUDE),
 ]
+
+
+def build_service_route_maps(policy: ServicePolicy) -> list[RouteMap]:
+    """Route maps per-service с учётом ``expose_destructive`` политики."""
+    excluded_methods = ["TRACE", "OPTIONS"]
+    if not policy.expose_destructive:
+        excluded_methods.insert(0, "DELETE")
+    return [
+        RouteMap(pattern=r"^/(internal|admin|health)/.*", mcp_type=MCPType.EXCLUDE),
+        RouteMap(methods=excluded_methods, mcp_type=MCPType.EXCLUDE),
+        RouteMap(tags={"agent"}, mcp_type=MCPType.TOOL),
+        RouteMap(pattern=r".*", mcp_type=MCPType.EXCLUDE),
+    ]

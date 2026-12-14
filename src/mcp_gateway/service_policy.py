@@ -5,22 +5,24 @@
 .. code-block:: yaml
 
     services:
-      - name: orders
-        base_url: http://orders.internal
-        audience: orders-api          # aud обменного токена для сервиса
-        spec_path: ./specs/orders.yaml
-        scopes_read: [orders.read]
-        scopes_write: [orders.write]
-        timeout: 15.0
+      - name: billing
+        base_url: https://billing.internal.example
+        audience: api://billing       # aud обменного токена для сервиса
+        spec_path: specs/billing.openapi.yaml
+        scopes_read: [billing.read]   # GET/HEAD → эти scopes
+        scopes_write: [billing.write] # остальные методы → эти scopes
+        timeout: 20.0
         max_retries: 2
+        rate_limit_per_minute: 120    # override глобального MCP_RATE_LIMIT_RPM
         cb_failure_threshold: 5
-        cb_recovery_seconds: 30.0
+        cb_recovery_seconds: 60.0
+        expose_destructive: false     # DELETE не публикуется как tool
 
 Секретов в политике нет — только audience/scopes/URL и параметры устойчивости.
 """
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,17 +46,17 @@ class ServicePolicy:
     max_retries: int = 2
     cb_failure_threshold: int = 5
     cb_recovery_seconds: float = 30.0
+    # Destructive-операции (DELETE с тегом agent) не публикуются как tools,
+    # пока флаг не включён явно в политике сервиса.
+    expose_destructive: bool = False
+    # Per-service override глобального rate limit; None → MCP_RATE_LIMIT_RPM.
+    rate_limit_per_minute: int | None = None
 
     def scopes_for_method(self, method: str) -> tuple[str, ...]:
         """Read- scopes для GET/HEAD, write — для остальных."""
         if method.upper() in _READ_METHODS:
             return self.scopes_read
         return self.scopes_write
-
-
-@dataclass
-class _RawPolicy:  # pragma: no cover — промежуточная структура загрузчика
-    data: dict[str, Any] = field(default_factory=dict)
 
 
 def _as_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -96,6 +98,8 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
         retries_raw = entry.get("max_retries")
         cb_threshold_raw = entry.get("cb_failure_threshold")
         cb_recovery_raw = entry.get("cb_recovery_seconds")
+        rate_limit_raw = entry.get("rate_limit_per_minute")
+        expose_raw = entry.get("expose_destructive")
         policies.append(
             ServicePolicy(
                 name=name,
@@ -112,6 +116,10 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
                 ),
                 cb_recovery_seconds=(
                     float(cb_recovery_raw) if cb_recovery_raw is not None else 30.0
+                ),
+                expose_destructive=bool(expose_raw) if expose_raw is not None else False,
+                rate_limit_per_minute=(
+                    int(rate_limit_raw) if rate_limit_raw is not None else None
                 ),
             )
         )

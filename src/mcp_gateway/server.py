@@ -8,6 +8,7 @@ sub-серверы (``FastMCP.from_openapi`` на каждый сервис + ``
 
 Конфигурация недели 2 (всё опционально, дефолты = поведение недели 1):
   * MCP_OIDC_JWKS_URL / MCP_RESOURCE_AUDIENCE — защита входящих Bearer;
+  * MCP_REQUIRED_SCOPES — scopes, обязательные для вызова tools;
   * MCP_TOKEN_EXCHANGE_* + MCP_SERVICES_CONFIG_PATH — вызовы сервисам
     от имени пользователя с правильной audience/scopes.
 """
@@ -38,7 +39,11 @@ from .route_maps import BASE_ROUTE_MAPS
 from .service_policy import ServicePolicy, load_service_policies
 from .services_server import mount_services
 from .spec_loader import load_spec
-from .token_exchange import TokenExchangeClient, make_token_cache
+from .token_exchange import (
+    TokenExchangeClient,
+    make_client_authenticator,
+    make_token_cache,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +87,7 @@ def _build_token_exchange(settings: Settings) -> TokenExchangeClient | None:
     """TokenExchangeClient из настроек; None — dev-mode без обмена.
 
     Секрет берётся только из env (MCP_TOKEN_EXCHANGE_CLIENT_SECRET);
+    стратегия аутентификации клиента — MCP_TOKEN_EXCHANGE_CLIENT_AUTH;
     кэш — Redis при настроенном redis_url, иначе in-process.
     """
     if not (
@@ -100,6 +106,12 @@ def _build_token_exchange(settings: Settings) -> TokenExchangeClient | None:
         client_secret=settings.token_exchange_client_secret,
         cache=make_token_cache(settings.redis_url),
         leeway=settings.token_exchange_leeway,
+        client_auth=make_client_authenticator(
+            settings.token_exchange_client_auth,
+            client_id=settings.token_exchange_client_id,
+            client_secret=settings.token_exchange_client_secret,
+        ),
+        max_cache_ttl=settings.token_cache_max_ttl,
     )
 
 
@@ -112,6 +124,7 @@ def create_server(
     service_specs: dict[str, dict[str, Any]] | None = None,
     token_exchange: TokenExchangeClient | None = None,
     rate_limiter: RateLimiter | None = None,
+    rate_limiter_factory: Callable[[ServicePolicy], RateLimiter] | None = None,
     auth_provider: AuthProvider | None = None,
 ) -> FastMCP:
     """Создаёт корневой FastMCP: meta-tools + curated tools + mount сервисов.
@@ -159,7 +172,9 @@ def create_server(
             list(services),
             token_exchange=token_exchange,
             rate_limiter=rate_limiter,
+            rate_limiter_factory=rate_limiter_factory,
             specs=service_specs,
+            required_scopes=settings.required_scopes,
         )
     return mcp
 
@@ -206,11 +221,26 @@ def create_app(
     if server is None:
         policies = load_service_policies(settings.services_config_path)
         token_exchange = _build_token_exchange(settings)
+        redis_client = _make_redis(settings)
         rate_limiter = RateLimiter(
             limit=settings.rate_limit_rpm,
             window_seconds=float(settings.rate_limit_window),
-            redis=_make_redis(settings),
+            redis=redis_client,
         )
+
+        def limiter_factory(policy: ServicePolicy) -> RateLimiter:
+            """Per-service лимитер: override из политики или глобальный дефолт.
+
+            Namespace = имя сервиса: счётчики разных сервисов не пересекаются.
+            Redis-клиент общий (одно соединение на процесс, не на сервис).
+            """
+            return RateLimiter(
+                limit=policy.rate_limit_per_minute or settings.rate_limit_rpm,
+                window_seconds=float(settings.rate_limit_window),
+                redis=redis_client,
+                namespace=policy.name,
+            )
+
         auth_provider = build_auth_provider(settings)
 
         if spec is None:
@@ -230,6 +260,7 @@ def create_app(
             services=policies,
             token_exchange=token_exchange,
             rate_limiter=rate_limiter,
+            rate_limiter_factory=limiter_factory,
             auth_provider=auth_provider,
         )
 

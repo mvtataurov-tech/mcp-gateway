@@ -10,6 +10,7 @@
 
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -45,11 +46,21 @@ class Settings(BaseSettings):
     jwks_cache_ttl: int = 300                # секунд
     jwt_leeway: int = 30                     # допуск clock skew, секунд
 
+    # Scopes, обязательные для вызова tools (MCP_REQUIRED_SCOPES="a,b").
+    # Пустой список = не проверять (полагается только на транспортный auth).
+    required_scopes: list[str] = []
+
     # --- Token exchange до IdP (исходящие токены сервисам) ---
     token_exchange_url: str | None = None        # token endpoint IdP
     token_exchange_client_id: str | None = None
     token_exchange_client_secret: str | None = None  # только env/Secret, не код
     token_exchange_leeway: int = 30              # TTL кэша = expires_in - leeway
+    # Стратегия аутентификации клиента перед IdP:
+    #   basic — client_secret_basic (дефолт); post — client_secret_post (dev);
+    #   private_key_jwt / mtls — интерфейс готов, реализация на неделе 3+.
+    token_exchange_client_auth: str = "basic"
+    # Потолок TTL кэша обменных токенов: min(expires_in - leeway, max_ttl).
+    token_cache_max_ttl: int = 300
 
     # --- Distributed rate limit (Redis) ---
     rate_limit_rpm: int = 120                   # запросов вниз в минуту на client_id
@@ -57,6 +68,18 @@ class Settings(BaseSettings):
 
     # --- Per-service auth policies ---
     services_config_path: str | None = None     # YAML со списком сервисов
+
+    @field_validator("required_scopes", mode="before")
+    @classmethod
+    def _split_required_scopes(cls, value: object) -> object:
+        """``MCP_REQUIRED_SCOPES="a,b"`` → ``["a", "b"]``.
+
+        Env — всегда строка; pydantic-settings пытается распарсить complex-поле
+        как JSON и при неудаче отдаёт сырую строку сюда.
+        """
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
 
 
 @lru_cache
