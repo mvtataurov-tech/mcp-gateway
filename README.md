@@ -13,13 +13,19 @@ MCP-сервер для интеграции внутренних микросе
 - **On-behalf-of вызовы вниз**: каждый сервис получает обменный токен
   (RFC 8693) с правильной audience и read/write scopes — не общий статический.
 - Per-service sub-серверы монтируются в корень через `FastMCP.mount`.
-- Redis: кэш обменных токенов + distributed rate limit; memory fallback.
-- Работает в Kubernetes как stateless-приложение (несколько реплик).
+- **Redis — опциональный backend, не зависимость**: token cache
+  (`none|memory|redis`), rate limit (`off|local|redis`), circuit breaker local
+  per-pod. Redis-free baseline (memory/local) работает полностью без него;
+  `/ready` проверяет Redis только при явном `backend=redis`.
+  Подробности и trade-off'ы — [`docs/state-backends.md`](docs/state-backends.md).
+- Работает в Kubernetes как stateless-приложение (несколько реплик,
+  Streamable HTTP `stateless_http=True`, без sticky sessions).
 - Транспорт — **Streamable HTTP** (`/mcp`), не stdio.
 
 Отчёт недели 2 (аудит FastMCP API, архитектура auth, tech debt):
 [`docs/week2-report.md`](docs/week2-report.md); схема авторизации:
-[`docs/auth.md`](docs/auth.md).
+[`docs/auth.md`](docs/auth.md); state backends и Redis-free baseline:
+[`docs/state-backends.md`](docs/state-backends.md).
 
 ## Требования
 
@@ -37,8 +43,8 @@ make dev       # локальный запуск (нужен источник с
 | Путь | Назначение |
 | --- | --- |
 | `/mcp` | Streamable HTTP транспорт MCP (stateless, Bearer-защита) |
-| `GET /health` | Liveness probe |
-| `GET /ready` | Readiness probe (спека загружена + Redis, если настроен) |
+| `GET /health` | Liveness probe (процесс; Redis никогда не проверяет) |
+| `GET /ready` | Readiness probe (спека загружена + JWKS; Redis — только при backend=redis) |
 
 ## Скрипты: тесты, сборка, деплой
 
@@ -63,7 +69,7 @@ bash scripts/build.sh --latest    # + тег :latest
 TAG=v1.2.3 REGISTRY=ghcr.io IMAGE_REPO=mvtataurov-tech/mcp-gateway bash scripts/build.sh --push
 ```
 
-### Деплой — `scripts/deploy.sh` (+ манифесты `deploy/k8s/`)
+### Деплой — `scripts/deploy.sh` (+ манифесты `deploy/k8s/`, чарт `deploy/helm/`)
 
 ```bash
 bash scripts/deploy.sh                              # image = version+git sha текущего checkout'а
@@ -77,11 +83,15 @@ SMOKE_URL=https://mcp.internal bash scripts/deploy.sh   # smoke по внешн�
 
 | Манифест | Роль |
 | --- | --- |
-| `01-configmap.yaml` | Не-секретные env (auth, Redis, лимиты) — плейсхолдеры под окружение |
+| `01-configmap.yaml` | Не-секретные env (auth, state backends, лимиты) — плейсхолдеры под окружение |
 | `02-services-configmap.yaml` | `services.yaml` per-service политик → `/etc/mcp-gateway/services.yaml` |
 | `03-deployment.yaml` | 2 реплики, probes, non-root, readOnlyRootFilesystem, rolling update без недоступности |
 | `04-service.yaml` | ClusterIP :80 → :8080 |
 | `secret.example.yaml` | Образец; **не** применяется — создаёт deploy.sh из env |
+
+Helm-чарт `deploy/helm/mcp-gateway` — тот же деплой чартом: Redis-free baseline
+по умолчанию (`redis.enabled=false`, backends memory/local), HPA/PDB,
+`MCP_REDIS_URL` рендерится только при явном включении Redis.
 
 ### CI/CD
 
@@ -96,10 +106,10 @@ SMOKE_URL=https://mcp.internal bash scripts/deploy.sh   # smoke по внешн�
 Агент ──Bearer(aud=mcp-gateway)──▶ /mcp
         fastmcp: GatewayAuthProvider.verify_token (JWKS IdP, iss/aud/exp)
         tool call → get_access_token() в contextvar
-downstream hook:
-        RateLimiter(client_id) → scopes(read|write по методу)
+downstream hook / DownstreamExecutor:
+        RateLimiter(client_id) [off|local|redis] → scopes(read|write по методу)
         → TokenExchangeClient(subject=входящий токен, audience=<сервиса>)
-        → Redis-кэш (ключ = sha256(subject)|audience|scopes)
+        → TokenCache none/memory/redis (ключ = hash(sub/client_id)|audience|scopes|tenant)
         → Authorization: Bearer <service-token> на запрос к сервису
 ```
 
@@ -108,7 +118,8 @@ downstream hook:
 без Bearer (passthrough).
 
 Полная схема auth flow, таблица токенов, настройка IdP и чеклист добавления
-микросервиса — [`docs/auth.md`](docs/auth.md).
+микросервиса — [`docs/auth.md`](docs/auth.md); backends и гарантии без Redis —
+[`docs/state-backends.md`](docs/state-backends.md).
 
 ### Локальная проверка auth flow — `scripts/check_auth_flow.py`
 
@@ -154,13 +165,14 @@ services:
 
 ### Настройки (переменные окружения, префикс `MCP_`)
 
-Полный пример — [`.env.example`](.env.example).
+Полный пример — [`.env.example`](.env.example). Поля state backends принимают
+также имена без префикса (`TOKEN_CACHE_BACKEND`, `REDIS_URL`).
 
 | Переменная | По умолчанию | Описание |
 | --- | --- | --- |
 | `MCP_HOST` / `MCP_PORT` | `0.0.0.0` / `8080` | uvicorn |
 | `MCP_OPENAPI_SPEC_PATH` / `_URL` | — | Legacy single-spec путь |
-| `MCP_REDIS_URL` | `None` | Redis: кэш токенов + rate limit |
+| `MCP_REDIS_URL` | `None` | Redis — **опциональный**; нужен только при backend=redis (fail fast без него) |
 | `MCP_LOG_LEVEL` | `INFO` | Уровень логирования |
 | `MCP_MAX_RESPONSE_CHARS` | `16000` | Кап ответа шейпера |
 | `MCP_DEFAULT_LIST_LIMIT` | `20` | Лимит элементов списка |
@@ -175,7 +187,12 @@ services:
 | `MCP_TOKEN_EXCHANGE_URL` | — | Token endpoint IdP (RFC 8693) |
 | `MCP_TOKEN_EXCHANGE_CLIENT_ID` | — | Client id гейтвея у IdP |
 | `MCP_TOKEN_EXCHANGE_CLIENT_SECRET` | — | **Секрет: только env/K8s Secret** |
-| `MCP_TOKEN_EXCHANGE_LEEWAY` | `30` | TTL кэша = expires_in − leeway |
+| `MCP_TOKEN_CACHE_BACKEND` | `memory` | Кэш обменных токенов: none \| memory \| redis |
+| `MCP_TOKEN_CACHE_MAX_ENTRIES` | `5000` | Граница memory-кэша (LRU) |
+| `MCP_TOKEN_CACHE_SAFETY_MARGIN_SECONDS` | `30` | TTL кэша = expires_in − margin |
+| `MCP_TOKEN_CACHE_MAX_TTL_SECONDS` | `300` | Потолок TTL кэша обменных токенов |
+| `MCP_RATE_LIMIT_BACKEND` | `local` | off \| local (per-pod) \| redis (distributed) |
+| `MCP_CIRCUIT_BREAKER_BACKEND` | `local` | Circuit breaker per-pod |
 | `MCP_SERVICES_CONFIG_PATH` | — | YAML per-service политик |
 | `MCP_RATE_LIMIT_RPM` | `120` | Запросов вниз в минуту на client_id |
 | `MCP_RATE_LIMIT_WINDOW` | `60` | Окно rate limit, сек |
@@ -196,7 +213,7 @@ make docker-build  # scripts/build.sh (TAG/REGISTRY/IMAGE_REPO — env)
 make deploy        # scripts/deploy.sh
 make docker-run    # контейнер на порту 8080
 make dev-idp       # stub IdP: JWKS + token exchange (:8090)
-make dev-service   # мок микросервиса (NAME=orders PORT=8081)
+make dev-service   # мок downstream-сервиса (NAME=orders PORT=8081)
 make smoke         # E2E всего стека (IdP + моки + gateway)
 make check-auth    # auth flow end-to-end в одном процессе (шаг 9)
 ```
@@ -209,6 +226,7 @@ make check-auth    # auth flow end-to-end в одном процессе (шаг
 │   └── mcp_gateway/
 │       ├── server.py          # корень: auth + meta/curated tools + mount, /mcp
 │       ├── config.py          # настройки через pydantic-settings (factory)
+│       ├── backends.py        # TokenCache/RateLimiter: none/memory/local/redis [н.2+]
 │       ├── spec_loader.py     # загрузка спеки из файла/URL (yaml/json)
 │       ├── preprocess.py      # гигиена контекста: description/enum/x-*
 │       ├── index.py           # плоский индекс эндпоинтов + поиск
@@ -221,12 +239,12 @@ make check-auth    # auth flow end-to-end в одном процессе (шаг
 │       ├── health.py          # /health и /ready роутеры
 │       ├── metrics.py         # in-process counters/latency/gauges [н.2]
 │       ├── auth.py            # GatewayAuthProvider (JWKS, iss/aud/exp) [н.2]
-│       ├── token_exchange.py  # RFC 8693 exchange + Redis/memory кэш [н.2]
-│       ├── ratelimit.py       # distributed fixed-window rate limit  [н.2]
-│       ├── resilience.py      # circuit breaker + retry backoff      [н.2]
-│       ├── service_policy.py  # per-service audience/scopes policy   [н.2]
+│       ├── token_exchange.py  # RFC 8693 exchange + TokenCache    [н.2]
+│       ├── ratelimit.py       # RateLimiter-адаптер (local/redis) [н.2]
+│       ├── resilience.py      # circuit breaker + retry backoff   [н.2]
+│       ├── service_policy.py  # per-service audience/scopes policy [н.2]
 │       ├── downstream.py      # httpx-клиент: Bearer от имени пользователя [н.2]
-│       └── services_server.py # per-service from_openapi + mount     [н.2]
+│       └── services_server.py # per-service from_openapi + mount  [н.2]
 ├── scripts/
 │   ├── common.sh              # хелперы: лог/die, версия, image ref
 │   ├── test.sh                # lint + pytest + junit
@@ -237,13 +255,15 @@ make check-auth    # auth flow end-to-end в одном процессе (шаг
 │   ├── check_auth_flow.py     # шаг 9: auth flow end-to-end в одном процессе
 │   └── smoke.sh / smoke.py    # E2E-проверки поднятого стека
 ├── deploy/
-│   └── k8s/                   # configmap'ы, deployment, service, secret.example
+│   ├── k8s/                   # configmap'ы, deployment, service, secret.example
+│   └── helm/mcp-gateway/      # Helm-чарт (redis.enabled=false по умолчанию)
 ├── examples/
 │   └── services.local.yaml    # политики для локального smoke
-├── tests/                     # unit-тесты (неделя 1 + неделя 2)
+├── tests/                     # unit-тесты (неделя 1 + неделя 2 + backends)
 ├── docs/
 │   ├── week2-report.md        # аудит FastMCP API + архитектура + tech debt
 │   ├── auth.md                # auth flow: токены, exchange, настройка IdP
+│   ├── state-backends.md      # Redis-free baseline и опциональный Redis
 │   └── runbook.md             # эксплуатация
 ├── .github/workflows/
 │   ├── ci.yml                 # lint + tests + docker build (push/PR)
