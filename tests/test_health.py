@@ -1,7 +1,7 @@
 """Тесты health-эндпоинтов /health и /ready.
 
 /health — чистый liveness (Redis никогда). /ready проверяет Redis только
-cogda какой-то backend=redis (TOKEN_CACHE_BACKEND или RATE_LIMIT_BACKEND);
+когда какой-то backend=redis (TOKEN_CACHE_BACKEND или RATE_LIMIT_BACKEND);
 в baseline memory/local Redis не требуется. Спека — фикстура, JWKS-probe
 и кэш проверок — юнит-тесты фабрики роутера.
 """
