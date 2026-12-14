@@ -1,5 +1,5 @@
 .PHONY: install dev test lint check docker-build docker-run deploy \
-	dev-idp dev-service smoke
+	dev-idp dev-service smoke check-auth
 
 install:
 	uv sync
@@ -37,3 +37,6 @@ dev-service:     ## мок микросервиса: make dev-service NAME=order
 
 smoke:           ## E2E: поднимает IdP + моки + gateway, гоняет проверки, чистит
 	bash scripts/smoke.sh
+
+check-auth:      ## шаг 9: auth flow end-to-end в одном процессе (mock IdP + mock billing)
+	uv run python scripts/check_auth_flow.py
