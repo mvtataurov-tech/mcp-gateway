@@ -33,6 +33,7 @@ from fastmcp.server.auth import AuthProvider
 from fastmcp.server.http import StarletteWithLifespan, create_streamable_http_app
 from fastmcp.server.openapi import MCPType, RouteMap
 
+from .auth import build_auth_provider
 from .backends import build_rate_limiter_backend, build_token_cache, describe_backends
 from .billing_tools import register_billing_tools
 from .config import Settings, get_settings
