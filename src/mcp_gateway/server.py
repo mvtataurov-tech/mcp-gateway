@@ -11,6 +11,12 @@
   * MCP_REQUIRED_SCOPES — scopes, обязательные для вызова tools;
   * MCP_TOKEN_EXCHANGE_* + MCP_SERVICES_CONFIG_PATH — вызовы сервисам
     от имени пользователя с правильной audience/scopes.
+
+State backends (Redis опционален, docs/state-backends.md):
+  * MCP_TOKEN_CACHE_BACKEND=none|memory|redis (дефолт memory);
+  * MCP_RATE_LIMIT_BACKEND=off|local|redis   (дефолт local, per-pod);
+  * MCP_CIRCUIT_BREAKER_BACKEND=local        (per-pod, всегда);
+  * MCP_REDIS_URL — только если какой-то backend=redis (fail fast на старте).
 """
 
 import logging
@@ -27,6 +33,7 @@ from fastmcp.server.auth import AuthProvider
 from fastmcp.server.http import StarletteWithLifespan, create_streamable_http_app
 from fastmcp.server.openapi import MCPType, RouteMap
 
+from .backends import build_rate_limiter_backend, build_token_cache, describe_backends
 from .billing_tools import register_billing_tools
 from .config import Settings, get_settings
 from .curated_tools import register_curated_tools
@@ -43,7 +50,6 @@ from .spec_loader import load_spec
 from .token_exchange import (
     TokenExchangeClient,
     make_client_authenticator,
-    make_token_cache,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,15 +81,6 @@ def _make_http_client(base_url: str | None, timeout: float) -> httpx.AsyncClient
     return httpx.AsyncClient(timeout=timeout, **kwargs)
 
 
-def _make_redis(settings: Settings) -> Any | None:
-    """Redis-клиент для RateLimiter (None → in-process fallback)."""
-    if not settings.redis_url:
-        return None
-    import redis.asyncio as aioredis  # ленивый импорт: нужен только с Redis
-
-    return aioredis.from_url(settings.redis_url)
-
-
 def _make_jwks_probe(jwks_url: str) -> Callable[[], Awaitable[None]]:
     """Probe JWKS для /ready (шаг 7): один GET, бросает при не-2xx."""
 
@@ -100,7 +97,8 @@ def _build_token_exchange(settings: Settings) -> TokenExchangeClient | None:
 
     Секрет берётся только из env (MCP_TOKEN_EXCHANGE_CLIENT_SECRET);
     стратегия аутентификации клиента — MCP_TOKEN_EXCHANGE_CLIENT_AUTH;
-    кэш — Redis при настроенном redis_url, иначе in-process.
+    кэш — build_token_cache(settings): none|memory|redis (Redis опционален,
+    backend=redis без URL падает ещё на валидации Settings).
     """
     if not (
         settings.token_exchange_url
@@ -116,14 +114,14 @@ def _build_token_exchange(settings: Settings) -> TokenExchangeClient | None:
         token_url=settings.token_exchange_url,
         client_id=settings.token_exchange_client_id,
         client_secret=settings.token_exchange_client_secret,
-        cache=make_token_cache(settings.redis_url),
-        leeway=settings.token_exchange_leeway,
+        cache=build_token_cache(settings),
+        leeway=settings.token_cache_safety_margin_seconds,
         client_auth=make_client_authenticator(
             settings.token_exchange_client_auth,
             client_id=settings.token_exchange_client_id,
             client_secret=settings.token_exchange_client_secret,
         ),
-        max_cache_ttl=settings.token_cache_max_ttl,
+        max_cache_ttl=settings.token_cache_max_ttl_seconds,
     )
 
 
@@ -136,7 +134,7 @@ def create_server(
     service_specs: dict[str, dict[str, Any]] | None = None,
     token_exchange: TokenExchangeClient | None = None,
     rate_limiter: RateLimiter | None = None,
-    rate_limiter_factory: Callable[[ServicePolicy], RateLimiter] | None = None,
+    rate_limiter_factory: Callable[[ServicePolicy], Any] | None = None,
     auth_provider: AuthProvider | None = None,
     metrics: MetricsRegistry | None = None,
 ) -> FastMCP:
@@ -249,25 +247,32 @@ def create_app(
     if server is None:
         policies = load_service_policies(settings.services_config_path)
         token_exchange = _build_token_exchange(settings)
-        redis_client = _make_redis(settings)
-        rate_limiter = RateLimiter(
-            limit=settings.rate_limit_rpm,
-            window_seconds=float(settings.rate_limit_window),
-            redis=redis_client,
-        )
+        logger.info("State backends: %s", describe_backends(settings))
 
-        def limiter_factory(policy: ServicePolicy) -> RateLimiter:
-            """Per-service лимитер: override из политики или глобальный дефолт.
-
-            Namespace = имя сервиса: счётчики разных сервисов не пересекаются.
-            Redis-клиент общий (одно соединение на процесс, не на сервис).
-            """
-            return RateLimiter(
-                limit=policy.rate_limit_per_minute or settings.rate_limit_rpm,
+        # Rate limit: off → лимитера нет вовсе; local/redis → общий backend
+        # (одно соединение Redis на процесс при backend=redis).
+        rate_limiter: RateLimiter | None = None
+        limiter_factory: Callable[[ServicePolicy], Any] | None = None
+        if settings.rate_limit_backend != "off":
+            rl_backend = build_rate_limiter_backend(settings)
+            rate_limiter = RateLimiter(
+                limit=settings.rate_limit_rpm,
                 window_seconds=float(settings.rate_limit_window),
-                redis=redis_client,
-                namespace=policy.name,
+                backend=rl_backend,
             )
+
+            def limiter_factory(policy: ServicePolicy) -> RateLimiter | None:  # type: ignore[misc]
+                """Per-service лимитер: override из политики или глобальный дефолт.
+
+                Namespace = имя сервиса: счётчики разных сервисов не пересекаются.
+                Backend общий (одно соединение на процесс, не на сервис).
+                """
+                return RateLimiter(
+                    limit=policy.rate_limit_per_minute or settings.rate_limit_rpm,
+                    window_seconds=float(settings.rate_limit_window),
+                    namespace=policy.name,
+                    backend=rl_backend,
+                )
 
         auth_provider = build_auth_provider(settings)
         if settings.oidc_jwks_url:
