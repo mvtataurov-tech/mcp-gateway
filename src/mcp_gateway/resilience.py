@@ -3,7 +3,9 @@
 Применяются к обмену токенами и вызовам downstream-сервисов:
   * CircuitBreaker — не долбит IdP/сервис, когда тот уже падает
     (closed → open после N ошибок подряд; half-open probe через recovery_timeout);
-  * retry_async — повторяет только транспортные ошибки (не HTTP 4xx/5xx).
+  * retry_async — повторяет только транспортные ошибки (не HTTP 4xx/5xx);
+  * CircuitBreakerRegistry — агрегация состояний всех breaker'ов процесса для
+    readiness: /ready отдаёт 503, пока есть open-сервис без probe_due.
 
 State breaker'а — in-process: на несколько реплик допустимо расхождение
 (каждая реплика independently открывает свой breaker), это не требует Redis.
@@ -59,6 +61,27 @@ class CircuitBreaker:
     def state(self) -> str:
         return self._state
 
+    @property
+    def is_open(self) -> bool:
+        """True, если breaker в состоянии open (вызовы отклоняются без probe)."""
+        return self._state == "open"
+
+    @property
+    def probe_due(self) -> bool:
+        """Open дольше recovery-окна — пора half-open probe.
+
+        FIX(S3): переход open → half_open происходит только внутри ``call()``.
+        Если pod выведен из балансировки (readiness видит open breaker),
+        трафика нет — и без этого свойства /ready держал бы pod not-ready
+        навсегда. probe_due позволяет registry считать такой breaker
+        "восстанавливаемым": pod возвращается в ротацию, а следующий реальный
+        вызов делает probe (при провале breaker снова открывается).
+        """
+        return (
+            self._state == "open"
+            and (time.monotonic() - self._opened_at) >= self._recovery_timeout
+        )
+
     async def call(self, fn: Callable[[], Awaitable[T]]) -> T:
         async with self._lock:  # FIX: атомарная проверка состояния + переход
             now = time.monotonic()
@@ -98,6 +121,53 @@ class CircuitBreaker:
 
     def _on_failure(self) -> None:  # pragma: no cover — запасной хук для тестов
         self._failures += 1
+
+
+class CircuitBreakerRegistry:
+    """Агрегация состояний circuit breaker'ов для readiness (/ready).
+
+    Breaker'ы регистрируются на старте (create_server / mount_services); все
+    методы синхронные — await-точек внутри нет, поэтому безопасны и под
+    event loop, и из потоков.
+
+    FIX(S3): pod считается unhealthy, если есть хотя бы один breaker в состоянии
+    open без истёкшего ``probe_due``: half_open — probe в полёте (сервис может
+    восстанавливаться), а open с истёкшим окном означает, что pod можно вернуть
+    в ротацию и allow ему самому сделать probe трафиком. /ready отдаёт 503 —
+    Kubernetes выводит pod из балансировки, трафик уходит здоровым репликам.
+    """
+
+    def __init__(self) -> None:
+        self._breakers: dict[str, CircuitBreaker] = {}
+
+    def register(self, breaker: CircuitBreaker) -> CircuitBreaker:
+        """Регистрирует breaker в реестре; возвращает его для chaining.
+
+        Args:
+            breaker: Breaker для отслеживания (ключуется по ``name``).
+
+        Returns:
+            Тот же экземпляр breaker'а.
+        """
+        self._breakers[breaker.name] = breaker
+        return breaker
+
+    def snapshot(self) -> dict[str, str]:
+        """Снимок всех зарегистрированных breaker'ов: name → state."""
+        return {name: breaker.state for name, breaker in self._breakers.items()}
+
+    def unhealthy_breakers(self) -> list[str]:
+        """Имена open-breaker'ов без истёкшего probe_due (сигнал not-ready)."""
+        return [
+            breaker.name
+            for breaker in self._breakers.values()
+            if breaker.is_open and not breaker.probe_due
+        ]
+
+    @property
+    def is_healthy(self) -> bool:
+        """True, если unhealthy-breaker'ов нет (pod может быть ready)."""
+        return not self.unhealthy_breakers()
 
 
 def _is_retryable(exc: BaseException, retry_on: tuple[type[BaseException], ...]) -> bool:

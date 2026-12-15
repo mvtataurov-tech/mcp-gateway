@@ -30,11 +30,12 @@ from typing import Any
 
 import httpx
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
 from fastmcp.server.http import StarletteWithLifespan, create_streamable_http_app
 from fastmcp.server.openapi import RouteMap
+from starlette.responses import Response
 
 from .auth import build_auth_provider
 from .backends import (
@@ -46,14 +47,18 @@ from .backends import (
 from .billing_tools import register_billing_tools
 from .config import Settings, get_settings
 from .curated_tools import register_curated_tools
-from .downstream import make_service_client
+from .downstream import (
+    make_service_client,
+    reset_current_client_ip,
+    set_current_client_ip,
+)
 from .health import get_health_router
 from .index import build_index
 from .meta_tools import register_meta_tools
 from .metrics import MetricsRegistry
 from .preprocess import preprocess_spec
 from .ratelimit import RateLimiter
-from .resilience import CircuitBreaker
+from .resilience import CircuitBreaker, CircuitBreakerRegistry
 from .route_maps import BASE_ROUTE_MAPS
 from .service_policy import ServicePolicy, load_service_policies
 from .services_server import mount_services
@@ -168,6 +173,7 @@ def create_server(
     rate_limiter_factory: Callable[[ServicePolicy], Any] | None = None,
     auth_provider: AuthProvider | None = None,
     metrics: MetricsRegistry | None = None,
+    breaker_registry: CircuitBreakerRegistry | None = None,
     cleanup: list[Callable[[], Awaitable[None]]] | None = None,
 ) -> FastMCP:
     """Создаёт корневой FastMCP: meta-tools + curated tools + mount сервисов.
@@ -187,6 +193,10 @@ def create_server(
 
     FIX(N7): ``cleanup`` — стек очистки; внутренний/legacy клиент и клиенты
     сервисов/billing регистрируются и закрываются при shutdown.
+
+    FIX(S3): ``breaker_registry`` — реестр circuit breaker'ов для readiness;
+    legacy- и per-service breaker'ы регистрируются, /ready отдаёт 503 при
+    open downstream-сервисе (pod уходит из балансировки K8s).
     """
     settings = settings or get_settings()
     registry = metrics if metrics is not None else MetricsRegistry()
@@ -221,11 +231,15 @@ def create_server(
                         if rate_limiter_factory is not None
                         else rate_limiter
                     )
+                    # FIX(S3): legacy breaker — в реестр readiness.
+                    legacy_breaker = CircuitBreaker(name="legacy")
+                    if breaker_registry is not None:
+                        breaker_registry.register(legacy_breaker)
                     http_client = make_service_client(
                         legacy_policy,
                         token_exchange,
                         rate_limiter=legacy_limiter,
-                        breaker=CircuitBreaker(name="legacy"),
+                        breaker=legacy_breaker,
                         required_scopes=settings.required_scopes,
                     )
             else:
@@ -283,6 +297,7 @@ def create_server(
             specs=service_specs,
             required_scopes=settings.required_scopes,
             cleanup=cleanup,
+            breaker_registry=breaker_registry,
         )
     # FIX(N8): фактическое число смонтированных сервисов (не просто наличие
     # политик в YAML) — create_app считает по нему services_ready. Динамический
@@ -331,6 +346,8 @@ def create_app(
     # Readiness: достаточно legacy-спеки ИЛИ смонтированных сервисов.
     policies: list[ServicePolicy] = []
     registry = MetricsRegistry()
+    # FIX(S3): реестр circuit breaker'ов — агрегация состояний для /ready.
+    breaker_registry = CircuitBreakerRegistry()
     jwks_probe: Callable[[], Awaitable[None]] | None = None
     if server is None:
         policies = load_service_policies(settings.services_config_path)
@@ -402,6 +419,7 @@ def create_app(
             rate_limiter_factory=limiter_factory,
             auth_provider=auth_provider,
             metrics=registry,
+            breaker_registry=breaker_registry,
             cleanup=cleanup,
         )
 
@@ -427,6 +445,22 @@ def create_app(
         description="MCP Streamable HTTP Gateway",
         lifespan=_build_lifespan(mcp_app, cleanup),
     )
+
+    # FIX(S2): IP клиента из Starlette Request в contextvar — fallback-ключ
+    # rate-limiter'а, когда у токена нет client_id/sub (общий "anonymous"
+    # бакет больше не используется). Middleware оборачивает весь ASGI-стек,
+    # включая mount /mcp; contextvar виден внутри call_next (копия контекста).
+    @app.middleware("http")
+    async def _capture_client_ip(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """Ставит/возвращает IP текущего запроса в contextvar downstream'а."""
+        token = set_current_client_ip(request.client.host if request.client else None)
+        try:
+            return await call_next(request)
+        finally:
+            reset_current_client_ip(token)
+
     # FIX(N8): services_ready по факту монтирования, а не наличия YAML-политик.
     # Политики есть, но все спеки битые → mounted=0 → not_ready. Для внешнего
     # server без атрибута — прежний fallback (bool(policies) or spec).
@@ -435,7 +469,15 @@ def create_app(
         services_ready = bool(policies) or spec is not None
     else:
         services_ready = (spec is not None) or bool(mounted_count)
-    app.include_router(get_health_router(spec_ready=lambda: services_ready, jwks_probe=jwks_probe))
+    # FIX(S3): breaker_registry — /ready отдаёт 503 при open downstream-сервисе,
+    # Kubernetes выводит pod из балансировки к здоровым репликам.
+    app.include_router(
+        get_health_router(
+            spec_ready=lambda: services_ready,
+            jwks_probe=jwks_probe,
+            breaker_registry=breaker_registry,
+        )
+    )
 
     @app.get("/metrics")
     async def metrics_snapshot() -> dict[str, Any]:

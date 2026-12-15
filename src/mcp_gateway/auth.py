@@ -10,8 +10,10 @@
 * scopes из ``scopes`` (list) или ``scope`` (space-separated string).
 
 Если kid из заголовка не найден в кэше — пробуем все ключи (защита от ротации,
-когда JWKS обновился между подписанием и запросом). Подпись — только RS-семейство;
-HS*-ключи из JWKS игнорируются (algorithm pinning против alg-confusion).
+когда JWKS обновился между подписанием и запросом). Подпись — только RS256:
+в ``_try_decode`` явная фильтрация ``kty == "RSA"`` до парсинга JWK
+(algorithm pinning + защита от algorithm confusion) — EC/oct/симметричные ключи
+из JWKS пропускаются явно, а не по исключению pyjwt.
 """
 
 import logging
@@ -202,7 +204,21 @@ class GatewayAuthProvider(AuthProvider):
         return None
 
     def _try_decode(self, token: str, jwk: dict[str, Any]) -> dict[str, Any] | None:
-        """Декодирует токен одним JWK; None — ключ/claims не подошли."""
+        """Декодирует токен одним JWK; None — ключ/claims не подошли.
+
+        FIX(S1): явная фильтрация kty (algorithm confusion) ДО парсинга — не
+        полагаемся на то, что pyjwt бросит исключение на non-RSA ключе: EC/oct/JW*
+        ключи из JWKS пропускаются сразу, ``RSAAlgorithm.from_jwk`` вызывается
+        только при ``kty == "RSA"``. Вместе с algorithm pinning (self._algorithm)
+        это закрывает HS/RSA-confusion с обеих сторон.
+        """
+        if jwk.get("kty") != "RSA":
+            logger.debug(
+                "JWK kid=%s: kty=%r — не RSA, пропущен без парсинга",
+                jwk.get("kid"),
+                jwk.get("kty"),
+            )
+            return None
         try:
             key = pyjwt.algorithms.RSAAlgorithm.from_jwk(jwk)
             # FIX: pyjwt 2.15+ типизирует from_jwk как RSAPrivateKey|RSAPublicKey,

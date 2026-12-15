@@ -10,7 +10,8 @@ X-API-Version (из политики) и X-Request-ID (генерится на �
 
 Пайплайн ``call()``:
   1. REQUIRED_SCOPES gate (scopes вызывающего);
-  2. Rate limit по client_id (backend off|local|redis; namespace = сервис);
+  2. Rate limit по ключу вызывающего (client_id → sub → IP; backend off|local|redis;
+     namespace = сервис) — тот же resolve_caller_key, что и у hook-пути (FIX(S2));
   3. Token exchange через breaker + retry (transport / 5xx IdP); tenant из
      claims уходит в ключ кэша обменного токена;
   4. HTTP-вызов с timeout; идемпотентные методы (GET/HEAD) получают один
@@ -31,7 +32,11 @@ from typing import Any
 
 import httpx
 
-from .downstream import InsufficientScopesError, RateLimitedError
+from .downstream import (
+    InsufficientScopesError,
+    RateLimitedError,
+    resolve_caller_key,
+)
 from .metrics import MetricsRegistry
 from .resilience import CircuitBreaker, retry_async
 from .service_policy import ServicePolicy
@@ -64,6 +69,10 @@ def current_executor_context() -> ExecutorContext | None:
 
     Ленивый импорт + guard — модуль должен импортироваться и в юнитах,
     где fastmcp-контекст не поднят (тот же приём, что в downstream.py).
+
+    FIX(S2): ключ rate-limiter'а строится тем же resolve_caller_key, что и у
+    hook-пути (client_id → sub → IP) — общий бакет "anonymous" больше не
+    используется; "anonymous" остаётся только как последний fallback.
     """
     try:
         from fastmcp.server.dependencies import get_access_token
@@ -77,7 +86,7 @@ def current_executor_context() -> ExecutorContext | None:
         return None
     return ExecutorContext(
         token=str(access.token),
-        client_id=str(getattr(access, "client_id", None) or "anonymous"),
+        client_id=resolve_caller_key(access) or "anonymous",
         scopes=tuple(str(scope) for scope in (getattr(access, "scopes", None) or [])),
         claims=getattr(access, "claims", None) or {},
     )
