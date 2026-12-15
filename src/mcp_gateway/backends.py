@@ -21,6 +21,7 @@ PING/EVAL. Создание клиента — единственная точк
 
 import asyncio
 import logging
+import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -33,6 +34,13 @@ logger = logging.getLogger(__name__)
 
 _TOKEN_CACHE_PREFIX = "mcp-gw:tx:"
 _RATE_LIMIT_PREFIX = "mcp-gw:rl:"
+
+# FIX(sharded-lock): число shard-локов MemoryTTLCache. Степень двойки —
+# остаток от hash(key) % 2^k эквивалентен побитовому AND (дешевле %) и
+# равномернее распределяет ключи; 16 покрывают contention до сотен
+# конкурентных tool-вызовов на pod без памяти/сложности, ради которых
+# нужен 32+.
+_MEMORY_CACHE_LOCK_SHARDS = 16
 
 
 # --- TokenCache -------------------------------------------------------------------
@@ -70,17 +78,35 @@ class MemoryTTLCache:
     * Ограничен по размеру (token_cache_max_entries), при переполнении
       вытесняется LRU-запись;
     * TTL по monotonic-часам; просроченная запись удаляется на чтении;
-    * asyncio.Lock — безопасность при конкурентных tool-вызовах одного loop'а;
+    * Sharded asyncio.Lock'и (см. _MEMORY_CACHE_LOCK_SHARDS) — безопасность
+      при конкурентных tool-вызовах одного loop'а без глобального contention;
     * очищается при рестарте: это per-pod кэш, а не общее состояние.
     """
 
     def __init__(self, max_entries: int = 5000) -> None:
         self._max_entries = max(1, max_entries)
         self._data: OrderedDict[str, tuple[str, float]] = OrderedDict()
-        self._lock = asyncio.Lock()
+        # FIX(sharded-lock): один глобальный asyncio.Lock сериализовал ВСЕ
+        # операции кэша (get/set/delete по всем ключам) — точка contention на
+        # каждом tool-вызове при высокой конкурентности. Ширдим по хэшу ключа:
+        # операции с разными ключами не блокируют друг друга. Loop-safety:
+        # критические секции не содержат await кроме самого захвата лока, а
+        # мутации OrderedDict/loop'у не уступают — cross-key eviction (LRU
+        # popitem под чужим shard) остаётся структурно безопасным; гонка
+        # возможна только между корутинами на разных ключах и тривиальна по
+        # семантике (вытеснение LRU best-effort). hash(str) стабилен внутри
+        # процесса (randomization per-process, не per-call) — shard одного
+        # ключа детерминирован на всём жизненном цикле кэша.
+        self._locks: tuple[asyncio.Lock, ...] = tuple(
+            asyncio.Lock() for _ in range(_MEMORY_CACHE_LOCK_SHARDS)
+        )
+
+    def _lock_for(self, key: str) -> asyncio.Lock:
+        """Shard-лок по хэшу ключа (детерминирован внутри процесса)."""
+        return self._locks[hash(key) % len(self._locks)]
 
     async def get(self, key: str) -> str | None:
-        async with self._lock:
+        async with self._lock_for(key):
             entry = self._data.get(key)
             if entry is None:
                 return None
@@ -93,14 +119,14 @@ class MemoryTTLCache:
 
     async def set(self, key: str, value: str, ttl_seconds: int) -> None:
         ttl = max(1.0, float(ttl_seconds))
-        async with self._lock:
+        async with self._lock_for(key):
             self._data.pop(key, None)
             self._data[key] = (value, time.monotonic() + ttl)
             while len(self._data) > self._max_entries:
                 self._data.popitem(last=False)  # самая старая / LRU
 
     async def delete(self, key: str) -> None:
-        async with self._lock:
+        async with self._lock_for(key):
             self._data.pop(key, None)
 
     def __len__(self) -> int:
@@ -226,7 +252,7 @@ class LocalTokenBucketRateLimiter:
 # падении клиента/сервера посреди операции (последовательные INCR→EXPIRE или
 # SET NX + INCR оставляли окно гонки / лишний round-trip). EXPIRE ставится
 # только при первом INCR (count == 1) — TTL окна не сдвигается активными
-# запросами, счётчик умирает через window+1 секунд после создания.
+# запросами, счётчик умирает через ttl_seconds после создания.
 _RATE_LIMIT_LUA = """
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then
@@ -239,10 +265,12 @@ return count
 class RedisRateLimiter:
     """Fixed-window limiter в Redis (backend=redis): точный distributed limit.
 
-    Ключ содержит номер окна ``now // window_seconds``; счётчик сбрасывается
+    Ключ содержит номер окна ``floor(now / window_seconds)``; счётчик сбрасывается
     сам по TTL. INCR+EXPIRE атомарны — один EVAL на вызов (см. _RATE_LIMIT_LUA).
-    Одно соединение на процесс (общее для per-service лимитеров).
-    Клиент — свой RespClient; ``client=`` сохранён для инъекции в тестах.
+    Дробные окна поддерживаются: TTL считается через math.ceil (EXPIRE принимает
+    целые секунды), см. allow(). Одно соединение на процесс (общее для
+    per-service лимитеров). Клиент — свой RespClient; ``client=`` сохранён для
+    инъекции в тестах.
     """
 
     def __init__(self, redis_url: str | None = None, *, client: Any | None = None) -> None:
@@ -254,14 +282,29 @@ class RedisRateLimiter:
             self._client = RespClient.from_url(redis_url)
 
     async def allow(self, key: str, limit: int, window_seconds: float) -> RateLimitDecision:
-        window = max(1.0, float(window_seconds))
-        window_id = int(time.time() // window)
+        # FIX(fractional-windows): clamp max(1.0, ...) молча удваивал окно для
+        # суб-секундных конфигураций (window=0.5 → фактически 1s, т.е. ×2 к
+        # разрешённому рейту). Защищаемся только от окна <= 0 — та же схема,
+        # что в LocalTokenBucketRateLimiter.allow().
+        window = float(window_seconds) if window_seconds > 0 else 1.0
+        # FIX(fractional-windows): явный math.floor для номера окна. Для дробных
+        # окон ``int(time.time() // window)`` полагался на тонкости float-деления
+        # (промо-семантика // смешанного типа); floor(t / window) делает
+        # семантику «номер окна = целая часть t/window» явной и предсказуемой.
+        window_id = math.floor(time.time() / window)
         rl_key = f"{_RATE_LIMIT_PREFIX}{key}:{window_id}"
+        # FIX(fractional-windows): TTL = ceil(window) + 1 вместо int(window) + 1.
+        # EXPIRE принимает только целые секунды: при дробном окне усечение вниз
+        # могло дать TTL, КОРоче длительности окна (ключ умирал посреди своего
+        # окна → счётчик сбрасывался раньше времени и два «живых» состояния
+        # одного окна перекрывались). ceil гарантирует TTL >= window при любом
+        # дробном значении; +1 — запас на задержки сети/дрейф между репликами.
+        ttl_seconds = math.ceil(window) + 1
         # FIX(N5): один атомарный round-trip EVAL вместо SET NX + INCR: скрипт
         # создаёт ключ и ставит EXPIRE единым сообщением, поэтому TTL
         # гарантирован с момента создания — обрыв соединения между командами
         # больше не оставляет «вечный» счётчик окна в Redis.
-        count = int(await self._client.eval(_RATE_LIMIT_LUA, 1, rl_key, int(window) + 1))
+        count = int(await self._client.eval(_RATE_LIMIT_LUA, 1, rl_key, ttl_seconds))
         # FIX(N5): раунд-трип TTL убран — retry_after считаем локально от границы
         # окна (сколько секунд осталось до конца текущего fixed-window).
         retry_after = window - (time.time() % window)
