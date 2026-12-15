@@ -1,10 +1,11 @@
 r"""Минимальный async RESP2-клиент для Redis (свой, вместо redis-py).
 
-Зачем свой: gateway использует ровно семь команд — GET, SET ... EX, DEL,
-INCR, EXPIRE, TTL, PING — и runtime-зависимость ``redis>=5.2`` ради этого
-профиля избыточна. Публичные контракты (TokenCache, RateLimiterBackend,
-Settings, /ready, /health) не меняются: меняется только то, чем создается
-клиент в RedisTokenCache/RedisRateLimiter.
+Зачем свой: gateway использует ровно восемь команд — GET, SET ... EX, DEL,
+INCR, EXPIRE, TTL, PING и EVAL (атомарный Lua-скрипт fixed-window rate
+limiter'а) — и runtime-зависимость ``redis>=5.2`` ради этого профиля
+избыточна. Публичные контракты (TokenCache, RateLimiterBackend, Settings,
+/ready, /health) не меняются: меняется только то, чем создается клиент в
+RedisTokenCache/RedisRateLimiter.
 
 Поддержка протокола RESP:
   * ``+simple string`` → str;
@@ -12,7 +13,7 @@ Settings, /ready, /health) не меняются: меняется только 
   * ``:integer``       → int;
   * ``$bulk string``   → bytes | None ($-1);
   * ``*array``         → list (рекурсивно; null-массив → None);
-  * RESP3-lite: ``_`` (null) → None, ``\,`` (double) → float,
+  * RESP3-lite: ``_`` (null) → None, ``,`` (double) → float,
     ``~`` (set) / ``>`` (push) → list. Неизвестный тип → NotImplementedError
     с сообщением (наш сервер их не шлёт — это страховка от апгрейда Redis).
 
@@ -47,8 +48,8 @@ _CRLF = b"\r\n"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 
 # FIX(N5): повтор после обрыва допустим только для идемпотентных чтений.
-# Записи (INCR/SET/DEL/EXPIRE), ушедшие в сокет, не повторяются — команда могла
-# уже исполниться сервером, слепой повтор исказил бы счётчик/значение.
+# Записи (INCR/EVAL/SET/DEL/EXPIRE), ушедшие в сокет, не повторяются — команда
+# могла уже исполниться сервером, слепой повтор исказил бы счётчик/значение.
 _IDEMPOTENT_READ_COMMANDS = frozenset({"GET", "TTL", "PING"})
 
 
@@ -114,7 +115,7 @@ class RedisEndpoint:
 def encode_command(*args: object) -> bytes:
     """Команда → RESP-массив bulk strings (CRLF-framing, inline не нужно).
 
-    Пайплайны сознательно не поддерживаются: все семь команд gateway'а —
+    Пайплайны сознательно не поддерживаются: все команды gateway'а —
     request/response под локом.
     """
     parts: list[bytes] = [b"*", str(len(args)).encode(), _CRLF]
@@ -180,7 +181,7 @@ class RespReader:
 class RespClient:
     """Минимальный async-клиент: одно соединение + lock на команду.
 
-    Методы — ровно набор gateway'а: get/set(EX)/delete/incr/expire/ttl/ping
+    Методы — ровно набор gateway'а: get/set(EX)/delete/incr/expire/ttl/ping/eval
     плюс aclose(). Соединение ленивое: ``from_url`` не открывает сокет до
     первой команды (важно для фабрик и тестов без сети).
     """
@@ -251,11 +252,14 @@ class RespClient:
 
         FIX(N5): повтор после обрыва допустим только для идемпотентных чтений
         (GET/TTL/PING) либо если ошибка произошла ДО отправки команды (сбой
-        connect). Для записей (INCR/SET/DEL/EXPIRE), ушедших в сокет, бросаем
-        ConnectionError без повтора — команда могла уже исполниться сервером.
+        connect). Для записей (INCR/EVAL/SET/DEL/EXPIRE), ушедших в сокет,
+        бросаем ConnectionError без повтора — команда могла уже исполниться
+        сервером.
 
         Логируется только имя команды и ключ (args[0]) — значения bulk-стрингов
-        и аргументы AUTH не логируются никогда.
+        и аргументы AUTH не логируются никогда. У EVAL первым args идёт текст
+        скрипта: в debug-логе он виден целиком, но это статический код
+        лимитера без ключей/значений — утечки нет.
         """
         logger.debug("RESP %s key=%s", name, args[0] if args else "-")
         idempotent_read = name in _IDEMPOTENT_READ_COMMANDS
@@ -338,6 +342,17 @@ class RespClient:
         """PING → True на +PONG (readiness-проба /ready)."""
         reply = await self._execute("PING")
         return reply == "PONG" or reply is True
+
+    async def eval(self, script: str, numkeys: int, *args: object) -> Any:
+        """EVAL script numkeys key [key...] [arg ...] → ответ скрипта (обычно int).
+
+        FIX(N5): атомарный Lua-вызов для fixed-window rate limiter'а — INCR и
+        условный EXPIRE исполняются на стороне Redis одним сообщением, между
+        ними нет точки обрыва соединения. EVAL не входит в
+        ``_IDEMPOTENT_READ_COMMANDS``: скрипт с записью после отправки в сокет
+        не повторяется (иначе INCR удвоил бы счётчик окна).
+        """
+        return await self._execute("EVAL", script, numkeys, *args)
 
     async def aclose(self) -> None:
         """Закрыть соединение (идемпотентно; безопасно в cleanup-стеке)."""

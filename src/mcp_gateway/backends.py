@@ -14,9 +14,9 @@
 (валидатор Settings + guard здесь, вторая линия обороны).
 
 Redis-клиент — свой минимальный async RESP2-клиент (resp_client.py), а не
-пакет ``redis``: gateway использует ровно GET/SET EX/DEL/INCR/EXPIRE/TTL/PING.
-Создание клиента — единственная точка отличия от redis-py; протоколы
-TokenCache/RateLimiterBackend и формат ключей не изменились.
+пакет ``redis``: gateway использует ровно GET/SET EX/DEL/INCR/EXPIRE/TTL/
+PING/EVAL. Создание клиента — единственная точка отличия от redis-py;
+протоколы TokenCache/RateLimiterBackend и формат ключей не изменились.
 """
 
 import asyncio
@@ -220,11 +220,28 @@ class LocalTokenBucketRateLimiter:
             self._buckets.popitem(last=False)
 
 
+# FIX(N5): атомарный fixed-window счётчик одним Lua-скриптом. INCR и условный
+# EXPIRE исполняются на стороне Redis единым EVAL: между командами нет точки
+# обрыва соединения, поэтому ключ не может остаться «вечным» без TTL даже при
+# падении клиента/сервера посреди операции (последовательные INCR→EXPIRE или
+# SET NX + INCR оставляли окно гонки / лишний round-trip). EXPIRE ставится
+# только при первом INCR (count == 1) — TTL окна не сдвигается активными
+# запросами, счётчик умирает через window+1 секунд после создания.
+_RATE_LIMIT_LUA = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+"""
+
+
 class RedisRateLimiter:
     """Fixed-window limiter в Redis (backend=redis): точный distributed limit.
 
     Ключ содержит номер окна ``now // window_seconds``; счётчик сбрасывается
-    сам по TTL. Одно соединение на процесс (общее для per-service лимитеров).
+    сам по TTL. INCR+EXPIRE атомарны — один EVAL на вызов (см. _RATE_LIMIT_LUA).
+    Одно соединение на процесс (общее для per-service лимитеров).
     Клиент — свой RespClient; ``client=`` сохранён для инъекции в тестах.
     """
 
@@ -240,12 +257,11 @@ class RedisRateLimiter:
         window = max(1.0, float(window_seconds))
         window_id = int(time.time() // window)
         rl_key = f"{_RATE_LIMIT_PREFIX}{key}:{window_id}"
-        # FIX(N5): атомарное создание ключа с TTL — SET key 0 EX <window+1> NX,
-        # затем INCR. TTL гарантирован с момента создания: обрыв между созданием
-        # и INCR больше не оставляет «вечный» ключ без TTL (старый INCR→EXPIRE
-        # оставлял ключ без истечения, если EXPIRE не успел выполниться).
-        await self._client.set(rl_key, "0", ex=int(window) + 1, nx=True)
-        count = int(await self._client.incr(rl_key))
+        # FIX(N5): один атомарный round-trip EVAL вместо SET NX + INCR: скрипт
+        # создаёт ключ и ставит EXPIRE единым сообщением, поэтому TTL
+        # гарантирован с момента создания — обрыв соединения между командами
+        # больше не оставляет «вечный» счётчик окна в Redis.
+        count = int(await self._client.eval(_RATE_LIMIT_LUA, 1, rl_key, int(window) + 1))
         # FIX(N5): раунд-трип TTL убран — retry_after считаем локально от границы
         # окна (сколько секунд осталось до конца текущего fixed-window).
         retry_after = window - (time.time() % window)

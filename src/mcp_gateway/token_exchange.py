@@ -334,15 +334,29 @@ class TokenExchangeClient:
                 self._observe_cache_error("get", key, exc)
                 cached = None
             if cached is not None:
+                stale = False
                 try:
                     data: dict[str, Any] = json.loads(cached)
-                    if float(data["expires_at"]) > time.time():
+                    expires_at = float(data["expires_at"])
+                    if expires_at > time.time():
                         return ServiceToken(
                             access_token=str(data["access_token"]),
-                            expires_at=float(data["expires_at"]),
+                            expires_at=expires_at,
                         )
+                    stale = True  # запись протухла: expires_at <= now
                 except (ValueError, KeyError, TypeError):
                     logger.debug("Битая запись кэша обменного токена: key=%s…", key[:12])
+                if stale:
+                    # FIX(stale-eviction): протухшая запись удаляется из кэша до
+                    # похода в IdP. Иначе мёртвый токен висит в общем Redis до
+                    # конца своего TTL, и каждая реплика продолжает читать его,
+                    # парсить и отбрасывать на каждом вызове (лишний round-trip
+                    # + мусор под ключом). Сбой delete не фатален — та же
+                    # деградационная политика, что у get/set (кэш — оптимизация).
+                    try:
+                        await self._cache.delete(key)
+                    except _CACHE_ERRORS as exc:
+                        self._observe_cache_error("delete", key, exc)
 
         form = {
             "grant_type": GRANT_TYPE_TOKEN_EXCHANGE,
