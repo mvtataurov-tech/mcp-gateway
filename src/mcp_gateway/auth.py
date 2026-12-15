@@ -12,11 +12,21 @@
 Если kid из заголовка не найден в кэше — пробуем все ключи (защита от ротации,
 когда JWKS обновился между подписанием и запросом). Подпись — только RS-семейство;
 HS*-ключи из JWKS игнорируются (algorithm pinning против alg-confusion).
+
+FIX(perf): JwksCache хранит не только сырые словари, но и уже сконвертированные
+RSAAlgorithm.from_jwk → RSAPublicKey объекты — hot path verify_token на каждый
+входящий запрос больше не парсит JSON и не строит RSA-кривые; конвертация
+происходит один раз на fetch/ротацию JWKS. Политика логов: per-key диагностика
+живёт в момент парсинга (один раз на fetch), а не в цикле перебора ключей —
+иначе при атаке со случайными токенами или ротации это N записей в I/O на
+каждый запрос; финальный результат («ни один ключ не подошёл») логируется один
+раз в verify_token.
 """
 
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -53,21 +63,83 @@ def _default_jwks_fetcher(jwks_url: str) -> JwksFetcher:
     return fetch
 
 
+@dataclass(frozen=True)
+class JwkEntry:
+    """JWK-документ + заранее сконвертированный публичный RSA-ключ.
+
+    FIX(perf): ``public_key`` строится один раз при парсинге JWKS (fetch /
+    force_refresh), а не на каждый входящий запрос в ``_try_decode`` —
+    RSAAlgorithm.from_jwk парсит n/e и собирает RSAPublicNumbers, что на
+    горячем пути валидации каждого HTTP-запроса заметно.
+
+    ``public_key is None`` — ключ не сконвертировался (битый JWK, приватные
+    компоненты d/p/q или не-RS семейство): запись остаётся в кэше для
+    совместимости ``keys()``, но в цикле верификации пропускается.
+    """
+
+    raw: dict[str, Any]
+    kid: str | None
+    public_key: RSAPublicKey | None
+
+
+def _parse_jwk(raw: dict[str, Any]) -> tuple[str | None, RSAPublicKey | None]:
+    """JWK-словарь → (kid, сконвертированный RSAPublicKey или None).
+
+    FIX(perf): единственное место конвертации JWK → ключ; вызывается при
+    fetch/ротации JWKS, а не на каждый запрос. Per-key debug-диагностика
+    («не публичный RSA», «битый JWK») живёт здесь — один раз на fetch, без
+    I/O-шпагов в цикле перебора ключей verify_token.
+    """
+    raw_kid = raw.get("kid")
+    kid = str(raw_kid) if raw_kid else None
+    try:
+        candidate = pyjwt.algorithms.RSAAlgorithm.from_jwk(raw)
+    except (pyjwt.PyJWTError, ValueError, TypeError) as exc:
+        logger.debug("JWK kid=%s: from_jwk не удался (%s)", kid, exc)
+        return kid, None
+    if not isinstance(candidate, RSAPublicKey):
+        # FIX: pyjwt 2.15+ типизирует from_jwk как RSAPrivateKey|RSAPublicKey,
+        # а decode ждёт только публичные ключи. Принимаем лишь RSAPublicKey:
+        # JWKS с приватными компонентами (d/p/q) — аномалия; HS*-ключи
+        # игнорируются (algorithm pinning против alg-confusion).
+        logger.debug("JWK kid=%s не является публичным RSA-ключом", kid)
+        return kid, None
+    return kid, candidate
+
+
 class JwksCache:
-    """Кэш JWKS с TTL: публичные ключи меняются редко (rotation)."""
+    """Кэш JWKS с TTL: публичные ключи меняются редко (rotation).
+
+    FIX(perf): хранит ``JwkEntry`` (сырой словарь + сконвертированный
+    RSAPublicKey); ``keys()`` сохранён для совместимости, hot path верификации
+    использует ``entries()``.
+    """
 
     def __init__(self, fetcher: JwksFetcher, ttl_seconds: float = 300.0) -> None:
         self._fetcher = fetcher
         self._ttl = ttl_seconds
-        self._keys: list[dict[str, Any]] | None = None
+        self._entries: list[JwkEntry] | None = None
         self._expires_at: float = 0.0
         # FIX(N9): время последнего принудительного refresh (rate-limit от абьюза).
         self._last_force_at: float = 0.0
 
-    async def keys(self) -> list[dict[str, Any]]:
+    def _store(self, data: Any) -> int:
+        """JWKS-документ → сконвертированные записи в кэш; вернуть число ключей."""
+        raw = data.get("keys") if isinstance(data, dict) else None
+        entries: list[JwkEntry] = []
+        for key in raw or []:
+            if not isinstance(key, dict):
+                continue
+            kid, public_key = _parse_jwk(key)
+            entries.append(JwkEntry(raw=key, kid=kid, public_key=public_key))
+        self._entries = entries
+        return len(entries)
+
+    async def _ensure_fresh(self) -> None:
+        """Fetch по TTL-истечении; сбой fetch'а → короткий backoff (без storm)."""
         now = time.monotonic()
-        # FIX: disjunct `_keys is None` обходил backoff при пустом кэше —
-        # холодный старт с недоступным IdP давал storm на каждом вызове keys().
+        # FIX: disjunct `_entries is None` обходил backoff при пустом кэше —
+        # холодный старт с недоступным IdP давал storm на каждом вызове.
         # Начальный _expires_at=0.0 сам гарантирует первый fetch; после сбоя
         # уважаем короткий backoff независимо от наличия закэшированных ключей.
         if now >= self._expires_at:
@@ -85,11 +157,19 @@ class JwksCache:
                 )
                 self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
             else:
-                raw = data.get("keys") if isinstance(data, dict) else None
-                self._keys = [key for key in (raw or []) if isinstance(key, dict)]
+                count = self._store(data)
                 self._expires_at = now + self._ttl
-                logger.debug("JWKS обновлён: %d ключей", len(self._keys))
-        return self._keys or []
+                logger.debug("JWKS обновлён: %d ключей", count)
+
+    async def keys(self) -> list[dict[str, Any]]:
+        """Сырые JWK-словари (совместимость контракта; hot path — entries())."""
+        await self._ensure_fresh()
+        return [entry.raw for entry in (self._entries or [])]
+
+    async def entries(self) -> list[JwkEntry]:
+        """Сконвертированные ключи — горячий путь верификации JWT."""
+        await self._ensure_fresh()
+        return list(self._entries or [])
 
     async def force_refresh(self) -> bool:
         """FIX(N9): принудительное обновление JWKS (ротация ключа / неизвестный kid).
@@ -112,10 +192,9 @@ class JwksCache:
             )
             self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
             return False
-        raw = data.get("keys") if isinstance(data, dict) else None
-        self._keys = [key for key in (raw or []) if isinstance(key, dict)]
+        count = self._store(data)
         self._expires_at = now + self._ttl
-        logger.debug("JWKS принудительно обновлён: %d ключей", len(self._keys))
+        logger.debug("JWKS принудительно обновлён: %d ключей", count)
         return True
 
 
@@ -176,20 +255,21 @@ class GatewayAuthProvider(AuthProvider):
             return None
 
         kid = header.get("kid")
-        keys = await self._jwks.keys()
-        candidates = [key for key in keys if key.get("kid") == kid] if kid else list(keys)
+        kid_str = str(kid) if kid else None
+        entries = await self._jwks.entries()
+        candidates = [entry for entry in entries if entry.kid == kid_str] if kid_str else list(entries)
         # FIX(N9): kid не найден в кэше → один принудительный refresh → повторный
         # поиск (ротация ключа подхватывается сразу). Всё ещё нет — текущее
         # поведение (fallback на все ключи). force_refresh rate-limited от абьюза.
-        if kid and not candidates and await self._jwks.force_refresh():
-            keys = await self._jwks.keys()
-            candidates = [key for key in keys if key.get("kid") == kid]
+        if kid_str and not candidates and await self._jwks.force_refresh():
+            entries = await self._jwks.entries()
+            candidates = [entry for entry in entries if entry.kid == kid_str]
         if not candidates:
             # Ротация: kid ещё не в кэше — пробуем все известные ключи.
-            candidates = list(keys)
+            candidates = list(entries)
 
-        for jwk in candidates:
-            claims = self._try_decode(access_token, jwk)
+        for entry in candidates:
+            claims = self._try_decode(access_token, entry)
             if claims is None:
                 continue
             return AccessToken(
@@ -198,30 +278,39 @@ class GatewayAuthProvider(AuthProvider):
                 client_id=str(claims.get("client_id") or claims.get("sub") or "unknown"),
                 scopes=_extract_scopes(claims),
             )
+        # FIX(logging): единственный лог про неудачу — здесь (один раз на
+        # запрос), а не per-key внутри цикла: при N ключах и атаке/ротации
+        # per-key debug спамил бы I/O.
         logger.debug("JWT не подтверждён ни одним ключом JWKS (kid=%s)", kid)
         return None
 
-    def _try_decode(self, token: str, jwk: dict[str, Any]) -> dict[str, Any] | None:
-        """Декодирует токен одним JWK; None — ключ/claims не подошли."""
+    def _try_decode(self, token: str, entry: JwkEntry) -> dict[str, Any] | None:
+        """Декодирует токен заранее сконвертированным JWK; None — не подошёл.
+
+        FIX(perf): RSAAlgorithm.from_jwk убран из горячего пути — ключ уже
+        сконвертирован в JwksCache при fetch/ротации (см. ``_parse_jwk``);
+        на каждый запрос остаётся только pyjwt.decode с проверкой подписи.
+
+        FIX(logging): per-key logger.debug убраны — «не публичный RSA»
+        диагностируется один раз при парсинге, а ошибка декодирования не
+        логируется вовсе (финальный результат фиксирует verify_token).
+        """
+        if entry.public_key is None:
+            return None  # битый JWK / не-RS ключ — залогировано при парсинге
         try:
-            key = pyjwt.algorithms.RSAAlgorithm.from_jwk(jwk)
-            # FIX: pyjwt 2.15+ типизирует from_jwk как RSAPrivateKey|RSAPublicKey,
-            # а decode ждёт только публичные ключи. Принимаем лишь RSAPublicKey:
-            # JWKS с приватными компонентами (d/p/q) — аномалия, не используем.
-            if not isinstance(key, RSAPublicKey):
-                logger.debug("JWK kid=%s не является публичным RSA-ключом", jwk.get("kid"))
-                return None
             claims: dict[str, Any] = pyjwt.decode(
                 token,
-                key,
+                entry.public_key,
                 algorithms=[self._algorithm],
                 audience=self._audience or None,
                 issuer=self._issuer_url or None,
                 leeway=self._leeway,
                 options={"require": ["exp"]},
             )
-        except pyjwt.PyJWTError as exc:
-            logger.debug("JWK kid=%s не подошёл: %s", jwk.get("kid"), exc)
+        except pyjwt.PyJWTError:
+            # Ожидаемый путь (просроченный токен / чужая подпись / другой
+            # ключ из fallback-перебора) — не ошибка infra, детализация по
+            # каждому ключу только шумела бы в логах.
             return None
         if not isinstance(claims, dict):
             return None
@@ -232,7 +321,10 @@ class GatewayAuthProvider(AuthProvider):
         message = str(error) or "Неверный или просроченный access token"
         status = 403 if "scope" in message.lower() else 401
         return JSONResponse(
-            {"error": "invalid_token", "error_description": message[:300]},
+            {
+                "error": "invalid_token",
+                "error_description": message[:300],
+            },
             status_code=status,
             headers={"WWW-Authenticate": "Bearer"},
         )
