@@ -21,6 +21,7 @@ PING/EVAL. Создание клиента — единственная точк
 
 import asyncio
 import logging
+import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -226,7 +227,7 @@ class LocalTokenBucketRateLimiter:
 # падении клиента/сервера посреди операции (последовательные INCR→EXPIRE или
 # SET NX + INCR оставляли окно гонки / лишний round-trip). EXPIRE ставится
 # только при первом INCR (count == 1) — TTL окна не сдвигается активными
-# запросами, счётчик умирает через window+1 секунд после создания.
+# запросами, счётчик умирает через ttl_seconds после создания.
 _RATE_LIMIT_LUA = """
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then
@@ -239,10 +240,12 @@ return count
 class RedisRateLimiter:
     """Fixed-window limiter в Redis (backend=redis): точный distributed limit.
 
-    Ключ содержит номер окна ``now // window_seconds``; счётчик сбрасывается
+    Ключ содержит номер окна ``floor(now / window_seconds)``; счётчик сбрасывается
     сам по TTL. INCR+EXPIRE атомарны — один EVAL на вызов (см. _RATE_LIMIT_LUA).
-    Одно соединение на процесс (общее для per-service лимитеров).
-    Клиент — свой RespClient; ``client=`` сохранён для инъекции в тестах.
+    Дробные окна поддерживаются: TTL считается через math.ceil (EXPIRE принимает
+    целые секунды), см. allow(). Одно соединение на процесс (общее для
+    per-service лимитеров). Клиент — свой RespClient; ``client=`` сохранён для
+    инъекции в тестах.
     """
 
     def __init__(self, redis_url: str | None = None, *, client: Any | None = None) -> None:
@@ -254,14 +257,29 @@ class RedisRateLimiter:
             self._client = RespClient.from_url(redis_url)
 
     async def allow(self, key: str, limit: int, window_seconds: float) -> RateLimitDecision:
-        window = max(1.0, float(window_seconds))
-        window_id = int(time.time() // window)
+        # FIX(fractional-windows): clamp max(1.0, ...) молча удваивал окно для
+        # суб-секундных конфигураций (window=0.5 → фактически 1s, т.е. ×2 к
+        # разрешённому рейту). Защищаемся только от окна <= 0 — та же схема,
+        # что в LocalTokenBucketRateLimiter.allow().
+        window = float(window_seconds) if window_seconds > 0 else 1.0
+        # FIX(fractional-windows): явный math.floor для номера окна. Для дробных
+        # окон ``int(time.time() // window)`` полагался на тонкости float-деления
+        # (промо-семантика // смешанного типа); floor(t / window) делает
+        # семантику «номер окна = целая часть t/window» явной и предсказуемой.
+        window_id = math.floor(time.time() / window)
         rl_key = f"{_RATE_LIMIT_PREFIX}{key}:{window_id}"
+        # FIX(fractional-windows): TTL = ceil(window) + 1 вместо int(window) + 1.
+        # EXPIRE принимает только целые секунды: при дробном окне усечение вниз
+        # могло дать TTL, КОРоче длительности окна (ключ умирал посреди своего
+        # окна → счётчик сбрасывался раньше времени и два «живых» состояния
+        # одного окна перекрывались). ceil гарантирует TTL >= window при любом
+        # дробном значении; +1 — запас на задержки сети/дрейф между репликами.
+        ttl_seconds = math.ceil(window) + 1
         # FIX(N5): один атомарный round-trip EVAL вместо SET NX + INCR: скрипт
         # создаёт ключ и ставит EXPIRE единым сообщением, поэтому TTL
         # гарантирован с момента создания — обрыв соединения между командами
         # больше не оставляет «вечный» счётчик окна в Redis.
-        count = int(await self._client.eval(_RATE_LIMIT_LUA, 1, rl_key, int(window) + 1))
+        count = int(await self._client.eval(_RATE_LIMIT_LUA, 1, rl_key, ttl_seconds))
         # FIX(N5): раунд-трип TTL убран — retry_after считаем локально от границы
         # окна (сколько секунд осталось до конца текущего fixed-window).
         retry_after = window - (time.time() % window)
