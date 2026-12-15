@@ -10,12 +10,10 @@ COPY src ./src
 RUN uv pip install --system --no-cache-dir .
 
 # ---------- Stage 2: Runtime ----------
+# Чистый python:3.11-slim: ни apt-get, ни curl — в production-образе не
+# остаётся ни одного сетевого/apt-слоя (меньшая поверхность атаки).
 FROM python:3.11-slim AS runtime
 WORKDIR /app
-
-# Устанавливаем curl для HEALTHCHECK и очищаем кэш
-RUN apt-get update && apt-get install -y --no-install-recommends curl \
-    && rm -rf /var/lib/apt/lists/*
 
 # Создаём non-root пользователя
 RUN useradd -m -u 1000 appuser
@@ -28,7 +26,9 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 USER appuser
 EXPOSE 8080
 
+# HEALTHCHECK на stdlib: urllib.request вместо curl (exec-форма; при
+# не-2xx urlopen бросает HTTPError → ненулевой exit code сам собой).
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8080/health || exit 1
+    CMD ["python", "-c", "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5); sys.exit(0 if r.status == 200 else 1)"]
 
 CMD ["python", "-m", "mcp_gateway.server"]
