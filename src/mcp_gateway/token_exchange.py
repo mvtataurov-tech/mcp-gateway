@@ -357,4 +357,141 @@ class TokenExchangeClient:
             logger.warning(
                 "В subject-токене нет sub/client_id — обменный токен audience=%s "
                 "не кэшируется (cache bypass): при хэшировании по токену запись "
-                
+                "инвалидировалась бы при каждой ротации JWT",
+                audience,
+            )
+
+        if self._cache is not None and key is not None:
+            # FIX(N6): сбой кэша (Redis недоступен) не валит обмен — warning +
+            # метрика и продолжение через прямой exchange (кэш — оптимизация).
+            try:
+                cached = await self._cache.get(key)
+            except _CACHE_ERRORS as exc:
+                self._observe_cache_error("get", key, exc)
+                cached = None
+            if cached is not None:
+                stale = False
+                try:
+                    data: dict[str, Any] = json.loads(cached)
+                    expires_at = float(data["expires_at"])
+                    if expires_at > time.time():
+                        return ServiceToken(
+                            access_token=str(data["access_token"]),
+                            expires_at=expires_at,
+                        )
+                    stale = True  # запись протухла: expires_at <= now
+                except (ValueError, KeyError, TypeError):
+                    logger.debug("Битая запись кэша обменного токена: key=%s…", key[:12])
+                if stale:
+                    # FIX(stale-eviction): протухшая запись удаляется из кэша до
+                    # похода в IdP. Иначе мёртвый токен висит в общем Redis до
+                    # конца своего TTL, и каждая реплика продолжает читать его,
+                    # парсить и отбрасывать на каждом вызове (лишний round-trip
+                    # + мусор под ключом). Сбой delete не фатален — та же
+                    # деградационная политика, что у get/set (кэш — оптимизация).
+                    try:
+                        await self._cache.delete(key)
+                    except _CACHE_ERRORS as exc:
+                        self._observe_cache_error("delete", key, exc)
+
+        form = {
+            "grant_type": GRANT_TYPE_TOKEN_EXCHANGE,
+            "subject_token": subject_token,
+            "subject_token_type": SUBJECT_TOKEN_TYPE_ACCESS,
+            "requested_token_type": REQUESTED_TOKEN_TYPE_ACCESS,
+            "audience": audience,
+            "scope": " ".join(scopes),
+        }
+        form.update(self._client_auth.auth_form_fields())
+
+        response = await self._client.post(
+            self._token_url,
+            data=form,
+            headers=self._client_auth.auth_headers(),
+        )
+
+        if response.status_code >= 400:
+            raise _exchange_error(response)
+
+        # FIX(N16): не-dict payload / нечисловой expires_in / не-JSON — понятная
+        # ошибка без сырого тела ответа (защита от утечки и от TypeError/int()).
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            raise TokenExchangeError("IdP вернул некорректный ответ") from None
+        if not isinstance(payload, dict):
+            raise TokenExchangeError("IdP вернул некорректный ответ")
+        access_token = str(payload.get("access_token") or "")
+        if not access_token:
+            raise TokenExchangeError("IdP вернул ответ без access_token")
+        expires_raw = payload.get("expires_in")
+        if expires_raw is None:
+            expires_in = 300
+        else:
+            try:
+                expires_in = int(expires_raw)
+            except (TypeError, ValueError):
+                raise TokenExchangeError("IdP вернул некорректный ответ") from None
+
+        token = ServiceToken(access_token=access_token, expires_at=time.time() + expires_in)
+        if self._cache is not None and key is not None:
+            # FIX(cache-thrashing): запись — только при непустом ключе (токен с
+            # sub/client_id); «слепые» токены кэш обходят и на чтении, и на
+            # записи. FIX: TTL-баг — если expires_in (напр. 10s) <= leeway
+            # (30s), старый max(_MIN_TTL_SECONDS, ...) кэшировал уже истёкший
+            # токен на 30s. Теперь TTL = expires_in - leeway с нижним порогом в
+            # 1 секунду: почти истёкшие токены живут в кэше 1 секунду.
+            ttl = max(1, int(expires_in - self._leeway))
+            if self._max_cache_ttl is not None:
+                ttl = min(ttl, self._max_cache_ttl)
+            # FIX(N6): сбой записи в кэш не валит обмен — токен уже получен.
+            try:
+                await self._cache.set(
+                    key,
+                    json.dumps({"access_token": access_token, "expires_at": token.expires_at}),
+                    ttl_seconds=ttl,
+                )
+            except _CACHE_ERRORS as exc:
+                self._observe_cache_error("set", key, exc)
+        logger.info(
+            "token exchange ok: audience=%s scopes=%s key=%s…",
+            audience,
+            sorted(scopes),
+            (key[:12] if key is not None else "-"),
+        )
+        return token
+
+    def _observe_cache_error(self, op: str, key: str, exc: Exception) -> None:
+        """FIX(N6): явная деградация кэша — warning + counter, без сырого токена."""
+        logger.warning(
+            "Token cache %s недоступен (%s); иду прямым exchange: key=%s…",
+            op,
+            exc,
+            key[:12],
+        )
+        if self._metrics is not None:
+            self._metrics.incr("token_cache_errors_total", op=op)
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+
+# --- Legacy-алиасы (неделя 2) ---------------------------------------------------------
+
+MemoryTokenCache = MemoryTTLCache
+
+
+def make_token_cache(redis_url: str | None) -> TokenCache:
+    """Legacy-фабрика: Redis при настроенном URL, иначе in-process кэш.
+
+    Канонический путь теперь — ``build_token_cache(settings)`` из backends.py
+    (явный выбор backend'а); обёртка оставлена для скриптов и тестов.
+    """
+    if redis_url:
+        return RedisTokenCache(redis_url)
+    logger.warning(
+        "REDIS_URL не задан — кэш обменных токенов in-memory "
+        "(per-pod; общий кэш — TOKEN_CACHE_BACKEND=redis)"
+    )
+    return MemoryTTLCache()
