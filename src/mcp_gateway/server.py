@@ -17,6 +17,9 @@ State backends (Redis опционален, docs/state-backends.md):
   * MCP_RATE_LIMIT_BACKEND=off|local|redis   (дефолт local, per-pod);
   * MCP_CIRCUIT_BREAKER_BACKEND=local        (per-pod, всегда);
   * MCP_REDIS_URL — только если какой-то backend=redis (fail fast на старте).
+
+Redis-клиенты бэкендов — свой RESP-клиент (resp_client.py); при остановке
+приложения закрываются вместе с httpx-клиентом в cleanup-стеке lifespan.
 """
 
 import logging
@@ -91,6 +94,23 @@ def _make_jwks_probe(jwks_url: str) -> Callable[[], Awaitable[None]]:
             response.raise_for_status()
 
     return probe
+
+
+def _register_backend_cleanup(
+    cleanup: list[Callable[[], Awaitable[None]]], *backends: Any
+) -> None:
+    """Redis-клиенты state-бэкендов — в cleanup-стек приложения.
+
+    RedisTokenCache/RedisRateLimiter держат по соединению своего RespClient
+    на процесс; при остановке закрываем их вместе с httpx-клиентом. Объекты
+    без ``aclose()`` (memory/local/off/noop) молча пропускаются.
+    """
+    for backend in backends:
+        if backend is None:
+            continue
+        aclose = getattr(backend, "aclose", None)
+        if callable(aclose):
+            cleanup.append(aclose)
 
 
 def _build_token_exchange(settings: Settings) -> TokenExchangeClient | None:
@@ -253,6 +273,7 @@ def create_app(
         # Rate limit: off → лимитера нет вовсе; local/redis → общий backend
         # (одно соединение Redis на процесс при backend=redis).
         rate_limiter: RateLimiter | None = None
+        rl_backend: Any = None
         limiter_factory: Callable[[ServicePolicy], Any] | None = None
         if settings.rate_limit_backend != "off":
             rl_backend = build_rate_limiter_backend(settings)
@@ -274,6 +295,15 @@ def create_app(
                     namespace=policy.name,
                     backend=rl_backend,
                 )
+
+        # Свой RESP-клиент redis-бэкендов + httpx-клиент token exchange —
+        # закрываем при остановке (без aclose() объекты пропускаются).
+        _register_backend_cleanup(
+            cleanup,
+            rl_backend,
+            token_exchange.cache if token_exchange is not None else None,
+            token_exchange,
+        )
 
         auth_provider = build_auth_provider(settings)
         if settings.oidc_jwks_url:

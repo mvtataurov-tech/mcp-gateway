@@ -94,8 +94,8 @@ class ServiceToken:
 def _identity_from_subject(subject_token: str) -> str:
     """Идентичность для ключа кэша: sub/client_id из JWT payload ИЛИ sha256.
 
-    Верификация здесь не нужна: ключ используется только для поиска записи
-    в собственном кэше, а значение перепроверяется по expires_at на чтении.
+    Верификация здесь не нужна: ключ используется только для поиска записи в
+    собственном кэше, а значение перепроверяется по expires_at на чтении.
     sub вместо хэша subject-токена даёт устойчивость кэша к ротации входящего
     токена (новый токен того же пользователя — тот же ключ).
     """
@@ -104,10 +104,11 @@ def _identity_from_subject(subject_token: str) -> str:
         try:
             padded = parts[1] + "=" * (-len(parts[1]) % 4)
             payload: Any = json.loads(base64.urlsafe_b64decode(padded))
-            for claim in ("sub", "client_id"):
-                value = payload.get(claim) if isinstance(payload, dict) else None
-                if value:
-                    return f"{claim}:{value}"
+            if isinstance(payload, dict):
+                for claim in ("sub", "client_id"):
+                    value = payload.get(claim)
+                    if value:
+                        return f"{claim}:{value}"
         except (ValueError, TypeError):
             pass
     return "sha256:" + hashlib.sha256(subject_token.encode()).hexdigest()[:32]
@@ -284,6 +285,11 @@ class TokenExchangeClient:
         self._leeway = leeway
         self._client_auth = client_auth or BasicClientAuth(client_id, client_secret)
         self._max_cache_ttl = max_cache_ttl
+
+    @property
+    def cache(self) -> TokenCache | None:
+        """Backend кэша токенов — для cleanup-стека create_app() (aclose Redis)."""
+        return self._cache
 
     async def get_service_token(
         self,
