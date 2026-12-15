@@ -129,7 +129,9 @@ async def retry_async(
             last = exc
             if attempt < attempts:
                 delay = base_delay * (2**attempt)
-                logger.debug("retry_async: попытка %d/%d, sleep %.1fs", attempt + 1, attempts, delay)
+                logger.debug(
+                    "retry_async: попытка %d/%d, sleep %.1fs", attempt + 1, attempts, delay
+                )
                 await asyncio.sleep(delay)
-    assert last is not None  # noqa: S101 — недостижимо при attempts >= 0
+    assert last is not None  # недостижимо при attempts >= 0
     raise last

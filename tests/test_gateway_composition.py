@@ -17,8 +17,12 @@ ORDERS_SPEC: dict[str, Any] = {
                 "tags": ["agent"],
                 "summary": "Заказ по id",
                 "parameters": [
-                    {"name": "order_id", "in": "path", "required": True,
-                     "schema": {"type": "string"}}
+                    {
+                        "name": "order_id",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }
                 ],
                 "responses": {"200": {"description": "ok"}},
             },
@@ -26,8 +30,12 @@ ORDERS_SPEC: dict[str, Any] = {
                 "operationId": "delete_order",
                 "tags": ["agent"],
                 "parameters": [
-                    {"name": "order_id", "in": "path", "required": True,
-                     "schema": {"type": "string"}}
+                    {
+                        "name": "order_id",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }
                 ],
                 "responses": {"204": {"description": "ok"}},
             },
@@ -51,8 +59,7 @@ CUSTOMERS_SPEC: dict[str, Any] = {
                 "operationId": "get_customer",
                 "tags": ["agent"],
                 "parameters": [
-                    {"name": "id", "in": "path", "required": True,
-                     "schema": {"type": "string"}}
+                    {"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}
                 ],
                 "responses": {"200": {"description": "ok"}},
             },

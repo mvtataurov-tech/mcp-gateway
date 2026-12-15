@@ -1,4 +1,4 @@
-"""Минимальный async RESP2-клиент для Redis (свой, вместо redis-py).
+r"""Минимальный async RESP2-клиент для Redis (свой, вместо redis-py).
 
 Зачем свой: gateway использует ровно семь команд — GET, SET ... EX, DEL,
 INCR, EXPIRE, TTL, PING — и runtime-зависимость ``redis>=5.2`` ради этого
@@ -92,9 +92,7 @@ class RedisEndpoint:
         try:
             db = int(db_raw) if db_raw else 0
         except ValueError as exc:
-            raise ValueError(
-                f"Некорректный индекс БД в RESP-URL: {parsed.path!r}"
-            ) from exc
+            raise ValueError(f"Некорректный индекс БД в RESP-URL: {parsed.path!r}") from exc
         return cls(
             host=host,
             port=parsed.port or 6379,
@@ -188,9 +186,7 @@ class RespClient:
         self._writer: asyncio.StreamWriter | None = None
 
     @classmethod
-    def from_url(
-        cls, url: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
-    ) -> "RespClient":
+    def from_url(cls, url: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> "RespClient":
         """Фабрика из redis:// / rediss:// URL (connect — ленивый)."""
         return cls(RedisEndpoint.from_url(url), timeout=timeout)
 
@@ -206,15 +202,14 @@ class RespClient:
         if writer is not None:
             try:
                 writer.close()
-            except Exception:  # noqa: BLE001 — закрытие не должно ронять cleanup
-                pass
+            except Exception as exc:  # noqa: BLE001 — закрытие не должно ронять cleanup
+                # FIX: S110 — сбой закрытия логируем (debug), не глотаем молча.
+                logger.debug("RESP: ошибка при закрытии соединения: %s", exc)
 
     async def _connect(self) -> None:
         """open_connection + инициализация: AUTH (если пароль) → SELECT db."""
         endpoint = self._endpoint
-        ssl_context: ssl.SSLContext | None = (
-            ssl.create_default_context() if endpoint.tls else None
-        )
+        ssl_context: ssl.SSLContext | None = ssl.create_default_context() if endpoint.tls else None
         reader, writer = await asyncio.open_connection(
             host=endpoint.host, port=endpoint.port, ssl=ssl_context
         )
@@ -232,7 +227,7 @@ class RespClient:
     async def _roundtrip(self, name: str, args: tuple[object, ...]) -> Any:
         """Одна команда поверх открытого соединения (без лока/ретрая)."""
         reader, writer = self._reader, self._writer
-        assert reader is not None and writer is not None  # noqa: S101 — инвариант _execute
+        assert reader is not None and writer is not None  # инвариант _execute
         writer.write(encode_command(*args))
         await writer.drain()
         return await reader.read_reply()
@@ -251,7 +246,12 @@ class RespClient:
                         if not self._is_open():
                             await self._connect()
                         try:
-                            return await self._roundtrip(name, args)
+                            # FIX: имя команды не попадало в RESP-массив —
+                            # сервер получал PING как *0, а GET как массив из
+                            # одного ключа ("ERR unknown command"/обрыв).
+                            # _roundtrip ждёт полный список аргументов с именем
+                            # (так же формируются AUTH/SELECT в _connect).
+                            return await self._roundtrip(name, (name, *args))
                         except (OSError, EOFError) as exc:
                             await self._drop()
                             if attempt == 2:

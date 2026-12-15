@@ -25,7 +25,7 @@ def _write(tmp_path: Path, content: str) -> str:
     return str(path)
 
 
-def test_load_full_policy(tmp_path) -> None:
+def test_load_full_policy(tmp_path: Path) -> None:
     policies = load_service_policies(_write(tmp_path, SERVICES_YAML))
     assert len(policies) == 1
     policy = policies[0]
@@ -41,7 +41,8 @@ def test_load_full_policy(tmp_path) -> None:
     assert policy.cb_recovery_seconds == 30.0
 
 
-def test_scopes_for_method() -> None:
+def test_scopes_for_method(tmp_path: Path) -> None:
+    # FIX: tmp_path использовался без параметра-фикстуры → NameError (F821).
     policies = load_service_policies(_write(tmp_path, SERVICES_YAML))
     policy = policies[0]
     assert policy.scopes_for_method("GET") == ("orders.read",)
@@ -53,13 +54,13 @@ def test_no_path_returns_empty() -> None:
     assert load_service_policies(None) == []
 
 
-def test_missing_required_field(tmp_path) -> None:
+def test_missing_required_field(tmp_path: Path) -> None:
     content = "services:\n  - name: orders\n    base_url: http://x\n"
     with pytest.raises(ValueError, match="audience"):
         load_service_policies(_write(tmp_path, content))
 
 
-def test_duplicate_names_rejected(tmp_path) -> None:
+def test_duplicate_names_rejected(tmp_path: Path) -> None:
     content = (
         "services:\n"
         "  - {name: orders, base_url: 'http://a', audience: a}\n"
@@ -69,6 +70,6 @@ def test_duplicate_names_rejected(tmp_path) -> None:
         load_service_policies(_write(tmp_path, content))
 
 
-def test_no_services_list(tmp_path) -> None:
+def test_no_services_list(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="services"):
         load_service_policies(_write(tmp_path, "foo: bar\n"))

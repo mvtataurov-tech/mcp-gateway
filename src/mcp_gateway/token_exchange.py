@@ -59,9 +59,7 @@ _ERROR_HINTS: dict[str, str] = {
         "gateway-клиент не авторизован на token exchange — проверьте "
         "MCP_TOKEN_EXCHANGE_CLIENT_ID/SECRET и grant type на IdP"
     ),
-    "invalid_target": (
-        "целевая audience неизвестна IdP — проверьте audience в политике сервиса"
-    ),
+    "invalid_target": ("целевая audience неизвестна IdP — проверьте audience в политике сервиса"),
     "unsupported_grant_type": (
         "IdP не поддерживает grant_type=token-exchange для этого клиента — "
         "включите его в настройках клиента"
@@ -257,8 +255,7 @@ def _exchange_error(response: httpx.Response) -> TokenExchangeError:
 
     hint = _ERROR_HINTS.get(code or "", "см. error_description IdP ниже")
     message = (
-        f"Token exchange отклонён (HTTP {response.status_code}, "
-        f"error={code or 'unknown'}): {hint}"
+        f"Token exchange отклонён (HTTP {response.status_code}, error={code or 'unknown'}): {hint}"
     )
     if detail:
         message = f"{message}. {detail}"

@@ -79,7 +79,9 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
     data: Any = yaml.safe_load(raw_text)
     entries = data.get("services") if isinstance(data, dict) else None
     if not isinstance(entries, list):
-        raise ValueError(f"В {path} нет списка 'services'")
+        # ValueError — единый тип ошибок конфигурации в модуле (тесты ловят
+        # именно его), поэтому рекомендацию TRY004 о TypeError не применяем.
+        raise ValueError(f"В {path} нет списка 'services'")  # noqa: TRY004
 
     policies: list[ServicePolicy] = []
     seen: set[str] = set()
@@ -115,16 +117,12 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
                 scopes_write=_as_tuple(entry.get("scopes_write"), ("write",)),
                 timeout=float(timeout_raw) if timeout_raw is not None else 30.0,
                 max_retries=int(retries_raw) if retries_raw is not None else 2,
-                cb_failure_threshold=(
-                    int(cb_threshold_raw) if cb_threshold_raw is not None else 5
-                ),
+                cb_failure_threshold=(int(cb_threshold_raw) if cb_threshold_raw is not None else 5),
                 cb_recovery_seconds=(
                     float(cb_recovery_raw) if cb_recovery_raw is not None else 30.0
                 ),
                 expose_destructive=bool(expose_raw) if expose_raw is not None else False,
-                rate_limit_per_minute=(
-                    int(rate_limit_raw) if rate_limit_raw is not None else None
-                ),
+                rate_limit_per_minute=(int(rate_limit_raw) if rate_limit_raw is not None else None),
                 api_version=(str(api_version_raw) if api_version_raw is not None else None),
             )
         )

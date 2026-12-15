@@ -65,12 +65,12 @@ def _mock_client(
         return httpx.Response(200, json={"ok": True})
 
     monkeypatch.setattr(downstream, "_current_access_token", lambda: FakeAccess())
-    client = make_service_client(_policy(), exchange, **client_kwargs)
-    client._transport = httpx.MockTransport(handler)  # type: ignore[attr-defined]
+    client = make_service_client(_policy(), exchange, **client_kwargs)  # type: ignore[arg-type]
+    client._transport = httpx.MockTransport(handler)
     return client
 
 
-async def test_get_uses_read_scopes_and_user_token(monkeypatch) -> None:
+async def test_get_uses_read_scopes_and_user_token(monkeypatch: pytest.MonkeyPatch) -> None:
     exchange = StubExchange()
     captured: list[httpx.Request] = []
     client = _mock_client(exchange, monkeypatch, captured)
@@ -83,7 +83,7 @@ async def test_get_uses_read_scopes_and_user_token(monkeypatch) -> None:
     assert scopes == ("orders.read",)  # GET → read scopes
 
 
-async def test_post_uses_write_scopes(monkeypatch) -> None:
+async def test_post_uses_write_scopes(monkeypatch: pytest.MonkeyPatch) -> None:
     exchange = StubExchange()
     captured: list[httpx.Request] = []
     client = _mock_client(exchange, monkeypatch, captured)
@@ -93,7 +93,7 @@ async def test_post_uses_write_scopes(monkeypatch) -> None:
     assert scopes == ("orders.write", "orders.refund")
 
 
-async def test_passthrough_without_auth_context(monkeypatch) -> None:
+async def test_passthrough_without_auth_context(monkeypatch: pytest.MonkeyPatch) -> None:
     """Вне MCP-контекста (dev-mode) запрос идёт без Authorization."""
     exchange = StubExchange()
     captured: list[httpx.Request] = []
@@ -103,8 +103,8 @@ async def test_passthrough_without_auth_context(monkeypatch) -> None:
         return httpx.Response(200, json={"ok": True})
 
     monkeypatch.setattr(downstream, "_current_access_token", lambda: None)
-    client = make_service_client(_policy(), exchange)
-    client._transport = httpx.MockTransport(handler)  # type: ignore[attr-defined]
+    client = make_service_client(_policy(), exchange)  # type: ignore[arg-type]
+    client._transport = httpx.MockTransport(handler)
     await client.get("/orders/1")
 
     assert len(captured) == 1
@@ -112,7 +112,7 @@ async def test_passthrough_without_auth_context(monkeypatch) -> None:
     assert exchange.calls == []
 
 
-async def test_rate_limit_blocks_second_call(monkeypatch) -> None:
+async def test_rate_limit_blocks_second_call(monkeypatch: pytest.MonkeyPatch) -> None:
     exchange = StubExchange()
     limiter = RateLimiter(limit=1, window_seconds=60.0)
     captured: list[httpx.Request] = []

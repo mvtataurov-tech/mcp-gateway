@@ -4,6 +4,7 @@
 
 import inspect
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -43,9 +44,7 @@ class StubExchange:
         tenant: str | None = None,
     ) -> ServiceToken:
         self.calls.append((subject_token, audience, tuple(scopes)))
-        return ServiceToken(
-            access_token=f"svc::{subject_token}", expires_at=time.time() + 300
-        )
+        return ServiceToken(access_token=f"svc::{subject_token}", expires_at=time.time() + 300)
 
 
 def _billing_policy(**overrides: Any) -> ServicePolicy:
@@ -58,12 +57,12 @@ def _billing_policy(**overrides: Any) -> ServicePolicy:
         "api_version": "2024-11-01",
     }
     defaults.update(overrides)
-    return ServicePolicy(**defaults)  # type: ignore[arg-type]
+    return ServicePolicy(**defaults)
 
 
 def _setup(
     monkeypatch: pytest.MonkeyPatch,
-    handler,
+    handler: Callable[[httpx.Request], Awaitable[httpx.Response]],
     *,
     access: FakeAccess | None = None,
     exchange: StubExchange | None = None,
@@ -72,9 +71,9 @@ def _setup(
     """Стенд: mock IdP-exchange + mock downstream + зарегистрированные tools."""
     captured: list[httpx.Request] = []
 
-    def recording_handler(request: httpx.Request) -> httpx.Response:
+    async def recording_handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
-        return handler(request)
+        return await handler(request)
 
     client = httpx.AsyncClient(
         transport=httpx.MockTransport(recording_handler), base_url="http://billing.test"
@@ -99,7 +98,7 @@ def _setup(
 # --- шейпинг и скрытые параметры ---------------------------------------------
 
 
-async def test_find_customer_shapes_and_hides_params(monkeypatch) -> None:
+async def test_find_customer_shapes_and_hides_params(monkeypatch: pytest.MonkeyPatch) -> None:
     """Shaped-ответ + скрытые заголовки; вниз ушёл обменный токен, не входящий."""
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -126,7 +125,7 @@ async def test_find_customer_shapes_and_hides_params(monkeypatch) -> None:
     assert request.headers["Authorization"] == "Bearer svc::user-token-A"
 
 
-async def test_truncated_list_with_hint(monkeypatch) -> None:
+async def test_truncated_list_with_hint(monkeypatch: pytest.MonkeyPatch) -> None:
     """30 элементов при page_limit=5 → truncated=true + hint (шаг 8, п.13)."""
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -141,7 +140,7 @@ async def test_truncated_list_with_hint(monkeypatch) -> None:
     assert "hint" in result
 
 
-async def test_invalid_identifier_type_is_actionable(monkeypatch) -> None:
+async def test_invalid_identifier_type_is_actionable(monkeypatch: pytest.MonkeyPatch) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=[])
 
@@ -156,7 +155,7 @@ async def test_invalid_identifier_type_is_actionable(monkeypatch) -> None:
 # --- ошибки downstream → actionable-dict --------------------------------------
 
 
-async def test_422_maps_to_validation_failed(monkeypatch) -> None:
+async def test_422_maps_to_validation_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     """422 от downstream → validation_failed с server_detail (шаг 8, п.14)."""
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -173,7 +172,7 @@ async def test_422_maps_to_validation_failed(monkeypatch) -> None:
     assert result["server_detail"] is not None
 
 
-async def test_404_maps_to_not_found(monkeypatch) -> None:
+async def test_404_maps_to_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         if "ord-missing" in request.url.path:
             return httpx.Response(404, json={"detail": "order not found"})
@@ -187,13 +186,11 @@ async def test_404_maps_to_not_found(monkeypatch) -> None:
     assert all("events" not in req.url.path for req in stand.captured)
 
 
-async def test_get_order_status_combines_two_endpoints(monkeypatch) -> None:
+async def test_get_order_status_combines_two_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/events"):
             return httpx.Response(200, json=[{"event_id": "ev-1", "type": "paid"}])
-        return httpx.Response(
-            200, json={"order_id": "ord-1", "status": "paid", "total": 1999.0}
-        )
+        return httpx.Response(200, json={"order_id": "ord-1", "status": "paid", "total": 1999.0})
 
     stand = _setup(monkeypatch, handler)
     result = await stand.tools["get_order_status"]("ord-1")
@@ -206,7 +203,7 @@ async def test_get_order_status_combines_two_endpoints(monkeypatch) -> None:
 # --- изоляция пользователей (шаг 8, п.5–6) ------------------------------------
 
 
-async def test_two_users_get_their_own_tokens(monkeypatch) -> None:
+async def test_two_users_get_their_own_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
     """Два вызова от разных пользователей: subject'ы раздельные,
     downstream-токены не перемешались."""
 
@@ -229,7 +226,7 @@ async def test_two_users_get_their_own_tokens(monkeypatch) -> None:
 # --- схемы tools: скрытые параметры не торчат ---------------------------------
 
 
-async def test_hidden_params_not_in_tool_schemas(monkeypatch) -> None:
+async def test_hidden_params_not_in_tool_schemas(monkeypatch: pytest.MonkeyPatch) -> None:
     """tenant/api_version/request_id — только заголовки, не аргументы."""
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -245,7 +242,7 @@ async def test_hidden_params_not_in_tool_schemas(monkeypatch) -> None:
     assert find_params == {"identifier", "identifier_type"}
 
 
-async def test_tools_registered_on_fastmcp(monkeypatch) -> None:
+async def test_tools_registered_on_fastmcp(monkeypatch: pytest.MonkeyPatch) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=[])
 
@@ -259,11 +256,11 @@ async def test_tools_registered_on_fastmcp(monkeypatch) -> None:
     } <= set(registered)
 
 
-def test_no_billing_policy_returns_none(monkeypatch) -> None:
+def test_no_billing_policy_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
     """Политик billing нет → register возвращает None, сервер не падает."""
     mcp = FastMCP("test-gw")
     result = register_billing_tools(
         mcp,
-        policies=[_billing_policy(name="crm", audience="api://crm")],  # type: ignore[arg-type]
+        policies=[_billing_policy(name="crm", audience="api://crm")],
     )
     assert result is None

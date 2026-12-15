@@ -163,9 +163,7 @@ def register_billing_tools(
         order = await _call_and_shape("GET", f"/orders/{order_id}")
         if isinstance(order, dict) and "error" in order:
             return order
-        events = await _call_and_shape(
-            "GET", f"/orders/{order_id}/events", params={"limit": 5}
-        )
+        events = await _call_and_shape("GET", f"/orders/{order_id}/events", params={"limit": 5})
         result: dict[str, Any] = {"order": order}
         if isinstance(events, dict) and "error" in events:
             result["hint"] = "События заказа недоступны — показан только статус."

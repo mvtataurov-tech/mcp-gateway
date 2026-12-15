@@ -27,7 +27,10 @@ INITIALIZE: dict[str, Any] = {
 
 
 @pytest.fixture(autouse=True)
-def _clean_settings() -> None:
+def _clean_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # FIX: сервер в этих тестах стартует без JWKS-URL — валидатор Settings
+    # требует явного dev-mode (MCP_DEV_MODE=true), иначе fail fast.
+    monkeypatch.setenv("MCP_DEV_MODE", "true")
     get_settings.cache_clear()
 
 

@@ -7,6 +7,7 @@
 
 import base64
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ import jwt as pyjwt
 import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 SPEC_PATH = FIXTURES_DIR / "gateway_spec.yaml"
@@ -29,19 +31,19 @@ def _b64url(value: int) -> str:
 
 
 @pytest.fixture(scope="session")
-def rsa_keypair():
+def rsa_keypair() -> RSAPrivateKey:
     """Эфемерная RSA-пара «IdP» (2048 бит — компромисс скорость/тест)."""
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
 @pytest.fixture(scope="session")
-def other_rsa_keypair():
+def other_rsa_keypair() -> RSAPrivateKey:
     """Вторая пара — для проверки чужой подписи."""
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
 @pytest.fixture
-def jwk(rsa_keypair) -> dict[str, Any]:
+def jwk(rsa_keypair: RSAPrivateKey) -> dict[str, Any]:
     numbers = rsa_keypair.public_key().public_numbers()
     return {
         "kty": "RSA",
@@ -54,12 +56,12 @@ def jwk(rsa_keypair) -> dict[str, Any]:
 
 
 @pytest.fixture
-def jwks(jwk) -> dict[str, Any]:
+def jwks(jwk: dict[str, Any]) -> dict[str, Any]:
     return {"keys": [jwk]}
 
 
 @pytest.fixture
-def make_token(rsa_keypair):
+def make_token(rsa_keypair: RSAPrivateKey) -> Callable[..., str]:
     """Фабрика JWT: валидный токен по умолчанию + переопределение claims."""
 
     def _make(claims: dict[str, Any] | None = None) -> str:
@@ -73,9 +75,7 @@ def make_token(rsa_keypair):
             "exp": int(time.time()) + 300,
         }
         payload.update(claims or {})
-        return pyjwt.encode(
-            payload, rsa_keypair, algorithm="RS256", headers={"kid": TEST_KID}
-        )
+        return pyjwt.encode(payload, rsa_keypair, algorithm="RS256", headers={"kid": TEST_KID})
 
     return _make
 

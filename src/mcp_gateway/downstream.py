@@ -50,9 +50,7 @@ class InsufficientScopesError(RuntimeError):
     Текст — actionable-подсказка для LLM: какие scopes нужны и что есть.
     """
 
-    def __init__(
-        self, service: str, required: Sequence[str], granted: Sequence[str]
-    ) -> None:
+    def __init__(self, service: str, required: Sequence[str], granted: Sequence[str]) -> None:
         super().__init__(
             f"Недостаточно scopes для вызова сервиса '{service}': нужен один из "
             f"[{', '.join(required)}]; у вызывающего токена есть "
@@ -101,9 +99,7 @@ def make_service_client(
         if required_scopes:
             granted = {str(scope) for scope in (getattr(access, "scopes", None) or [])}
             if not granted & set(required_scopes):
-                raise InsufficientScopesError(
-                    policy.name, list(required_scopes), sorted(granted)
-                )
+                raise InsufficientScopesError(policy.name, list(required_scopes), sorted(granted))
 
         if rate_limiter is not None:
             result = await rate_limiter.check(client_id)
@@ -116,7 +112,7 @@ def make_service_client(
         tenant = str(raw_tenant) if raw_tenant else None
 
         async def _exchange() -> ServiceToken:
-            assert token_exchange is not None  # noqa: S101 — гарантировано вызывающим
+            assert token_exchange is not None  # гарантировано вызывающим
             return await retry_async(
                 lambda: token_exchange.get_service_token(
                     subject_token=str(token_value),

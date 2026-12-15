@@ -44,6 +44,9 @@ CLIENT_SECRET = "s3cret-fixture"  # фикстура теста, не секре
 @pytest.fixture(autouse=True)
 def _clean_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_OPENAPI_SPEC_PATH", str(SPEC_PATH))
+    # FIX: тесты стартуют сервер без JWKS-URL — валидатор Settings
+    # допускает это только при явном dev-mode.
+    monkeypatch.setenv("MCP_DEV_MODE", "true")
     monkeypatch.delenv("MCP_REDIS_URL", raising=False)
     monkeypatch.delenv("REDIS_URL", raising=False)
     get_settings.cache_clear()
@@ -77,7 +80,7 @@ def _billing_policy() -> ServicePolicy:
         audience="api://billing",
         scopes_read=("billing.read",),
         scopes_write=("billing.write",),
-    )  # type: ignore[arg-type]
+    )
 
 
 def _exchange_stand(
@@ -116,7 +119,7 @@ def _exchange_stand(
 
     client = httpx.AsyncClient(
         transport=httpx.MockTransport(billing_handler), base_url="http://billing.test"
-   )
+    )
     monkeypatch.setattr(
         executor_module,
         "current_executor_context",
@@ -138,9 +141,7 @@ def _exchange_stand(
         client=client,
     )
     assert tools is not None
-    return SimpleNamespace(
-        tools=tools, idp=idp_calls, downstream=downstream, metrics=metrics
-    )
+    return SimpleNamespace(tools=tools, idp=idp_calls, downstream=downstream, metrics=metrics)
 
 
 # --- 1–2. Старт и /ready без Redis ----------------------------------------------------------
@@ -205,9 +206,7 @@ async def test_backend_none_exchanges_every_call(
 def _jwt_like(sub: str) -> str:
     """JWT-подобная строка с payload.sub (без подписи — ключ кэша её не верифицирует)."""
     header = base64.urlsafe_b64encode(json.dumps({"alg": "RS256"}).encode()).rstrip(b"=")
-    payload = base64.urlsafe_b64encode(
-        json.dumps({"sub": sub}).encode()
-    ).rstrip(b"=")
+    payload = base64.urlsafe_b64encode(json.dumps({"sub": sub}).encode()).rstrip(b"=")
     return f"{header.decode()}.{payload.decode()}.sig"
 
 
@@ -238,10 +237,12 @@ async def test_memory_cache_isolates_users(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_redis_backend_without_url_fail_fast() -> None:
+    # FIX: auth_enabled=False — иначе валидатор _validate_auth_jwks падает
+    # раньше redis-валидатора, и match="REDIS_URL" не срабатывает.
     with pytest.raises(ValidationError, match="REDIS_URL"):
-        Settings(_env_file=None, token_cache_backend="redis")
+        Settings(_env_file=None, auth_enabled=False, token_cache_backend="redis")  # type: ignore[call-arg]
     with pytest.raises(ValidationError, match="REDIS_URL"):
-        Settings(_env_file=None, rate_limit_backend="redis")
+        Settings(_env_file=None, auth_enabled=False, rate_limit_backend="redis")  # type: ignore[call-arg]
 
 
 # --- 8. backend=redis + Redis down → /ready=false, нет silent fallback ---------------------------------
@@ -252,7 +253,7 @@ def test_ready_false_when_redis_backend_and_down(
 ) -> None:
     def mock_settings() -> Settings:
         settings = get_settings()
-        settings.token_cache_backend = "redis"  # type: ignore[assignment]
+        settings.token_cache_backend = "redis"
         settings.redis_url = "redis://localhost:6379/0"
         return settings
 

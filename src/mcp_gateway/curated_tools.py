@@ -1,8 +1,8 @@
 """Курированные tools под реальные сценарии (кастомный слой недели 2).
 
-  * whoami()        — кто вызвал: client_id, scopes, ключевые claims.
-                      Сырой токен НЕ возвращается (гигиена контекста/логов).
-  * list_services() — подключённые downstream-сервисы и их auth-политики.
+* whoami()        — кто вызвал: client_id, scopes, ключевые claims.
+                    Сырой токен НЕ возвращается (гигиена контекста/логов).
+* list_services() — подключённые downstream-сервисы и их auth-политики.
 """
 
 import logging
@@ -37,12 +37,12 @@ def register_curated_tools(mcp: FastMCP, *, policies: tuple[ServicePolicy, ...] 
         if access is None or not getattr(access, "token", None):
             return {
                 "error": "no_auth_context",
-                "message": (
-                    "Запрос пришёл без Bearer-токена (dev-mode) или вне MCP-контекста."
-                ),
+                "message": ("Запрос пришёл без Bearer-токена (dev-mode) или вне MCP-контекста."),
             }
         claims = getattr(access, "claims", None) or {}
-        safe_claims = {key: claims[key] for key in _SAFE_CLAIMS if isinstance(claims, dict) and key in claims}
+        safe_claims = {
+            key: claims[key] for key in _SAFE_CLAIMS if isinstance(claims, dict) and key in claims
+        }
         return {
             "client_id": str(getattr(access, "client_id", None) or "unknown"),
             "scopes": list(getattr(access, "scopes", None) or []),

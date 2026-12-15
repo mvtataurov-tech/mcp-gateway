@@ -41,7 +41,9 @@ class RateLimiter:
         backend: RateLimiterBackend | None = None,
     ) -> None:
         self._limit = limit
-        self._window = max(1.0, window_seconds)
+        # FIX: clamp до 1.0 ломал суб-секундные окна (см. backends.allow);
+        # fallback 1.0 остаётся только для неположительного окна.
+        self._window = window_seconds if window_seconds > 0 else 1.0
         # Префикс ключа: "billing:" при per-service лимитере, иначе пустой.
         self._ns_prefix = f"{namespace}:" if namespace else ""
         if backend is not None:

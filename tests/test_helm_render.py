@@ -39,7 +39,9 @@ def test_render_baseline_without_redis() -> None:
 
 def test_render_with_redis_explicitly_enabled() -> None:
     out = _render(
-        "--set", "redis.enabled=true",
-        "--set", "redis.url=redis://redis.internal:6379/0",
+        "--set",
+        "redis.enabled=true",
+        "--set",
+        "redis.url=redis://redis.internal:6379/0",
     )
     assert 'MCP_REDIS_URL: "redis://redis.internal:6379/0"' in out

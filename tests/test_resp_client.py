@@ -17,7 +17,6 @@ import math
 import os
 import time
 from collections.abc import AsyncIterator
-from typing import Any
 
 import pytest
 
@@ -28,6 +27,8 @@ from mcp_gateway.resp_client import (
     RespReader,
     encode_command,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # --- Парсер: bytes-фикстуры -----------------------------------------------------------
@@ -64,7 +65,9 @@ async def test_parse_bulk_and_null_bulk() -> None:
 
 async def test_parse_array_mixed_and_nested() -> None:
     data = b"*3\r\n$1\r\na\r\n:7\r\n*2\r\n+P\r\n+Q\r\n"
-    assert await _reader(data).read_reply() == ["a", 7, ["P", "Q"]]
+    # FIX: bulk-элементы — bytes по контракту парсера (см. docstring и
+    # test_parse_bulk_and_null_bulk); ожидание str "a" было ошибочным.
+    assert await _reader(data).read_reply() == [b"a", 7, ["P", "Q"]]
 
 
 async def test_parse_null_array() -> None:
@@ -92,14 +95,16 @@ async def test_parse_unknown_type_not_implemented() -> None:
 
 async def test_parse_truncated_frame_is_connection_error() -> None:
     """EOF посреди строки → ConnectionError (клиент трактует как обрыв)."""
+    # FIX: первый фрейм (+OK) завершён и читается штатно; обрыв — на втором,
+    # обрезанном фрейме. Один read_reply не мог бросить исключение.
+    reader = _reader(b"+OK\r\n$5\r")
+    assert await reader.read_reply() == "OK"
     with pytest.raises(ConnectionError):
-        await _reader(b"+OK\r\n$5\r").read_reply()
+        await reader.read_reply()
 
 
 async def test_encode_command_bulk_framing() -> None:
-    assert encode_command("SET", "k", "v") == (
-        b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
-    )
+    assert encode_command("SET", "k", "v") == (b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
 
 
 # --- Парсинг URL ---------------------------------------------------------------------------
@@ -186,12 +191,10 @@ class FakeRedisServer:
         for writer in writers:
             try:
                 writer.close()
-            except Exception:  # noqa: BLE001 — best-effort
-                pass
+            except Exception as exc:  # noqa: BLE001 — best-effort
+                logger.debug("fake-server: ошибка закрытия соединения: %s", exc)
 
-    async def _handle(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._writers.append(writer)
         try:
             while True:
@@ -223,6 +226,11 @@ class FakeRedisServer:
         return args
 
     def _live(self, key: str) -> bool:
+        # FIX: отсутствующий ключ считался "живым" (нет дедлайна → True),
+        # и TTL отдавал -1 вместо -2 как настоящий Redis; EXPIRE на
+        # несуществующем ключе тоже возвращал 1 вместо 0.
+        if key not in self.store:
+            return False
         deadline = self.expirations.get(key)
         if deadline is not None and time.monotonic() >= deadline:
             self.store.pop(key, None)
@@ -371,9 +379,7 @@ async def test_timeout_blackhole_server() -> None:
     """Сервер принимает, но не отвечает → TimeoutError, соединение сброшено."""
     conns: list[asyncio.StreamWriter] = []
 
-    async def blackhole(
-        _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
+    async def blackhole(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         conns.append(writer)  # держим ссылку, иначе GC закроет транспорт
         await asyncio.sleep(30)  # никогда не отвечаем
 

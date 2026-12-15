@@ -48,9 +48,7 @@ class Settings(BaseSettings):
 
     # Redis — опциональный backend. Задаётся ТОЛЬКО если какой-то backend=redis;
     # для Redis-free baseline (memory/local/off) не требуется и не проверяется.
-    redis_url: str | None = Field(
-        None, validation_alias=AliasChoices("MCP_REDIS_URL", "REDIS_URL")
-    )
+    redis_url: str | None = Field(None, validation_alias=AliasChoices("MCP_REDIS_URL", "REDIS_URL"))
     log_level: str = "INFO"
 
     # Лимиты шейпера ответов (invoke_operation и meta-tools).
@@ -60,12 +58,12 @@ class Settings(BaseSettings):
 
     # --- OAuth 2.1 resource server (входящий Bearer) ---
     auth_enabled: bool = True
-    oidc_issuer_url: str | None = None       # iss, который проверяем
-    oidc_jwks_url: str | None = None         # JWKS IdP (публичные ключи)
-    resource_audience: str = "mcp-gateway"   # aud: наш resource identifier
+    oidc_issuer_url: str | None = None  # iss, который проверяем
+    oidc_jwks_url: str | None = None  # JWKS IdP (публичные ключи)
+    resource_audience: str = "mcp-gateway"  # aud: наш resource identifier
     jwt_algorithm: str = "RS256"
-    jwks_cache_ttl: int = 300                # секунд
-    jwt_leeway: int = 30                     # допуск clock skew, секунд
+    jwks_cache_ttl: int = 300  # секунд
+    jwt_leeway: int = 30  # допуск clock skew, секунд
     # FIX: явное подтверждение dev-mode. auth_enabled=true без JWKS-URL раньше
     # тихо отключало Bearer-защиту (только warning в лог); теперь требует
     # явного MCP_DEV_MODE=true — иначе fail fast на старте (_validate_auth_jwks).
@@ -76,7 +74,7 @@ class Settings(BaseSettings):
     required_scopes: list[str] = []
 
     # --- Token exchange до IdP (исходящие токены сервисам) ---
-    token_exchange_url: str | None = None        # token endpoint IdP
+    token_exchange_url: str | None = None  # token endpoint IdP
     token_exchange_client_id: str | None = None
     token_exchange_client_secret: str | None = None  # только env/Secret, не код
     # Стратегия аутентификации клиента перед IdP:
@@ -94,9 +92,7 @@ class Settings(BaseSettings):
     )
     token_cache_max_entries: int = Field(
         5000,
-        validation_alias=AliasChoices(
-            "MCP_TOKEN_CACHE_MAX_ENTRIES", "TOKEN_CACHE_MAX_ENTRIES"
-        ),
+        validation_alias=AliasChoices("MCP_TOKEN_CACHE_MAX_ENTRIES", "TOKEN_CACHE_MAX_ENTRIES"),
     )
     # Запас до истечения токена: TTL кэша = min(expires_in - margin, max_ttl).
     token_cache_safety_margin_seconds: int = Field(
@@ -121,19 +117,17 @@ class Settings(BaseSettings):
         "local",
         validation_alias=AliasChoices("MCP_RATE_LIMIT_BACKEND", "RATE_LIMIT_BACKEND"),
     )
-    rate_limit_rpm: int = 120                   # запросов вниз в минуту на client_id
-    rate_limit_window: int = 60                 # размер окна, секунд
+    rate_limit_rpm: int = 120  # запросов вниз в минуту на client_id
+    rate_limit_window: int = 60  # размер окна, секунд
 
     # --- Circuit breaker (всегда local per-pod) ---
     circuit_breaker_backend: Literal["local"] = Field(
         "local",
-        validation_alias=AliasChoices(
-            "MCP_CIRCUIT_BREAKER_BACKEND", "CIRCUIT_BREAKER_BACKEND"
-        ),
+        validation_alias=AliasChoices("MCP_CIRCUIT_BREAKER_BACKEND", "CIRCUIT_BREAKER_BACKEND"),
     )
 
     # --- Per-service auth policies ---
-    services_config_path: str | None = None     # YAML со списком сервисов
+    services_config_path: str | None = None  # YAML со списком сервисов
 
     @field_validator("required_scopes", mode="before")
     @classmethod
@@ -209,4 +203,7 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    # FIX: pydantic-mypy плагин считает поля с validation_alias обязательными
+    # аргументами __init__ (ложное срабатывание при AliasChoices) — runtime
+    # использует дефолты; подавляем только call-arg на этой строке.
+    return Settings()  # type: ignore[call-arg]

@@ -119,18 +119,19 @@ class RedisTokenCache:
             self._client = client  # инъекция для тестов
         else:
             _require_redis_url(redis_url, "TOKEN_CACHE_BACKEND=redis")
+            assert redis_url is not None  # гарантия _require_redis_url (fail fast)
             self._client = RespClient.from_url(redis_url)
 
     async def get(self, key: str) -> str | None:
         value = await self._client.get(_TOKEN_CACHE_PREFIX + key)
         if isinstance(value, bytes):
             return value.decode()
-        return value
+        # FIX: клиент типизирован Any (инъекция заглушек) — сужаем тип явно,
+        # иначе mypy no-any-return на объявленном str | None.
+        return value if isinstance(value, str) else None
 
     async def set(self, key: str, value: str, ttl_seconds: int) -> None:
-        await self._client.set(
-            _TOKEN_CACHE_PREFIX + key, value, ex=max(1, int(ttl_seconds))
-        )
+        await self._client.set(_TOKEN_CACHE_PREFIX + key, value, ex=max(1, int(ttl_seconds)))
 
     async def delete(self, key: str) -> None:
         await self._client.delete(_TOKEN_CACHE_PREFIX + key)
@@ -158,17 +159,13 @@ class RateLimitDecision:
 
 
 class RateLimiterBackend(Protocol):
-    async def allow(
-        self, key: str, limit: int, window_seconds: float
-    ) -> RateLimitDecision: ...
+    async def allow(self, key: str, limit: int, window_seconds: float) -> RateLimitDecision: ...
 
 
 class DisabledRateLimiter:
     """backend=off: gateway не лимитит; полагаемся на IdP/ingress/downstream."""
 
-    async def allow(
-        self, key: str, limit: int, window_seconds: float
-    ) -> RateLimitDecision:
+    async def allow(self, key: str, limit: int, window_seconds: float) -> RateLimitDecision:
         return RateLimitDecision(allowed=True, remaining=limit, retry_after=0.0)
 
 
@@ -191,11 +188,12 @@ class LocalTokenBucketRateLimiter:
         self._max_keys = max(1, max_keys)
         self._lock = asyncio.Lock()
 
-    async def allow(
-        self, key: str, limit: int, window_seconds: float
-    ) -> RateLimitDecision:
+    async def allow(self, key: str, limit: int, window_seconds: float) -> RateLimitDecision:
         capacity = max(1.0, float(limit))
-        refill_per_sec = capacity / max(1.0, float(window_seconds))
+        # FIX: clamp max(1.0, window) ломал суб-секундные окна (refill-тесты:
+        # window=0.05 → 20 токенов/с, а не 1). Защищаемся только от окна <= 0.
+        window = float(window_seconds) if window_seconds > 0 else 1.0
+        refill_per_sec = capacity / window
         now = time.monotonic()
         async with self._lock:
             tokens, last_refill = self._buckets.get(key, (capacity, now))
@@ -235,11 +233,10 @@ class RedisRateLimiter:
             self._client = client  # инъекция для тестов
         else:
             _require_redis_url(redis_url, "RATE_LIMIT_BACKEND=redis")
+            assert redis_url is not None  # гарантия _require_redis_url (fail fast)
             self._client = RespClient.from_url(redis_url)
 
-    async def allow(
-        self, key: str, limit: int, window_seconds: float
-    ) -> RateLimitDecision:
+    async def allow(self, key: str, limit: int, window_seconds: float) -> RateLimitDecision:
         window = max(1.0, float(window_seconds))
         window_id = int(time.time() // window)
         rl_key = f"{_RATE_LIMIT_PREFIX}{key}:{window_id}"
@@ -277,10 +274,7 @@ def _require_redis_url(redis_url: str | None, what: str) -> None:
 
 def redis_required_by_backends(settings: Settings) -> bool:
     """Redis обязателен для readiness только если какой-то backend=redis."""
-    return (
-        settings.token_cache_backend == "redis"
-        or settings.rate_limit_backend == "redis"
-    )
+    return settings.token_cache_backend == "redis" or settings.rate_limit_backend == "redis"
 
 
 def build_token_cache(settings: Settings) -> TokenCache:

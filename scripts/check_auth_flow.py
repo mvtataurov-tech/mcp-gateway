@@ -19,6 +19,7 @@ find_customer_by_identifier / get_customer_recent_payments → redacted-отчё
 """
 
 import argparse
+import hashlib
 import json
 import os
 import socket
@@ -93,6 +94,10 @@ def _auth_echo(request: Request) -> dict[str, Any]:
     return {
         "present": True,
         "token_prefix": token[:12],
+        # FIX: 12-символьный префикс одинаков у любых RS256-JWT (общий base64
+        # заголовка) и не различает токены; для проверки «не passthrough»
+        # сравниваем SHA-256 (необратим, токен не раскрывается).
+        "token_sha256": hashlib.sha256(token.encode()).hexdigest()[:16],
         "aud": claims.get("aud"),
         "scope": claims.get("scope"),
         "sub": claims.get("sub"),
@@ -301,6 +306,7 @@ def main() -> None:
             audience="mcp-gateway", scopes=["billing.read"], sub="user-42", client_id="agent-x"
         )
         incoming_prefix = user_token[:12]
+        incoming_sha256 = hashlib.sha256(user_token.encode()).hexdigest()[:16]
 
         anon = rpc(
             gateway,
@@ -391,7 +397,7 @@ def main() -> None:
                 and downstream_aud == "api://billing"
                 and "billing.read" in str(downstream_scope or "")
                 and downstream_sub == "user-42"
-                and downstream_prefix != incoming_prefix
+                and echo.get("token_sha256") != incoming_sha256
             )
             check(
                 "downstream получил ОБМЕННЫЙ токен (aud=api://billing, sub сохранён)",

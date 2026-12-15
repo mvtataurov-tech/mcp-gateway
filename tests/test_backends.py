@@ -25,7 +25,9 @@ REDIS_URL = "redis://localhost:6379/0"
 
 
 def _settings(**overrides: Any) -> Settings:
-    return Settings(_env_file=None, **overrides)
+    # FIX: тесты backends не про auth; auth_enabled=False обходит валидатор
+    # _validate_auth_jwks (auth_enabled=True без JWKS-URL требует dev_mode).
+    return Settings(_env_file=None, auth_enabled=False, **overrides)  # type: ignore[call-arg]
 
 
 class FakeRedisClient:
@@ -68,9 +70,7 @@ async def test_memory_cache_hit_and_miss() -> None:
 
 async def test_memory_cache_ttl_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = {"now": 1_000.0}
-    monkeypatch.setattr(
-        "mcp_gateway.backends.time.monotonic", lambda: clock["now"]
-    )
+    monkeypatch.setattr("mcp_gateway.backends.time.monotonic", lambda: clock["now"])
     cache = MemoryTTLCache()
     await cache.set("k", "v", ttl_seconds=30)
     assert await cache.get("k") == "v"
@@ -139,9 +139,7 @@ async def test_disabled_limiter_always_allows() -> None:
 
 async def test_local_token_bucket_blocks_after_capacity() -> None:
     limiter = LocalTokenBucketRateLimiter()
-    decisions = [
-        await limiter.allow("k", limit=3, window_seconds=60.0) for _ in range(4)
-    ]
+    decisions = [await limiter.allow("k", limit=3, window_seconds=60.0) for _ in range(4)]
     assert [d.allowed for d in decisions] == [True, True, True, False]
     assert decisions[0].remaining == 2
     assert decisions[-1].retry_after > 0
@@ -169,8 +167,7 @@ async def test_redis_limiter_windowed_key() -> None:
     fake = FakeRedisClient()
     limiter = RedisRateLimiter(client=fake)
     decisions = [
-        await limiter.allow("billing:agent-9", limit=2, window_seconds=60.0)
-        for _ in range(3)
+        await limiter.allow("billing:agent-9", limit=2, window_seconds=60.0) for _ in range(3)
     ]
     assert [d.allowed for d in decisions] == [True, True, False]
     key = next(iter(fake.counters))
@@ -182,14 +179,10 @@ async def test_redis_limiter_windowed_key() -> None:
 
 
 def test_build_token_cache_by_backend() -> None:
-    assert isinstance(
-        build_token_cache(_settings(token_cache_backend="none")), NoopTokenCache
-    )
+    assert isinstance(build_token_cache(_settings(token_cache_backend="none")), NoopTokenCache)
     memory = build_token_cache(_settings(token_cache_backend="memory"))
     assert isinstance(memory, MemoryTTLCache)
-    redis_cache = build_token_cache(
-        _settings(token_cache_backend="redis", redis_url=REDIS_URL)
-    )
+    redis_cache = build_token_cache(_settings(token_cache_backend="redis", redis_url=REDIS_URL))
     assert isinstance(redis_cache, RedisTokenCache)
 
 
@@ -228,14 +221,10 @@ def test_factory_guard_even_without_validator() -> None:
 def test_redis_required_by_backends() -> None:
     assert redis_required_by_backends(_settings()) is False  # memory/local baseline
     assert (
-        redis_required_by_backends(
-            _settings(token_cache_backend="redis", redis_url=REDIS_URL)
-        )
+        redis_required_by_backends(_settings(token_cache_backend="redis", redis_url=REDIS_URL))
         is True
     )
     assert (
-        redis_required_by_backends(
-            _settings(rate_limit_backend="redis", redis_url=REDIS_URL)
-        )
+        redis_required_by_backends(_settings(rate_limit_backend="redis", redis_url=REDIS_URL))
         is True
     )

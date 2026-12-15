@@ -2,7 +2,6 @@
 ни client secret не попадают в лог на полном пути exchange → downstream."""
 
 import logging
-from typing import Any
 
 import httpx
 import pytest
@@ -27,12 +26,14 @@ def _policy() -> ServicePolicy:
     )
 
 
-async def test_no_secrets_in_logs(monkeypatch, caplog) -> None:
+async def test_no_secrets_in_logs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     captured: list[httpx.Request] = []
 
     def idp_handler(request: httpx.Request) -> httpx.Response:
         # Sanity: секрет реально ушёл в форму обмена к IdP.
-        form = request.content.decode()  # type: ignore[arg-type]
+        form = request.content.decode()
         assert SUBJECT_TOKEN in form
         return httpx.Response(200, json={"access_token": SERVICE_TOKEN, "expires_in": 300})
 

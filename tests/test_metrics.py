@@ -1,6 +1,7 @@
 """MetricsRegistry + метрики DownstreamExecutor (шаг 6)."""
 
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,10 +17,7 @@ from mcp_gateway.token_exchange import ServiceToken, TokenExchangeError
 
 def test_label_key_format() -> None:
     assert _label_key("requests_total", {}) == "requests_total"
-    assert (
-        _label_key("requests_total", {"service": "billing"})
-        == "requests_total{service=billing}"
-    )
+    assert _label_key("requests_total", {"service": "billing"}) == "requests_total{service=billing}"
 
 
 def test_counters_and_latency_snapshot() -> None:
@@ -63,28 +61,42 @@ class _StubAccess:
 
 
 class _OkExchange:
+    # FIX: сигнатура отстала от TokenExchangeClient.get_service_token —
+    # executor передаёт tenant=..., без параметра TypeError.
     async def get_service_token(
-        self, subject_token: str, audience: str, scopes: Any
+        self,
+        subject_token: str,
+        audience: str,
+        scopes: Any,
+        *,
+        tenant: str | None = None,
     ) -> ServiceToken:
         return ServiceToken(access_token="svc-token", expires_at=time.time() + 300)
 
 
 class _FailingExchange:
-    async def get_service_token(self, subject_token: str, audience: str, scopes: Any) -> ServiceToken:
+    async def get_service_token(
+        self,
+        subject_token: str,
+        audience: str,
+        scopes: Any,
+        *,
+        tenant: str | None = None,
+    ) -> ServiceToken:
         raise TokenExchangeError("IdP отклонил обмен", status_code=400)
 
 
 def _executor(
     exchange: Any,
-    handler,
+    handler: Callable[[httpx.Request], Awaitable[httpx.Response]],
     registry: MetricsRegistry,
     monkeypatch: pytest.MonkeyPatch,
 ) -> DownstreamExecutor:
     captured: list[httpx.Request] = []
 
-    def recording(request: httpx.Request) -> httpx.Response:
+    async def recording(request: httpx.Request) -> httpx.Response:
         captured.append(request)
-        return handler(request)
+        return await handler(request)
 
     client = httpx.AsyncClient(
         transport=httpx.MockTransport(recording), base_url="http://billing.test"
@@ -95,7 +107,7 @@ def _executor(
     return DownstreamExecutor(_policy(), exchange, metrics=registry, client=client)
 
 
-async def test_executor_counts_success(monkeypatch) -> None:
+async def test_executor_counts_success(monkeypatch: pytest.MonkeyPatch) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"ok": True})
 
@@ -110,7 +122,7 @@ async def test_executor_counts_success(monkeypatch) -> None:
     assert snapshot["gauges"]["circuit_breaker"] == {"billing": "closed"}
 
 
-async def test_executor_counts_http_error(monkeypatch) -> None:
+async def test_executor_counts_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(422, json={"detail": "bad"})
 
@@ -122,7 +134,7 @@ async def test_executor_counts_http_error(monkeypatch) -> None:
     assert snapshot["counters"]["errors_total{service=billing}"] == 1
 
 
-async def test_executor_counts_exchange_error(monkeypatch) -> None:
+async def test_executor_counts_exchange_error(monkeypatch: pytest.MonkeyPatch) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={})
 
@@ -134,5 +146,7 @@ async def test_executor_counts_exchange_error(monkeypatch) -> None:
     snapshot = registry.snapshot()
     assert snapshot["counters"]["token_exchange_errors_total{service=billing}"] == 1
     assert snapshot["counters"]["errors_total{service=billing}"] == 1
-    # До downstream дело не дошло.
-    assert "latency_seconds" in snapshot["latency_seconds"]
+    # До downstream дело не дошло, но латентность вызова учтена.
+    # FIX: ключ латентности — prometheus-style с лейблом (как у counters),
+    # голого ключа "latency_seconds" в snapshot не бывает.
+    assert "latency_seconds{service=billing}" in snapshot["latency_seconds"]

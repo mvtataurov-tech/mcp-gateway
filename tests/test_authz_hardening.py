@@ -17,7 +17,6 @@ from mcp_gateway.route_maps import build_service_route_maps
 from mcp_gateway.service_policy import ServicePolicy, load_service_policies
 from mcp_gateway.token_exchange import ServiceToken
 
-
 # --- helpers ----------------------------------------------------------------
 
 
@@ -38,7 +37,12 @@ class StubExchange:
         self.calls: list[tuple[str, str, tuple[str, ...]]] = []
 
     async def get_service_token(
-        self, subject_token: str, audience: str, scopes: Any
+        self,
+        subject_token: str,
+        audience: str,
+        scopes: Any,
+        *,
+        tenant: str | None = None,
     ) -> ServiceToken:
         self.calls.append((subject_token, audience, tuple(scopes)))
         return ServiceToken(access_token="svc-token", expires_at=time.time() + 300)
@@ -53,7 +57,7 @@ def _policy(**overrides: Any) -> ServicePolicy:
         "scopes_write": ("billing.write",),
     }
     defaults.update(overrides)
-    return ServicePolicy(**defaults)  # type: ignore[arg-type]
+    return ServicePolicy(**defaults)
 
 
 def _mock_client(
@@ -70,8 +74,8 @@ def _mock_client(
     monkeypatch.setattr(
         downstream, "_current_access_token", lambda: access if access is not None else FakeAccess()
     )
-    client = make_service_client(_policy(), exchange, **client_kwargs)
-    client._transport = httpx.MockTransport(handler)  # type: ignore[attr-defined]
+    client = make_service_client(_policy(), exchange, **client_kwargs)  # type: ignore[arg-type]
+    client._transport = httpx.MockTransport(handler)
     return client
 
 
@@ -118,7 +122,7 @@ def _write(tmp_path: Path, content: str) -> str:
     return str(path)
 
 
-def test_policy_new_fields_parsed(tmp_path) -> None:
+def test_policy_new_fields_parsed(tmp_path: Path) -> None:
     policy = load_service_policies(_write(tmp_path, SERVICES_YAML))[0]
     assert policy.expose_destructive is True
     assert policy.rate_limit_per_minute == 42
@@ -148,7 +152,7 @@ async def test_namespace_isolates_counters() -> None:
 # --- Шаг 1: required scopes для вызова tools ----------------------------------
 
 
-async def test_required_scopes_denied_before_exchange(monkeypatch) -> None:
+async def test_required_scopes_denied_before_exchange(monkeypatch: pytest.MonkeyPatch) -> None:
     """Нет ни одного required scope → ошибка до token exchange."""
     exchange = StubExchange()
     captured: list[httpx.Request] = []
@@ -171,7 +175,7 @@ async def test_required_scopes_denied_before_exchange(monkeypatch) -> None:
     assert "user-token" not in message  # без утечки токена
 
 
-async def test_required_scopes_satisfied(monkeypatch) -> None:
+async def test_required_scopes_satisfied(monkeypatch: pytest.MonkeyPatch) -> None:
     exchange = StubExchange()
     captured: list[httpx.Request] = []
     access = FakeAccess(scopes=["mcp.invoke", "gateway.admin"])

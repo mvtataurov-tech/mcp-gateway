@@ -34,7 +34,7 @@ from fastapi import FastAPI
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
 from fastmcp.server.http import StarletteWithLifespan, create_streamable_http_app
-from fastmcp.server.openapi import MCPType, RouteMap
+from fastmcp.server.openapi import RouteMap
 
 from .auth import build_auth_provider
 from .backends import build_rate_limiter_backend, build_token_cache, describe_backends
@@ -96,9 +96,7 @@ def _make_jwks_probe(jwks_url: str) -> Callable[[], Awaitable[None]]:
     return probe
 
 
-def _register_backend_cleanup(
-    cleanup: list[Callable[[], Awaitable[None]]], *backends: Any
-) -> None:
+def _register_backend_cleanup(cleanup: list[Callable[[], Awaitable[None]]], *backends: Any) -> None:
     """Redis-клиенты state-бэкендов — в cleanup-стек приложения.
 
     RedisTokenCache/RedisRateLimiter держат по соединению своего RespClient
@@ -283,7 +281,7 @@ def create_app(
                 backend=rl_backend,
             )
 
-            def limiter_factory(policy: ServicePolicy) -> RateLimiter | None:  # type: ignore[misc]
+            def limiter_factory(policy: ServicePolicy) -> RateLimiter | None:
                 """Per-service лимитер: override из политики или глобальный дефолт.
 
                 Namespace = имя сервиса: счётчики разных сервисов не пересекаются.
@@ -343,6 +341,11 @@ def create_app(
         server=server,
         streamable_http_path="/mcp",
         stateless_http=True,
+        # FIX: fastmcp 2.14+ включает auth-middleware (401 без Bearer,
+        # RequireAuthMiddleware, проброс AccessToken в contextvar) только
+        # при явном auth=; без него /mcp оставался открытым, а executor
+        # работал в passthrough без обменного токена.
+        auth=server.auth,
     )
 
     app = FastAPI(
@@ -351,9 +354,7 @@ def create_app(
         lifespan=_build_lifespan(mcp_app, cleanup),
     )
     services_ready = bool(policies) or spec is not None
-    app.include_router(
-        get_health_router(spec_ready=lambda: services_ready, jwks_probe=jwks_probe)
-    )
+    app.include_router(get_health_router(spec_ready=lambda: services_ready, jwks_probe=jwks_probe))
 
     @app.get("/metrics")
     async def metrics_snapshot() -> dict[str, Any]:

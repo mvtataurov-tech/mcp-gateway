@@ -14,6 +14,7 @@
 """
 
 from fastmcp.server.openapi import MCPType, RouteMap
+from fastmcp.utilities.openapi.models import HttpMethod
 
 from .service_policy import ServicePolicy
 
@@ -31,7 +32,9 @@ BASE_ROUTE_MAPS: list[RouteMap] = [
 
 def build_service_route_maps(policy: ServicePolicy) -> list[RouteMap]:
     """Route maps per-service с учётом ``expose_destructive`` политики."""
-    excluded_methods = ["TRACE", "OPTIONS"]
+    # FIX: fastmcp 2.14+ типизирует RouteMap.methods как list[HttpMethod];
+    # list[str] больше не принимается mypy.
+    excluded_methods: list[HttpMethod] = ["TRACE", "OPTIONS"]
     if not policy.expose_destructive:
         excluded_methods.insert(0, "DELETE")
     return [

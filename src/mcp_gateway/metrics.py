@@ -6,8 +6,11 @@ JSON-снимок. Ключи — prometheus-style (``name{label=value}``), по
 Зависимостей нет намеренно: минимальный кастом вместо тянущего prometheus_client.
 """
 
+import logging
 from collections.abc import Callable
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def _label_key(name: str, labels: dict[str, Any]) -> str:
@@ -48,7 +51,9 @@ class MetricsRegistry:
         for section, fn in self._gauges:
             try:
                 gauges.setdefault(section, {}).update(fn())
-            except Exception:  # noqa: BLE001 — сбой gauge ≠ падение /metrics
+            except Exception as exc:  # noqa: BLE001 — сбой gauge ≠ падение /metrics
+                # FIX: S112 — сбой gauge-провайдера логируем, а не глотаем молча.
+                logger.debug("gauge %s не обновлён: %s", section, exc)
                 continue
         return {
             "counters": dict(self._counters),

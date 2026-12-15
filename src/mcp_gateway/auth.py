@@ -21,7 +21,8 @@ from typing import Any
 
 import httpx
 import jwt as pyjwt
-from fastmcp.server.auth import AuthProvider, VerifiedToken
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+from fastmcp.server.auth import AccessToken, AuthProvider
 from starlette.responses import JSONResponse, Response
 
 from .config import Settings
@@ -59,7 +60,11 @@ class JwksCache:
 
     async def keys(self) -> list[dict[str, Any]]:
         now = time.monotonic()
-        if self._keys is None or now >= self._expires_at:
+        # FIX: disjunct `_keys is None` обходил backoff при пустом кэше —
+        # холодный старт с недоступным IdP давал storm на каждом вызове keys().
+        # Начальный _expires_at=0.0 сам гарантирует первый fetch; после сбоя
+        # уважаем короткий backoff независимо от наличия закэшированных ключей.
+        if now >= self._expires_at:
             try:
                 data = await self._fetcher()
             except Exception as exc:  # noqa: BLE001 — любой сбой fetch'а → backoff
@@ -110,6 +115,10 @@ class GatewayAuthProvider(AuthProvider):
         leeway: int = 30,
         jwks_cache_ttl: float = 300.0,
     ) -> None:
+        # FIX: fastmcp 2.14+ AuthProvider.__init__ задаёт base_url/required_scopes
+        # и служебные поля (_mcp_path/_resource_url) — без вызова super() они
+        # отсутствуют и get_routes()/middleware падают на AttributeError.
+        super().__init__()
         if jwks_fetcher is None and not jwks_url:
             raise ValueError("Нужен jwks_fetcher или jwks_url")
         self._jwks = JwksCache(
@@ -121,8 +130,13 @@ class GatewayAuthProvider(AuthProvider):
         self._algorithm = algorithm
         self._leeway = leeway
 
-    async def verify_token(self, access_token: str) -> VerifiedToken | None:
-        """Подтверждает JWT и возвращает VerifiedToken либо None (→ 401)."""
+    async def verify_token(self, access_token: str) -> AccessToken | None:
+        """Подтверждает JWT и возвращает AccessToken либо None (→ 401).
+
+        FIX: fastmcp 2.14+ переименовал VerifiedToken → AccessToken
+        (модель SDK: token/client_id/scopes + claims); старый импорт
+        ломал старт сервера (ImportError).
+        """
         try:
             header = pyjwt.get_unverified_header(access_token)
         except pyjwt.PyJWTError:
@@ -139,7 +153,7 @@ class GatewayAuthProvider(AuthProvider):
             claims = self._try_decode(access_token, jwk)
             if claims is None:
                 continue
-            return VerifiedToken(
+            return AccessToken(
                 token=access_token,
                 claims=claims,
                 client_id=str(claims.get("client_id") or claims.get("sub") or "unknown"),
@@ -152,6 +166,12 @@ class GatewayAuthProvider(AuthProvider):
         """Декодирует токен одним JWK; None — ключ/claims не подошли."""
         try:
             key = pyjwt.algorithms.RSAAlgorithm.from_jwk(jwk)
+            # FIX: pyjwt 2.15+ типизирует from_jwk как RSAPrivateKey|RSAPublicKey,
+            # а decode ждёт только публичные ключи. Принимаем лишь RSAPublicKey:
+            # JWKS с приватными компонентами (d/p/q) — аномалия, не используем.
+            if not isinstance(key, RSAPublicKey):
+                logger.debug("JWK kid=%s не является публичным RSA-ключом", jwk.get("kid"))
+                return None
             claims: dict[str, Any] = pyjwt.decode(
                 token,
                 key,
@@ -192,8 +212,7 @@ def build_auth_provider(settings: Settings) -> AuthProvider | None:
         # FIX: без JWKS-URL auth_enabled=true теперь проходит валидатор Settings
         # только при явном MCP_DEV_MODE=true — деградация осознанная, не тихая.
         logger.warning(
-            "MCP_OIDC_JWKS_URL не задан (dev_mode=True) — MCP-сервер стартует "
-            "без Bearer-защиты"
+            "MCP_OIDC_JWKS_URL не задан (dev_mode=True) — MCP-сервер стартует без Bearer-защиты"
         )
         return None
     return GatewayAuthProvider(

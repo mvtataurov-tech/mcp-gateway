@@ -9,9 +9,20 @@
 
 from typing import Any
 
+import pytest
 from fastmcp.server.openapi import OpenAPITool
 
+from mcp_gateway.config import get_settings
 from mcp_gateway.server import create_server
+
+
+@pytest.fixture(autouse=True)
+def _clean_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # FIX: create_server без явных settings берёт get_settings() из env;
+    # старт без JWKS-URL валидатор допускает только при явном dev-mode.
+    monkeypatch.setenv("MCP_DEV_MODE", "true")
+    get_settings.cache_clear()
+
 
 # Прямые инструменты: только agent-тег + не служебный путь + не DELETE.
 EXPECTED_OPENAPI_TOOLS = {"listUsers", "searchOrders"}

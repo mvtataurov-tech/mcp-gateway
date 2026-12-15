@@ -108,7 +108,7 @@ def get_health_router(
     async def readiness_check() -> dict[str, Any]:
         if cache.fresh():
             cached = cache.result
-            assert cached is not None  # noqa: S101 — fresh ⇒ result задан
+            assert cached is not None  # fresh ⇒ result задан
             return cached
         result = await _run_checks()
         cache.store(result)

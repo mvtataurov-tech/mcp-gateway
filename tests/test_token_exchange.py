@@ -2,6 +2,7 @@
 
 import json
 import time
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 import httpx
@@ -40,12 +41,28 @@ class StubCache:
         self.last_ttl = ttl_seconds
         self.data[key] = (value, time.monotonic() + ttl_seconds)
 
+    async def delete(self, key: str) -> None:
+        # FIX: без delete заглушка не удовлетворяет протоколу TokenCache
+        # (mypy arg-type на передаче в TokenExchangeClient).
+        self.data.pop(key, None)
 
-def _idp_client(handler) -> httpx.AsyncClient:
+
+# MockTransport принимает и sync, и async handler'ы — union обоих callable-типов.
+_IdpHandler = (
+    Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Coroutine[Any, Any, httpx.Response]]
+)
+
+
+def _idp_client(handler: _IdpHandler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
-def _client(handler, cache: StubCache | None = None, **kwargs: Any) -> TokenExchangeClient:
+def _client(
+    handler: _IdpHandler,
+    cache: StubCache | None = None,
+    **kwargs: Any,
+) -> TokenExchangeClient:
     return TokenExchangeClient(
         token_url="https://idp.test/token",
         client_id="gw-client",
@@ -57,7 +74,7 @@ def _client(handler, cache: StubCache | None = None, **kwargs: Any) -> TokenExch
 
 
 @pytest.fixture
-def idp_handler():
+def idp_handler() -> tuple[dict[str, Any], Callable[[httpx.Request], httpx.Response]]:
     """IdP, который считает число обменных запросов."""
     state: dict[str, Any] = {"calls": 0, "requests": []}
 
@@ -73,10 +90,12 @@ def idp_handler():
 
 
 def _form_of(request: httpx.Request) -> dict[str, str]:
-    return dict(httpx.QueryParams(request.content.decode()))  # type: ignore[arg-type]
+    return dict(httpx.QueryParams(request.content.decode()))
 
 
-async def test_exchange_request_fields(idp_handler) -> None:
+async def test_exchange_request_fields(
+    idp_handler: tuple[dict[str, Any], Callable[[httpx.Request], httpx.Response]],
+) -> None:
     state, handler = idp_handler
     client = _client(handler, cache=StubCache())
     token = await client.get_service_token("user-token", "orders-api", ["orders.read"])
@@ -92,7 +111,9 @@ async def test_exchange_request_fields(idp_handler) -> None:
     assert request.headers["Authorization"].startswith("Basic ")
 
 
-async def test_requested_token_type_sent(idp_handler) -> None:
+async def test_requested_token_type_sent(
+    idp_handler: tuple[dict[str, Any], Callable[[httpx.Request], httpx.Response]],
+) -> None:
     """RFC 8693: requested_token_type обязателен в форме обмена."""
     state, handler = idp_handler
     client = _client(handler)
@@ -103,7 +124,9 @@ async def test_requested_token_type_sent(idp_handler) -> None:
     assert form["requested_token_type"] == "urn:ietf:params:oauth:token-type:access_token"
 
 
-async def test_cache_hit_skips_idp(idp_handler) -> None:
+async def test_cache_hit_skips_idp(
+    idp_handler: tuple[dict[str, Any], Callable[[httpx.Request], httpx.Response]],
+) -> None:
     state, handler = idp_handler
     cache = StubCache()
     client = _client(handler, cache=cache)
@@ -115,7 +138,9 @@ async def test_cache_hit_skips_idp(idp_handler) -> None:
     assert cache.sets == 1
 
 
-async def test_ttl_floor_and_leeway(idp_handler) -> None:
+async def test_ttl_floor_and_leeway(
+    idp_handler: tuple[dict[str, Any], Callable[[httpx.Request], httpx.Response]],
+) -> None:
     _, handler = idp_handler
     cache = StubCache()
     client = _client(handler, cache=cache, leeway=30)

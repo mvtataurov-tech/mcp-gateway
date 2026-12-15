@@ -2,7 +2,7 @@
 
 Каждый сервис — отдельный ``FastMCP.from_openapi`` со своим httpx-клиентом
 (auth-hook с audience/scopes этого сервиса) и монтируется в корневой сервер:
-``root.mount("/<name>", service_mcp)``. Транспорт, регистрация инструментов,
+``root.mount(service_mcp, prefix="<name>")``. Транспорт, регистрация инструментов,
 парсинг спеки и route maps — заслуга fastmcp; кастомны только политики токенов
 и route maps с учётом ``expose_destructive``.
 """
@@ -104,11 +104,7 @@ def mount_services(
         if spec is None:
             logger.warning("Сервис %r пропущен: спека недоступна", policy.name)
             continue
-        limiter = (
-            rate_limiter_factory(policy)
-            if rate_limiter_factory is not None
-            else rate_limiter
-        )
+        limiter = rate_limiter_factory(policy) if rate_limiter_factory is not None else rate_limiter
         service_mcp = create_service_server(
             policy,
             spec=spec,
@@ -116,7 +112,10 @@ def mount_services(
             rate_limiter=limiter,
             required_scopes=required_scopes,
         )
-        root.mount(f"/{policy.name}", service_mcp)
+        # FIX: fastmcp 2.14+ сменил сигнатуру mount(prefix, server) на
+        # mount(server, prefix=...) — старый порядок аргументов передавал
+        # строку вместо сервера (AttributeError: 'str' ... '_lifespan').
+        root.mount(service_mcp, prefix=policy.name)
         mounted.append(service_mcp)
-        logger.info("Сервис %r смонтирован на /%s", policy.name, policy.name)
+        logger.info("Сервис %r смонтирован с префиксом %s", policy.name, policy.name)
     return mounted

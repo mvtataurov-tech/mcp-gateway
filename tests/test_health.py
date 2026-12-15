@@ -27,6 +27,9 @@ REDIS_URL = "redis://localhost:6379/0"
 def _clean_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     """Спека берётся из локального файла фикстур; сбрасываем lru_cache."""
     monkeypatch.setenv("MCP_OPENAPI_SPEC_PATH", str(SPEC_PATH))
+    # FIX: тесты health не про Bearer; сервер стартует без JWKS-URL,
+    # что валидатор Settings допускает только при явном dev-mode.
+    monkeypatch.setenv("MCP_DEV_MODE", "true")
     get_settings.cache_clear()
 
 
@@ -87,7 +90,7 @@ def test_readiness_check_with_redis_ok(client: TestClient, monkeypatch: pytest.M
     # Redis обязателен для readiness только при backend=redis.
     def mock_settings() -> Settings:
         settings = get_settings()
-        settings.token_cache_backend = "redis"  # type: ignore[assignment]
+        settings.token_cache_backend = "redis"
         settings.redis_url = REDIS_URL
         return settings
 
@@ -104,7 +107,7 @@ def test_readiness_check_with_redis_down(
 ) -> None:
     def mock_settings() -> Settings:
         settings = get_settings()
-        settings.token_cache_backend = "redis"  # type: ignore[assignment]
+        settings.token_cache_backend = "redis"
         settings.redis_url = REDIS_URL
         return settings
 

@@ -35,7 +35,7 @@ from .downstream import InsufficientScopesError, RateLimitedError
 from .metrics import MetricsRegistry
 from .resilience import CircuitBreaker, retry_async
 from .service_policy import ServicePolicy
-from .token_exchange import RetryableTokenExchangeError, TokenExchangeClient, ServiceToken
+from .token_exchange import RetryableTokenExchangeError, ServiceToken, TokenExchangeClient
 
 logger = logging.getLogger(__name__)
 
@@ -110,9 +110,7 @@ class DownstreamExecutor:
         if metrics is not None:
             # Gauge состояния breaker'а виден в /metrics: readiness не дёргает
             # downstream живым вызовом, состояние видно здесь.
-            metrics.register_gauge(
-                "circuit_breaker", lambda: {policy.name: self._breaker.state}
-            )
+            metrics.register_gauge("circuit_breaker", lambda: {policy.name: self._breaker.state})
         if client is None:
             kwargs: dict[str, Any] = {"timeout": policy.timeout}
             if policy.base_url:
@@ -133,12 +131,15 @@ class DownstreamExecutor:
         token_exchange_total инкрементится на КАЖДЫЙ вызов — при
         TOKEN_CACHE_BACKEND=none это число и есть число реальных обменом.
         """
-        assert self._exchange is not None  # noqa: S101 — гарантировано вызывающим
+        # FIX: сужение self._exchange не распространяется внутрь lambda —
+        # фиксируем в локальной переменной, чтобы mypy видел not None.
+        exchange = self._exchange
+        assert exchange is not None  # гарантировано вызывающим
         if self._metrics is not None:
             self._metrics.incr("token_exchange_total", service=self._policy.name)
         try:
             return await retry_async(
-                lambda: self._exchange.get_service_token(
+                lambda: exchange.get_service_token(
                     subject_token=subject_token,
                     audience=self._policy.audience,
                     scopes=scopes,
@@ -196,13 +197,21 @@ class DownstreamExecutor:
                 tenant = str(raw_tenant)
                 headers["X-Tenant-ID"] = tenant
             # 3. Exchange под целевой сервис (через breaker).
-            token = await self._breaker.call(
-                lambda: self._service_token(
-                    context.token,
-                    tuple(scopes or policy.scopes_for_method(method)),
-                    tenant=tenant,
+            try:
+                token = await self._breaker.call(
+                    lambda: self._service_token(
+                        context.token,
+                        tuple(scopes or policy.scopes_for_method(method)),
+                        tenant=tenant,
+                    )
                 )
-            )
+            except Exception:
+                # FIX: сбой exchange (до HTTP-вызова) не учитывался в
+                # errors_total/latency_seconds — учёт срабатывал только на
+                # HTTP-ошибках; test_executor_counts_exchange_error ожидает
+                # учёт всех неудачных вызовов.
+                self._observe(started, error=True)
+                raise
             headers["Authorization"] = f"Bearer {token.access_token}"
 
         # 4. HTTP-вызов; retry только для идемпотентных методов.
