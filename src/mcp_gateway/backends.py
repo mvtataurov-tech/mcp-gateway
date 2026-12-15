@@ -12,6 +12,11 @@
 семантику лимита/кэша (глобальный vs per-pod), поэтому это явный выбор в
 конфигурации. Если backend=redis без MCP_REDIS_URL — fail fast на старте
 (валидатор Settings + guard здесь, вторая линия обороны).
+
+Redis-клиент — свой минимальный async RESP2-клиент (resp_client.py), а не
+пакет ``redis``: gateway использует ровно GET/SET EX/DEL/INCR/EXPIRE/TTL/PING.
+Создание клиента — единственная точка отличия от redis-py; протоколы
+TokenCache/RateLimiterBackend и формат ключей не изменились.
 """
 
 import asyncio
@@ -22,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .config import Settings
+from .resp_client import RespClient
 
 logger = logging.getLogger(__name__)
 
@@ -102,16 +108,18 @@ class MemoryTTLCache:
 
 
 class RedisTokenCache:
-    """Общий кэш между репликами (backend=redis). Требует MCP_REDIS_URL."""
+    """Общий кэш между репликами (backend=redis). Требует MCP_REDIS_URL.
+
+    Клиент — свой RespClient (resp_client.py); параметр ``client=`` сохранён
+    для инъекции заглушек в тестах.
+    """
 
     def __init__(self, redis_url: str | None = None, *, client: Any | None = None) -> None:
         if client is not None:
             self._client = client  # инъекция для тестов
         else:
             _require_redis_url(redis_url, "TOKEN_CACHE_BACKEND=redis")
-            import redis.asyncio as aioredis  # ленивый импорт: нужен только с Redis
-
-            self._client = aioredis.from_url(redis_url)
+            self._client = RespClient.from_url(redis_url)
 
     async def get(self, key: str) -> str | None:
         value = await self._client.get(_TOKEN_CACHE_PREFIX + key)
@@ -210,6 +218,7 @@ class RedisRateLimiter:
 
     Ключ содержит номер окна ``now // window_seconds``; счётчик сбрасывается
     сам по TTL. Одно соединение на процесс (общее для per-service лимитеров).
+    Клиент — свой RespClient; ``client=`` сохранён для инъекции в тестах.
     """
 
     def __init__(self, redis_url: str | None = None, *, client: Any | None = None) -> None:
@@ -217,9 +226,7 @@ class RedisRateLimiter:
             self._client = client  # инъекция для тестов
         else:
             _require_redis_url(redis_url, "RATE_LIMIT_BACKEND=redis")
-            import redis.asyncio as aioredis
-
-            self._client = aioredis.from_url(redis_url)
+            self._client = RespClient.from_url(redis_url)
 
     async def allow(
         self, key: str, limit: int, window_seconds: float
@@ -240,6 +247,10 @@ class RedisRateLimiter:
             remaining=max(0, limit - count),
             retry_after=retry_after if not allowed else 0.0,
         )
+
+    async def aclose(self) -> None:
+        """Закрыть соединение клиента (cleanup-стек create_app)."""
+        await self._client.aclose()
 
 
 # --- Фабрики ---------------------------------------------------------------------------

@@ -20,7 +20,11 @@ dependencies = [
     "uvicorn>=0.32.0",
     "httpx>=0.27.0",
     "pydantic-settings>=2.6.0",
-    "redis>=5.2.0",
+    # Пакета redis здесь больше нет: gateway использует ровно 7 команд
+    # (GET/SET EX/DEL/INCR/EXPIRE/TTL/PING) и ходит в Redis своим минимальным
+    # async RESP2-клиентом src/mcp_gateway/resp_client.py. Интеграционный прогон
+    # против реального Redis (маркер redis_integration, REDIS_TEST_URL) не
+    # требует его в зависимостях проекта.
     "pyyaml>=6.0.2",
     # JWT-валидация (resource server) и JWKS→ключ: fastmcp тянет pyjwt сам,
     # ноours-модуль auth.py импортирует его напрямую — пин явный.
@@ -71,3 +75,8 @@ asyncio_mode = "auto"
 # Явный дефолт loop scope — иначе pytest-asyncio предупреждает о смене значения.
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    # Опциональный прогон RESP-клиента против реального Redis:
+    #   REDIS_TEST_URL=redis://localhost:6379/0 pytest -m redis_integration
+    "redis_integration: интеграционный тест против реального Redis (REDIS_TEST_URL)",
+]

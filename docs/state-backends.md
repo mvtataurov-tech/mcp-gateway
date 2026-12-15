@@ -148,3 +148,75 @@ Downstream-сервисы на readiness живым вызовом не пинг
   `CIRCUIT_BREAKER_BACKEND=local`; HPA/PDB/replicas — как раньше, отсутствие
   Redis деплой не ломает;
 - `.env.example` — Redis-free baseline с закомментированным `REDIS_URL`.
+
+## Свой RESP-клиент вместо пакета `redis` (`src/mcp_gateway/resp_client.py`)
+
+Пакет `redis>=5.2` убран из runtime-зависимостей: gateway использует ровно
+семь команд — `GET`, `SET … EX`, `DEL`, `INCR`, `EXPIRE`, `TTL`, `PING` — и
+ходит в Redis минимальным async RESP2-клиентом поверх `asyncio.open_connection`.
+Публичные контракты (`TokenCache`, `RateLimiterBackend`, Settings, `/ready`,
+`/health`) и формат ключей не изменились — меняется только то, чем создается
+клиент: `RedisTokenCache`/`RedisRateLimiter` и `_check_redis` в health.py
+вызывают `RespClient.from_url(url)`; инъекция `client=` для тестов сохранена.
+
+### Протокол: что поддержано, что осознанно отброшено
+
+| Тип ответа | Обработка |
+| --- | --- |
+| `+simple string` | → `str` (`PONG`, `OK`) |
+| `-error` | → типизированная `RespError` (текст Redis без токенов) |
+| `:integer` | → `int` (`INCR`, `DEL`, `TTL`, `EXPIRE`) |
+| `$bulk string` | → `bytes \| None` (`$-1` = miss; значения — JSON кэша/счётчики) |
+| `*array` | → `list`, рекурсивно; null-массив → `None` |
+| `_` / `,` / `~` / `>` (RESP3-lite) | → `None` / `float` / `list` — минимально, как страховка от апгрейда сервера |
+| прочее | явный `NotImplementedError` с именем типа |
+
+Отброшено осознанно: **пайплайны** (все семь команд — request/response под
+локом), **pub/sub**, **skiplist/geo-типы RESP3**, cluster-роутинг (MOVED/ASK
+не нужны — один инстанс/sentinel за LB), unix-socket URL (отклоняются понятной
+ошибкой). TLS: `rediss://` → `ssl.create_default_context()`.
+
+### Модель соединения
+
+- **Одно соединение на клиент + `asyncio.Lock` на команду.** Без пула: команды
+  gateway'а исполняются последовательно под локом (кэш токенов и fixed-window
+  лимитер — по одной команде на tool-call), профиль нагрузки I/O-bound на
+  IdP/downstream, а не на Redis; пул добавил бы сложность без выигрыша.
+  Соединение одно на процесс и общее для кэша и per-service лимитеров.
+- **Reconnect при обрыве — одна попытка** (переподключение + повтор отправки),
+  затем проброс `ConnectionError`. Инициализация после reconnect повторяет
+  AUTH/SELECT.
+- **Timeout на connect и I/O** (конфигурируемый, дефолт 5 с): при таймауте
+  соединение сбрасывается и `TimeoutError` пробрасывается **без** повтора —
+  команда могла уже исполниться сервером (`INCR` не идемпотентен, слепой повтор
+  исказил бы счётчик окна).
+- Соединение ленивое: `from_url` не открывает сокет до первой команды.
+- **Гигиена логов:** имя команды и ключ (ключи — sha256-хэши/номера окон);
+  значения bulk-стрингов (в кэше бывают обменные токены) и аргументы AUTH не
+  логируются никогда.
+- Закрытие: `RedisTokenCache.aclose()` / `RedisRateLimiter.aclose()` добавлены
+  в cleanup-стек `create_app()` рядом с httpx-клиентом; `/ready` создаёт
+  отдельный клиент на пробу и закрывает его в `finally`.
+
+### Риски относительно redis-py (и почему приемлемо)
+
+| Риск | Почему ок для нашего профиля |
+| --- | --- |
+| Нет пайплайнов/MULTI | `RedisRateLimiter.allow` — до 3 последовательных команд на вызов; гонка «INCR+EXPIRE» та же, что и у redis-py без pipeline (TTL ставится сразу после первого INCR) |
+| Повтор команды после обрыва посреди ответа | одно соединение, lock: окно повтора — одна команда; worst case для `INCR` — счётчик окна на +1 при уже отправленной команде (redis-py с retry ведёт себя аналогично без идемпотентности) |
+| TLS-нюансы (self-signed, mTLS до Redis) | `create_default_context()` покрывает CA-проверенные сертификаты; self-signed/mTLS — кандидат на `ssl.SSLContext` из файла при появлении `rediss://` в бою |
+| Нет cluster/MOVED-редиректов | один инстанс или sentinel за прокси; при переходе на cluster — либо прокси (predixy/twemproxy), либо возврат к redis-py за тем же интерфейсом backend'а |
+| Нет client-side caching/invalidation, pub/sub | не используем никогда |
+
+Ключевой аргумент: свой клиент спрятан **за теми же протоколами** `TokenCache`
+и `RateLimiterBackend` — если профиль вырастет (пайплайны, cluster), замена на
+redis-py это снова одна фабрика, без изменения бизнес-логики.
+
+### Интеграционный прогон против реального Redis
+
+```bash
+REDIS_TEST_URL=redis://localhost:6379/0 uv run pytest -m redis_integration
+```
+
+Тест помечен `@pytest.mark.redis_integration` и скипается без `REDIS_TEST_URL`;
+пакет `redis` для него не требуется (клиент свой).

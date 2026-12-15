@@ -12,6 +12,9 @@
 Downstream-сервисы живым вызовом НЕ пингуются: их состояние видно через
 gauge circuit_breaker в /metrics — иначе readiness-пробы роняли бы боевой API.
 Результаты проверок кэшируются на ``checks_cache_ttl`` секунд.
+
+Redis-проба идёт через свой RESP-клиент (resp_client.py): отдельное соединение
+на проверку, ping, aclose() в finally — пакет ``redis`` не нужен.
 """
 
 import logging
@@ -23,6 +26,7 @@ from fastapi import APIRouter
 
 from .backends import redis_required_by_backends
 from .config import get_settings
+from .resp_client import RespClient
 
 logger = logging.getLogger(__name__)
 
@@ -74,10 +78,8 @@ def get_health_router(
             # Guard: в нормальном потоке сюда не попадаем (fail fast на старте),
             # но /ready не должен падать из-за кривого мока настроек.
             return
-        # Ленивый импорт: redis нужен только если backend=redis.
-        import redis.asyncio as redis
-
-        client = redis.from_url(settings.redis_url)
+        # Свой RESP-клиент: отдельное соединение на пробу, закрываем в finally.
+        client = RespClient.from_url(settings.redis_url)
         try:
             await client.ping()
         finally:
