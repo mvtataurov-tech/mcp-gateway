@@ -47,36 +47,53 @@ class CircuitBreaker:
         self._state = "closed"
         self._failures = 0
         self._opened_at = 0.0
+        # FIX: race condition — проверка состояния и переходы open → half_open /
+        # half_open → open теперь атомарны под asyncio.Lock; в half_open
+        # пропускается ровно один probe (_probe_in_flight), остальные запросы
+        # получают CircuitOpenError вместо лавины параллельных проб на упавший
+        # downstream.
+        self._lock = asyncio.Lock()
+        self._probe_in_flight = False
 
     @property
     def state(self) -> str:
         return self._state
 
     async def call(self, fn: Callable[[], Awaitable[T]]) -> T:
-        now = time.monotonic()
-        if self._state == "open":
-            elapsed = now - self._opened_at
-            if elapsed < self._recovery_timeout:
-                raise CircuitOpenError(self.name, self._recovery_timeout - elapsed)
-            self._state = "half_open"
-            logger.info("Circuit breaker '%s': half_open probe", self.name)
+        async with self._lock:  # FIX: атомарная проверка состояния + переход
+            now = time.monotonic()
+            if self._state == "open":
+                elapsed = now - self._opened_at
+                if elapsed < self._recovery_timeout:
+                    raise CircuitOpenError(self.name, self._recovery_timeout - elapsed)
+                self._state = "half_open"
+                logger.info("Circuit breaker '%s': half_open probe", self.name)
+            if self._state == "half_open":
+                # FIX: в half_open разрешён ровно один одновременный probe.
+                if self._probe_in_flight:
+                    raise CircuitOpenError(self.name, self._recovery_timeout)
+                self._probe_in_flight = True
 
         try:
             result = await fn()
         except Exception:
-            self._failures += 1
-            if self._state == "half_open" or self._failures >= self._failure_threshold:
-                self._state = "open"
-                self._opened_at = time.monotonic()
-                logger.warning(
-                    "Circuit breaker '%s' → open (failures=%d)", self.name, self._failures
-                )
+            async with self._lock:  # FIX: учёт ошибки тоже атомарен
+                self._probe_in_flight = False
+                self._failures += 1
+                if self._state == "half_open" or self._failures >= self._failure_threshold:
+                    self._state = "open"
+                    self._opened_at = time.monotonic()
+                    logger.warning(
+                        "Circuit breaker '%s' → open (failures=%d)", self.name, self._failures
+                    )
             raise
         else:
-            if self._state != "closed":
-                logger.info("Circuit breaker '%s' → closed", self.name)
-            self._state = "closed"
-            self._failures = 0
+            async with self._lock:  # FIX: сброс состояния тоже атомарен
+                self._probe_in_flight = False
+                if self._state != "closed":
+                    logger.info("Circuit breaker '%s' → closed", self.name)
+                self._state = "closed"
+                self._failures = 0
             return result
 
     def _on_failure(self) -> None:  # pragma: no cover — запасной хук для тестов
@@ -99,6 +116,9 @@ async def retry_async(
     Повторяются только ошибки из ``retry_on`` (по умолчанию — транспортные
     httpx); прикладные 4xx/5xx и TokenExchangeError всплывают сразу.
     """
+    # FIX: attempts < 0 → range(attempts + 1) пуст, fn не вызывался и падало
+    # на assert last; нормализуем до 0 (минимум один вызов fn без повторов).
+    attempts = max(0, attempts)
     last: BaseException | None = None
     for attempt in range(attempts + 1):
         try:

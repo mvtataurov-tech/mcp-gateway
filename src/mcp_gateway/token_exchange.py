@@ -40,7 +40,9 @@ logger = logging.getLogger(__name__)
 GRANT_TYPE_TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 SUBJECT_TOKEN_TYPE_ACCESS = "urn:ietf:params:oauth:token-type:access_token"
 REQUESTED_TOKEN_TYPE_ACCESS = "urn:ietf:params:oauth:token-type:access_token"
-# Пол обменных токенов в кэше: даже если IdP врёт про expires_in — не кладём надолго.
+# Legacy-константа (пол обменных токенов в кэше): раньше использовалась как
+# нижняя граница TTL; после FIX расчёта TTL не участвует — оставлена для
+# совместимости внешних импортов/тестов.
 _MIN_TTL_SECONDS = 30
 
 # Подсказки для LLM по кодам ошибок IdP (RFC 8693 §2.5): без токенов и stacktrace.
@@ -134,7 +136,7 @@ def _cache_key(
 
 
 def _redact(body: str, limit: int = 200) -> str:
-    """Тело ошибки IdP — обрезаем; токенов в error-ответах не бывает."""
+    """Строковое поле ошибки IdP — обрезаем до безопасной длины."""
     return (body or "").strip()[:limit]
 
 
@@ -233,23 +235,37 @@ def make_client_authenticator(
 def _exchange_error(response: httpx.Response) -> TokenExchangeError:
     """Ошибка IdP → понятный текст для LLM + retryable-класс по статусу.
 
-    Токенов в error-ответах OAuth не бывает; тело обрезаем на всякий случай.
+    FIX (безопасность): сырое тело ответа больше не добавляется в сообщение —
+    ``_redact(response.text)`` рисковал утечкой stack trace или случайных
+    токенов при сломанном IdP. В текст попадают только поля error и
+    error_description из JSON; если JSON не парсится — общее сообщение
+    со статус-кодом.
     """
     code: str | None = None
+    detail: str | None = None
     try:
         payload: Any = response.json()
-        if isinstance(payload, dict) and payload.get("error"):
-            code = str(payload["error"])
     except ValueError:
-        pass
+        payload = None
+    if isinstance(payload, dict):
+        raw_code = payload.get("error")
+        if raw_code:
+            code = _redact(str(raw_code))
+        raw_description = payload.get("error_description")
+        if raw_description:
+            detail = _redact(str(raw_description))
+
     hint = _ERROR_HINTS.get(code or "", "см. error_description IdP ниже")
     message = (
         f"Token exchange отклонён (HTTP {response.status_code}, "
         f"error={code or 'unknown'}): {hint}"
     )
-    detail = _redact(response.text)
     if detail:
-        message = f"{message}. Ответ IdP: {detail}"
+        message = f"{message}. {detail}"
+    elif code is None:
+        # FIX: JSON не распарсился — не светим сырое тело ответа, только статус.
+        message = f"IdP вернул некорректный ответ (HTTP {response.status_code})"
+
     if response.status_code >= 500:
         return RetryableTokenExchangeError(message, status_code=response.status_code)
     return TokenExchangeError(message, status_code=response.status_code)
@@ -341,7 +357,11 @@ class TokenExchangeClient:
 
         token = ServiceToken(access_token=access_token, expires_at=time.time() + expires_in)
         if self._cache is not None:
-            ttl = max(_MIN_TTL_SECONDS, expires_in - self._leeway)
+            # FIX: TTL-баг — если expires_in (напр. 10s) <= leeway (30s), старый
+            # max(_MIN_TTL_SECONDS, ...) кэшировал уже истёкший токен на 30s.
+            # Теперь TTL = expires_in - leeway с нижним порогом в 1 секунду:
+            # почти истёкшие токены живут в кэше минимум и максимум 1 секунду.
+            ttl = max(1, int(expires_in - self._leeway))
             if self._max_cache_ttl is not None:
                 ttl = min(ttl, self._max_cache_ttl)
             await self._cache.set(

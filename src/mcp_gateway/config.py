@@ -26,6 +26,10 @@ from typing import Literal
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# FIX: whitelist асимметричных алгоритмов JWT для валидатора jwt_algorithm —
+# явный запрет "none" и симметричных HS* (защита от Algorithm Confusion).
+_ALLOWED_JWT_ALGORITHMS = frozenset({"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"})
+
 
 class Settings(BaseSettings):
     # SettingsConfigDict вместо class-based Config (deprecated в pydantic v2).
@@ -62,6 +66,10 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "RS256"
     jwks_cache_ttl: int = 300                # секунд
     jwt_leeway: int = 30                     # допуск clock skew, секунд
+    # FIX: явное подтверждение dev-mode. auth_enabled=true без JWKS-URL раньше
+    # тихо отключало Bearer-защиту (только warning в лог); теперь требует
+    # явного MCP_DEV_MODE=true — иначе fail fast на старте (_validate_auth_jwks).
+    dev_mode: bool = False
 
     # Scopes, обязательные для вызова tools (MCP_REQUIRED_SCOPES="a,b").
     # Пустой список = не проверять (полагается только на транспортный auth).
@@ -130,7 +138,7 @@ class Settings(BaseSettings):
     @field_validator("required_scopes", mode="before")
     @classmethod
     def _split_required_scopes(cls, value: object) -> object:
-        """``MCP_REQUIRED_SCOPES=\"a,b"`` → ``["a", "b"]``.
+        """``MCP_REQUIRED_SCOPES=\"a,b\"`` → ``["a", "b"]``.
 
         Env — всегда строка; pydantic-settings пытается распарсить complex-поле
         как JSON и при неудаче отдаёт сырую строку сюда.
@@ -138,6 +146,24 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
+
+    @field_validator("jwt_algorithm")
+    @classmethod
+    def _validate_jwt_algorithm(cls, value: str) -> str:
+        """FIX: жёсткий whitelist асимметричных алгоритмов (RS*/ES*).
+
+        Запрет ``none`` и симметричных HS* предотвращает Algorithm Confusion:
+        злоумышленник не может подписать токен HMAC-секретом, совпадающим с
+        публичным значением из JWKS. Нормализуем регистр/пробелы.
+        """
+        normalized = (value or "").strip().upper()
+        if normalized not in _ALLOWED_JWT_ALGORITHMS:
+            raise ValueError(
+                f"MCP_JWT_ALGORITHM={value!r} недопустим: разрешены только "
+                f"асимметричные алгоритмы {sorted(_ALLOWED_JWT_ALGORITHMS)} "
+                "(запрет 'none' и HS* — защита от Algorithm Confusion)"
+            )
+        return normalized
 
     @model_validator(mode="after")
     def _validate_redis_dependency(self) -> "Settings":
@@ -161,6 +187,22 @@ class Settings(BaseSettings):
                 "Задайте REDIS_URL (или MCP_REDIS_URL) или переключите backend "
                 "на memory/local — silent fallback не делается (меняется "
                 "семантика лимита/кэша)."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_auth_jwks(self) -> "Settings":
+        """FIX: auth_enabled=true без JWKS-URL раньше тихо отключал Bearer.
+
+        build_auth_provider() возвращал None с warning'ом в лог — сервер
+        стартовал без защиты. Теперь это допустимо только при явном
+        MCP_DEV_MODE=true; иначе fail fast на этапе инициализации настроек.
+        """
+        if self.auth_enabled and not self.oidc_jwks_url and not self.dev_mode:
+            raise ValueError(
+                "MCP_AUTH_ENABLED=true, но MCP_OIDC_JWKS_URL не задан — "
+                "Bearer-защита отключится молча (dev-mode). Задайте JWKS-URL "
+                "или явно подтвердите dev-mode через MCP_DEV_MODE=true."
             )
         return self
 

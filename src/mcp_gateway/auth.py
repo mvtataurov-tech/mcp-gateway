@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 
 JwksFetcher = Callable[[], Awaitable[dict[str, Any]]]
 
+# FIX: короткий backoff при сбое fetch'а JWKS (защита от JWKS storm): пока IdP
+# недоступен, кэш не дёргает его на каждом входящем запросе.
+_JWKS_ERROR_BACKOFF_SECONDS = 10.0
+
 
 def _default_jwks_fetcher(jwks_url: str) -> JwksFetcher:
     """Fetcher по умолчанию: GET JWKS-документа IdP свежим AsyncClient."""
@@ -56,12 +60,25 @@ class JwksCache:
     async def keys(self) -> list[dict[str, Any]]:
         now = time.monotonic()
         if self._keys is None or now >= self._expires_at:
-            data = await self._fetcher()
-            raw = data.get("keys") if isinstance(data, dict) else None
-            self._keys = [key for key in (raw or []) if isinstance(key, dict)]
-            self._expires_at = now + self._ttl
-            logger.debug("JWKS обновлён: %d ключей", len(self._keys))
-        return self._keys
+            try:
+                data = await self._fetcher()
+            except Exception as exc:  # noqa: BLE001 — любой сбой fetch'а → backoff
+                # FIX: JWKS storm — при ошибке _fetcher (таймаут IdP) _expires_at
+                # не обновлялся, и каждый новый вызов keys() лавинообразно шёл
+                # в IdP. Короткий backoff снижает нагрузку до восстановления;
+                # ранее закэшированные ключи продолжают обслуживать запросы.
+                logger.warning(
+                    "JWKS fetch failed (%s); повтор не раньше чем через %.0fs",
+                    exc,
+                    _JWKS_ERROR_BACKOFF_SECONDS,
+                )
+                self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
+            else:
+                raw = data.get("keys") if isinstance(data, dict) else None
+                self._keys = [key for key in (raw or []) if isinstance(key, dict)]
+                self._expires_at = now + self._ttl
+                logger.debug("JWKS обновлён: %d ключей", len(self._keys))
+        return self._keys or []
 
 
 def _extract_scopes(claims: dict[str, Any]) -> list[str]:
@@ -172,8 +189,11 @@ def build_auth_provider(settings: Settings) -> AuthProvider | None:
         logger.info("Auth выключен (MCP_AUTH_ENABLED=false) — dev-mode")
         return None
     if not settings.oidc_jwks_url:
+        # FIX: без JWKS-URL auth_enabled=true теперь проходит валидатор Settings
+        # только при явном MCP_DEV_MODE=true — деградация осознанная, не тихая.
         logger.warning(
-            "MCP_OIDC_JWKS_URL не задан — MCP-сервер стартует без Bearer-защиты (dev-mode)"
+            "MCP_OIDC_JWKS_URL не задан (dev_mode=True) — MCP-сервер стартует "
+            "без Bearer-защиты"
         )
         return None
     return GatewayAuthProvider(

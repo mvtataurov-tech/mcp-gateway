@@ -184,7 +184,10 @@ class LocalTokenBucketRateLimiter:
     """
 
     def __init__(self, max_keys: int = 10_000) -> None:
-        self._buckets: dict[str, list[float]] = {}
+        # FIX: dict → OrderedDict — порядок вставки = LRU-порядок активности;
+        # это даёт O(1)-вытеснение вместо O(N) min(...) на каждый вызов allow()
+        # при 10k+ ключей (та же схема, что в MemoryTTLCache).
+        self._buckets: OrderedDict[str, list[float]] = OrderedDict()
         self._max_keys = max(1, max_keys)
         self._lock = asyncio.Lock()
 
@@ -200,6 +203,11 @@ class LocalTokenBucketRateLimiter:
             allowed = tokens >= 1.0
             if allowed:
                 tokens -= 1.0
+            # FIX: move_to_end при обновлении существующего ключа — активный
+            # клиент становится "свежим" в LRU-порядке (перезапись значения
+            # в OrderedDict позицию не меняет).
+            if key in self._buckets:
+                self._buckets.move_to_end(key)
             self._buckets[key] = [tokens, now]
             self._evict_if_needed()
         retry_after = 0.0 if allowed else (1.0 - tokens) / refill_per_sec
@@ -208,9 +216,10 @@ class LocalTokenBucketRateLimiter:
         )
 
     def _evict_if_needed(self) -> None:
+        # FIX: O(1) popitem(last=False) вместо O(N) min(...) — вытесняется
+        # наименее recently active ключ (LRU), сложность allow() → O(1).
         while len(self._buckets) > self._max_keys:
-            oldest = min(self._buckets, key=lambda k: self._buckets[k][1])
-            del self._buckets[oldest]
+            self._buckets.popitem(last=False)
 
 
 class RedisRateLimiter:
