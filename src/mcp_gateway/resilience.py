@@ -32,7 +32,13 @@ class CircuitOpenError(RuntimeError):
 
 
 class CircuitBreaker:
-    """Три состояния: closed → open (порог ошибок) → half_open (probe)."""
+    """Три состояния: closed → open (порог ошибок) → half_open (probe).
+
+    Thundering herd в half_open: переход open → half_open и захват probe-флага
+    атомарны под ``asyncio.Lock`` (по смыслу — CAS: состояние меняется вместе
+    с меткой «probe запущен»). Ровно один запрос проходит как probe; остальные
+    параллельные получают CircuitOpenError, пока probe не завершится.
+    """
 
     def __init__(
         self,
@@ -60,6 +66,7 @@ class CircuitBreaker:
         return self._state
 
     async def call(self, fn: Callable[[], Awaitable[T]]) -> T:
+        is_probe = False
         async with self._lock:  # FIX: атомарная проверка состояния + переход
             now = time.monotonic()
             if self._state == "open":
@@ -69,27 +76,44 @@ class CircuitBreaker:
                 self._state = "half_open"
                 logger.info("Circuit breaker '%s': half_open probe", self.name)
             if self._state == "half_open":
-                # FIX: в half_open разрешён ровно один одновременный probe.
+                # FIX: в half_open разрешён ровно один одновременный probe;
+                # остальные параллельные запросы получают CircuitOpenError,
+                # пока probe не даст ответ.
                 if self._probe_in_flight:
                     raise CircuitOpenError(self.name, self._recovery_timeout)
                 self._probe_in_flight = True
+                is_probe = True
 
         try:
             result = await fn()
-        except Exception:
-            async with self._lock:  # FIX: учёт ошибки тоже атомарен
-                self._probe_in_flight = False
-                self._failures += 1
-                if self._state == "half_open" or self._failures >= self._failure_threshold:
-                    self._state = "open"
-                    self._opened_at = time.monotonic()
-                    logger.warning(
-                        "Circuit breaker '%s' → open (failures=%d)", self.name, self._failures
-                    )
+        except BaseException as exc:
+            async with self._lock:  # FIX: учёт результата тоже атомарен
+                # FIX(thundering herd): флаг снимает ТОЛЬКО сам probe. Без этой
+                # проверки «поздний» запрос, зашедший в closed до перехода
+                # breaker'а в half_open, снял бы чужой probe-флаг — и следующие
+                # параллельные вызовы запустили бы лавину проб на упавший
+                # downstream.
+                if is_probe:
+                    self._probe_in_flight = False
+                # FIX(cancelled-probe): CancelledError — BaseException, не
+                # Exception: отмена probe-задачи (shutdown/timeout вызывающего)
+                # не является отказом downstream и не считается ошибкой. Флаг
+                # уже снят выше, поэтому breaker остаётся в half_open и
+                # следующий вызов снова станет probe'ом — флаг больше не
+                # зависает навсегда.
+                if isinstance(exc, Exception):
+                    self._failures += 1
+                    if self._state == "half_open" or self._failures >= self._failure_threshold:
+                        self._state = "open"
+                        self._opened_at = time.monotonic()
+                        logger.warning(
+                            "Circuit breaker '%s' → open (failures=%d)", self.name, self._failures
+                        )
             raise
         else:
             async with self._lock:  # FIX: сброс состояния тоже атомарен
-                self._probe_in_flight = False
+                if is_probe:
+                    self._probe_in_flight = False
                 if self._state != "closed":
                     logger.info("Circuit breaker '%s' → closed", self.name)
                 self._state = "closed"
