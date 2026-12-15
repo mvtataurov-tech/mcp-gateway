@@ -35,6 +35,13 @@ logger = logging.getLogger(__name__)
 _TOKEN_CACHE_PREFIX = "mcp-gw:tx:"
 _RATE_LIMIT_PREFIX = "mcp-gw:rl:"
 
+# FIX(sharded-lock): число shard-локов MemoryTTLCache. Степень двойки —
+# остаток от hash(key) % 2^k эквивалентен побитовому AND (дешевле %) и
+# равномернее распределяет ключи; 16 покрывают contention до сотен
+# конкурентных tool-вызовов на pod без памяти/сложности, ради которых
+# нужен 32+.
+_MEMORY_CACHE_LOCK_SHARDS = 16
+
 
 # --- TokenCache -------------------------------------------------------------------
 
@@ -71,17 +78,35 @@ class MemoryTTLCache:
     * Ограничен по размеру (token_cache_max_entries), при переполнении
       вытесняется LRU-запись;
     * TTL по monotonic-часам; просроченная запись удаляется на чтении;
-    * asyncio.Lock — безопасность при конкурентных tool-вызовах одного loop'а;
+    * Sharded asyncio.Lock'и (см. _MEMORY_CACHE_LOCK_SHARDS) — безопасность
+      при конкурентных tool-вызовах одного loop'а без глобального contention;
     * очищается при рестарте: это per-pod кэш, а не общее состояние.
     """
 
     def __init__(self, max_entries: int = 5000) -> None:
         self._max_entries = max(1, max_entries)
         self._data: OrderedDict[str, tuple[str, float]] = OrderedDict()
-        self._lock = asyncio.Lock()
+        # FIX(sharded-lock): один глобальный asyncio.Lock сериализовал ВСЕ
+        # операции кэша (get/set/delete по всем ключам) — точка contention на
+        # каждом tool-вызове при высокой конкурентности. Ширдим по хэшу ключа:
+        # операции с разными ключами не блокируют друг друга. Loop-safety:
+        # критические секции не содержат await кроме самого захвата лока, а
+        # мутации OrderedDict/loop'у не уступают — cross-key eviction (LRU
+        # popitem под чужим shard) остаётся структурно безопасным; гонка
+        # возможна только между корутинами на разных ключах и тривиальна по
+        # семантике (вытеснение LRU best-effort). hash(str) стабилен внутри
+        # процесса (randomization per-process, не per-call) — shard одного
+        # ключа детерминирован на всём жизненном цикле кэша.
+        self._locks: tuple[asyncio.Lock, ...] = tuple(
+            asyncio.Lock() for _ in range(_MEMORY_CACHE_LOCK_SHARDS)
+        )
+
+    def _lock_for(self, key: str) -> asyncio.Lock:
+        """Shard-лок по хэшу ключа (детерминирован внутри процесса)."""
+        return self._locks[hash(key) % len(self._locks)]
 
     async def get(self, key: str) -> str | None:
-        async with self._lock:
+        async with self._lock_for(key):
             entry = self._data.get(key)
             if entry is None:
                 return None
@@ -94,14 +119,14 @@ class MemoryTTLCache:
 
     async def set(self, key: str, value: str, ttl_seconds: int) -> None:
         ttl = max(1.0, float(ttl_seconds))
-        async with self._lock:
+        async with self._lock_for(key):
             self._data.pop(key, None)
             self._data[key] = (value, time.monotonic() + ttl)
             while len(self._data) > self._max_entries:
                 self._data.popitem(last=False)  # самая старая / LRU
 
     async def delete(self, key: str) -> None:
-        async with self._lock:
+        async with self._lock_for(key):
             self._data.pop(key, None)
 
     def __len__(self) -> int:
