@@ -23,6 +23,15 @@ tokenCache:
 rateLimit:
   rpm: 120
   window: 60
+  # Политика при сбое backend'а лимитера (N6): fail_closed (дефолт) | fail_open.
+  onError: fail_closed
+
+# Legacy single-spec: auth-пайплайн invoke_operation (N2). audience пуст →
+# при настроенном token exchange invoke_operation fail closed (не анонимный вызов).
+legacy:
+  audience: ""
+  scopesRead: read
+  scopesWrite: write
 
 # Redis — опциональный backend. Subchart НЕ обязателен: включите enabled=true
 # и укажите url (внешний инстанс или свой релиз) только когда какой-то

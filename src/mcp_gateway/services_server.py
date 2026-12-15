@@ -8,7 +8,7 @@
 """
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -59,8 +59,13 @@ def create_service_server(
     token_exchange: TokenExchangeClient | None = None,
     rate_limiter: Any | None = None,
     required_scopes: Sequence[str] = (),
+    cleanup: list[Callable[[], Awaitable[None]]] | None = None,
 ) -> FastMCP:
-    """FastMCP-сервер одного сервиса: from_openapi + per-service auth-hook."""
+    """FastMCP-сервер одного сервиса: from_openapi + per-service auth-hook.
+
+    FIX(N7): ``cleanup`` — стек очистки create_app; per-service клиент из
+    make_service_client регистрируется и закрывается при shutdown.
+    """
     breaker = CircuitBreaker(
         name=policy.name,
         failure_threshold=policy.cb_failure_threshold,
@@ -73,6 +78,9 @@ def create_service_server(
         breaker=breaker,
         required_scopes=required_scopes,
     )
+    # FIX(N7): per-service httpx-клиент — в cleanup-стек приложения.
+    if cleanup is not None:
+        cleanup.append(client.aclose)
     return FastMCP.from_openapi(
         openapi_spec=preprocess_spec(spec),
         client=client,
@@ -90,6 +98,7 @@ def mount_services(
     rate_limiter_factory: Callable[[ServicePolicy], Any] | None = None,
     specs: dict[str, dict[str, Any]] | None = None,
     required_scopes: Sequence[str] = (),
+    cleanup: list[Callable[[], Awaitable[None]]] | None = None,
 ) -> list[FastMCP]:
     """Строит per-service серверы и монтирует их в root по ``/<name>``.
 
@@ -97,6 +106,9 @@ def mount_services(
     ``rate_limiter_factory`` — per-service лимитер (лимит из политики,
     namespace = имя сервиса); без фабрики используется общий ``rate_limiter``.
     Возвращает список смонтированных серверов (для отладки/тестов).
+
+    FIX(N7): ``cleanup`` пробрасывается в create_service_server — все
+    per-service клиенты закрываются при shutdown приложения.
     """
     mounted: list[FastMCP] = []
     for policy in policies:
@@ -111,6 +123,7 @@ def mount_services(
             token_exchange=token_exchange,
             rate_limiter=limiter,
             required_scopes=required_scopes,
+            cleanup=cleanup,
         )
         # FIX: fastmcp 2.14+ сменил сигнатуру mount(prefix, server) на
         # mount(server, prefix=...) — старый порядок аргументов передавал

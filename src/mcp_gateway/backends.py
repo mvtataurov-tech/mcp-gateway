@@ -240,13 +240,15 @@ class RedisRateLimiter:
         window = max(1.0, float(window_seconds))
         window_id = int(time.time() // window)
         rl_key = f"{_RATE_LIMIT_PREFIX}{key}:{window_id}"
+        # FIX(N5): атомарное создание ключа с TTL — SET key 0 EX <window+1> NX,
+        # затем INCR. TTL гарантирован с момента создания: обрыв между созданием
+        # и INCR больше не оставляет «вечный» ключ без TTL (старый INCR→EXPIRE
+        # оставлял ключ без истечения, если EXPIRE не успел выполниться).
+        await self._client.set(rl_key, "0", ex=int(window) + 1, nx=True)
         count = int(await self._client.incr(rl_key))
-        if count == 1:
-            await self._client.expire(rl_key, int(window) + 1)
-        ttl_raw = await self._client.ttl(rl_key)
-        retry_after = (
-            float(ttl_raw) if isinstance(ttl_raw, (int, float)) and ttl_raw > 0 else window
-        )
+        # FIX(N5): раунд-трип TTL убран — retry_after считаем локально от границы
+        # окна (сколько секунд осталось до конца текущего fixed-window).
+        retry_after = window - (time.time() % window)
         allowed = count <= limit
         return RateLimitDecision(
             allowed=allowed,
@@ -307,3 +309,22 @@ def describe_backends(settings: Settings) -> str:
         f"circuit_breaker={settings.circuit_breaker_backend} "
         f"redis={'set' if settings.redis_url else 'unset'}"
     )
+
+
+def warn_if_redis_insecure(settings: Settings) -> None:
+    """FIX(N14): warning при старте, если backend=redis и URL без TLS.
+
+    Обменные токены лежат в Redis plaintext, поэтому требуются ACL/TLS
+    (``rediss://``) и сетевая изоляция — см. docs/state-backends.md. Это
+    предупреждение, а не fail fast: TLS может терминироваться вне URL
+    (sidecar/stunnel), решение остаётся за оператором.
+    """
+    if not redis_required_by_backends(settings):
+        return
+    url = settings.redis_url or ""
+    if url and not url.lower().startswith("rediss://"):
+        logger.warning(
+            "Redis backend включён, но MCP_REDIS_URL без TLS (не rediss://): "
+            "обменные токены хранятся plaintext. Используйте rediss:// + ACL "
+            "и сетевую изоляцию (docs/state-backends.md)."
+        )

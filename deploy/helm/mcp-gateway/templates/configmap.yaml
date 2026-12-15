@@ -30,6 +30,14 @@ data:
   MCP_CIRCUIT_BREAKER_BACKEND: {{ .Values.backends.circuitBreaker | quote }}
   MCP_RATE_LIMIT_RPM: {{ .Values.rateLimit.rpm | quote }}
   MCP_RATE_LIMIT_WINDOW: {{ .Values.rateLimit.window | quote }}
+  MCP_RATE_LIMIT_ON_ERROR: {{ .Values.rateLimit.onError | quote }}
+
+  # --- Legacy single-spec: auth-пайплайн invoke_operation (N2) ---
+  {{- if not (empty .Values.legacy.audience) }}
+  MCP_LEGACY_AUDIENCE: {{ .Values.legacy.audience | quote }}
+  {{- end }}
+  MCP_LEGACY_SCOPES_READ: {{ .Values.legacy.scopesRead | quote }}
+  MCP_LEGACY_SCOPES_WRITE: {{ .Values.legacy.scopesWrite | quote }}
   {{- if or .Values.redis.enabled (not (empty .Values.redis.url)) }}
   # Задаётся только при redis.enabled=true или явном url — в Redis-free
   # baseline этой переменной нет, и /ready её не требует.

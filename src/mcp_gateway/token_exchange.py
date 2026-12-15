@@ -34,8 +34,14 @@ from typing import Any, Protocol
 import httpx
 
 from .backends import MemoryTTLCache, RedisTokenCache, TokenCache
+from .metrics import MetricsRegistry
+from .resp_client import RespError
 
 logger = logging.getLogger(__name__)
+
+# FIX(N6): кэш — оптимизация, не security boundary. Сбой кэша (Redis лёг) не
+# должен валить gateway: логируем + метрика и идём прямым exchange.
+_CACHE_ERRORS = (ConnectionError, RespError, TimeoutError, OSError)
 
 GRANT_TYPE_TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 SUBJECT_TOKEN_TYPE_ACCESS = "urn:ietf:params:oauth:token-type:access_token"
@@ -263,7 +269,9 @@ def _exchange_error(response: httpx.Response) -> TokenExchangeError:
         # FIX: JSON не распарсился — не светим сырое тело ответа, только статус.
         message = f"IdP вернул некорректный ответ (HTTP {response.status_code})"
 
-    if response.status_code >= 500:
+    # FIX(N15): 429 (throttling IdP) тоже retryable — обмен можно безопасно
+    # повторить после паузы, как и 5xx (грант идемпотентен).
+    if response.status_code >= 500 or response.status_code == 429:
         return RetryableTokenExchangeError(message, status_code=response.status_code)
     return TokenExchangeError(message, status_code=response.status_code)
 
@@ -288,6 +296,7 @@ class TokenExchangeClient:
         leeway: int = 30,
         client_auth: ClientAuthenticator | None = None,
         max_cache_ttl: int | None = None,
+        metrics: MetricsRegistry | None = None,
     ) -> None:
         self._token_url = token_url
         self._client_id = client_id
@@ -298,6 +307,8 @@ class TokenExchangeClient:
         self._leeway = leeway
         self._client_auth = client_auth or BasicClientAuth(client_id, client_secret)
         self._max_cache_ttl = max_cache_ttl
+        # FIX(N6): метрика сбоев кэша (деградация видна в /metrics).
+        self._metrics = metrics
 
     @property
     def cache(self) -> TokenCache | None:
@@ -315,7 +326,13 @@ class TokenExchangeClient:
         key = _cache_key(subject_token, audience, tuple(scopes), tenant=tenant)
 
         if self._cache is not None:
-            cached = await self._cache.get(key)
+            # FIX(N6): сбой кэша (Redis недоступен) не валит обмен — warning +
+            # метрика и продолжение через прямой exchange (кэш — оптимизация).
+            try:
+                cached = await self._cache.get(key)
+            except _CACHE_ERRORS as exc:
+                self._observe_cache_error("get", key, exc)
+                cached = None
             if cached is not None:
                 try:
                     data: dict[str, Any] = json.loads(cached)
@@ -346,11 +363,25 @@ class TokenExchangeClient:
         if response.status_code >= 400:
             raise _exchange_error(response)
 
-        payload: dict[str, Any] = response.json()
+        # FIX(N16): не-dict payload / нечисловой expires_in / не-JSON — понятная
+        # ошибка без сырого тела ответа (защита от утечки и от TypeError/int()).
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            raise TokenExchangeError("IdP вернул некорректный ответ") from None
+        if not isinstance(payload, dict):
+            raise TokenExchangeError("IdP вернул некорректный ответ")
         access_token = str(payload.get("access_token") or "")
         if not access_token:
             raise TokenExchangeError("IdP вернул ответ без access_token")
-        expires_in = int(payload.get("expires_in") or 300)
+        expires_raw = payload.get("expires_in")
+        if expires_raw is None:
+            expires_in = 300
+        else:
+            try:
+                expires_in = int(expires_raw)
+            except (TypeError, ValueError):
+                raise TokenExchangeError("IdP вернул некорректный ответ") from None
 
         token = ServiceToken(access_token=access_token, expires_at=time.time() + expires_in)
         if self._cache is not None:
@@ -361,11 +392,15 @@ class TokenExchangeClient:
             ttl = max(1, int(expires_in - self._leeway))
             if self._max_cache_ttl is not None:
                 ttl = min(ttl, self._max_cache_ttl)
-            await self._cache.set(
-                key,
-                json.dumps({"access_token": access_token, "expires_at": token.expires_at}),
-                ttl_seconds=ttl,
-            )
+            # FIX(N6): сбой записи в кэш не валит обмен — токен уже получен.
+            try:
+                await self._cache.set(
+                    key,
+                    json.dumps({"access_token": access_token, "expires_at": token.expires_at}),
+                    ttl_seconds=ttl,
+                )
+            except _CACHE_ERRORS as exc:
+                self._observe_cache_error("set", key, exc)
         logger.info(
             "token exchange ok: audience=%s scopes=%s key=%s…",
             audience,
@@ -373,6 +408,17 @@ class TokenExchangeClient:
             key[:12],
         )
         return token
+
+    def _observe_cache_error(self, op: str, key: str, exc: Exception) -> None:
+        """FIX(N6): явная деградация кэша — warning + counter, без сырого токена."""
+        logger.warning(
+            "Token cache %s недоступен (%s); иду прямым exchange: key=%s…",
+            op,
+            exc,
+            key[:12],
+        )
+        if self._metrics is not None:
+            self._metrics.incr("token_cache_errors_total", op=op)
 
     async def aclose(self) -> None:
         if self._owns_client:

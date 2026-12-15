@@ -46,6 +46,11 @@ logger = logging.getLogger(__name__)
 _CRLF = b"\r\n"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 
+# FIX(N5): повтор после обрыва допустим только для идемпотентных чтений.
+# Записи (INCR/SET/DEL/EXPIRE), ушедшие в сокет, не повторяются — команда могла
+# уже исполниться сервером, слепой повтор исказил бы счётчик/значение.
+_IDEMPOTENT_READ_COMMANDS = frozenset({"GET", "TTL", "PING"})
+
 
 class RespError(Exception):
     """Ошибка сервера (ответ ``-error``). Текст — сообщение Redis, без токенов."""
@@ -68,6 +73,9 @@ class RedisEndpoint:
     db: int
     password: str | None
     tls: bool
+    # FIX(N11): username для Redis ACL (AUTH username password). None — legacy
+    # одноаргументный AUTH password. Credentials в логи не попадают.
+    username: str | None = None
 
     @classmethod
     def from_url(cls, url: str) -> "RedisEndpoint":
@@ -99,6 +107,7 @@ class RedisEndpoint:
             db=db,
             password=parsed.password,
             tls=tls,
+            username=parsed.username,
         )
 
 
@@ -217,7 +226,12 @@ class RespClient:
         try:
             if endpoint.password is not None:
                 # Аргументы AUTH в лог не попадают — только имя команды.
-                await self._roundtrip("AUTH", ("AUTH", endpoint.password))
+                # FIX(N11): Redis ACL — двухаргументный AUTH username password,
+                # иначе legacy одноаргументный AUTH password.
+                if endpoint.username:
+                    await self._roundtrip("AUTH", ("AUTH", endpoint.username, endpoint.password))
+                else:
+                    await self._roundtrip("AUTH", ("AUTH", endpoint.password))
             if endpoint.db != 0:
                 await self._roundtrip("SELECT", ("SELECT", endpoint.db))
         except BaseException:
@@ -235,35 +249,50 @@ class RespClient:
     async def _execute(self, name: str, *args: object) -> Any:
         """Команда под локом; reconnect (одна попытка) при обрыве соединения.
 
+        FIX(N5): повтор после обрыва допустим только для идемпотентных чтений
+        (GET/TTL/PING) либо если ошибка произошла ДО отправки команды (сбой
+        connect). Для записей (INCR/SET/DEL/EXPIRE), ушедших в сокет, бросаем
+        ConnectionError без повтора — команда могла уже исполниться сервером.
+
         Логируется только имя команды и ключ (args[0]) — значения bulk-стрингов
         и аргументы AUTH не логируются никогда.
         """
         logger.debug("RESP %s key=%s", name, args[0] if args else "-")
+        idempotent_read = name in _IDEMPOTENT_READ_COMMANDS
         async with self._lock:
             for attempt in (1, 2):
+                # FIX(N5): «ушедшей в сокет» команда считается только после
+                # успешных write+drain (перед чтением ответа). Сбой connect/write/
+                # drain означает, что команда не доставлена целиком → повтор
+                # допустим и для записи (обрыв idle-соединения переподключается).
+                awaiting_reply = False
                 try:
                     async with asyncio.timeout(self._timeout):
                         if not self._is_open():
                             await self._connect()
-                        try:
-                            # FIX: имя команды не попадало в RESP-массив —
-                            # сервер получал PING как *0, а GET как массив из
-                            # одного ключа ("ERR unknown command"/обрыв).
-                            # _roundtrip ждёт полный список аргументов с именем
-                            # (так же формируются AUTH/SELECT в _connect).
-                            return await self._roundtrip(name, (name, *args))
-                        except (OSError, EOFError) as exc:
-                            await self._drop()
-                            if attempt == 2:
-                                raise ConnectionError(
-                                    f"RESP {name}: соединение потеряно дважды"
-                                ) from exc
-                            logger.debug("RESP %s: переподключение после обрыва", name)
+                        reader, writer = self._reader, self._writer
+                        assert reader is not None and writer is not None  # инвариант
+                        # FIX: имя команды — первый элемент RESP-массива
+                        # (так же формируются AUTH/SELECT в _connect).
+                        writer.write(encode_command(name, *args))
+                        await writer.drain()
+                        awaiting_reply = True
+                        return await reader.read_reply()
                 except TimeoutError:
                     # Таймаут connect/I/O — сбрасываем соединение и пробрасываем
                     # без повтора: команда могла уже исполниться на сервере.
                     await self._drop()
                     raise
+                except (OSError, EOFError) as exc:
+                    await self._drop()
+                    # FIX(N5): повторяем только идемпотентное чтение или если
+                    # команда ещё не ушла в сокет (сбой connect/write/drain).
+                    # Запись, по которой ждали ответ (команда могла исполниться),
+                    # не повторяем — иначе INCR удвоил бы счётчик окна.
+                    if attempt == 1 and (idempotent_read or not awaiting_reply):
+                        logger.debug("RESP %s: переподключение после обрыва", name)
+                        continue
+                    raise ConnectionError(f"RESP {name}: соединение потеряно") from exc
         raise AssertionError("недостижимо: цикл всегда возвращает или бросает")
 
     # --- Публичные методы (ровно набор gateway'а) -----------------------------------
@@ -273,13 +302,21 @@ class RespClient:
         reply = await self._execute("GET", key)
         return reply if isinstance(reply, bytes) else None
 
-    async def set(self, key: str, value: str, ex: int | None = None) -> bool:
-        """SET key value [EX seconds] → True (+OK)."""
+    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
+        """SET key value [EX seconds] [NX] → True (+OK), False если NX не сработал.
+
+        FIX(N5): опциональный ``nx=True`` (SET … NX) — атомарное создание ключа
+        только если его ещё нет; используется лимитером для гарантии TTL с
+        момента создания. Без NX поведение прежнее (возврат True на +OK).
+        """
         args: list[object] = [key, value]
         if ex is not None:
             args.extend(("EX", max(1, int(ex))))
-        await self._execute("SET", *args)
-        return True
+        if nx:
+            args.append("NX")
+        reply = await self._execute("SET", *args)
+        # SET без NX → +OK; SET NX при существующем ключе → nil (None).
+        return reply is not None
 
     async def delete(self, key: str) -> int:
         """DEL → число удалённых ключей."""

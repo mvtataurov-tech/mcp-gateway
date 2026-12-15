@@ -1,12 +1,20 @@
 # mcp-gateway — Отчёт недели 2: OAuth 2.1 + реальные микросервисы
 
+> **Актуализировано по текущему состоянию кода (итерация 6).** Отчёт сохраняет
+> историю итераций 1–5 и дополнен разделом про hardening-проход, миграцию
+> fastmcp 2.14+/pyjwt 2.15 и аудит N1–N20. Текущее состояние: fastmcp 2.14.7,
+> `bash scripts/test.sh` зелёный (**226 passed, 3 skipped**), пакет `redis`
+> убран из прямых runtime-зависимостей (свой RESP2-клиент). Закрытые пункты
+> техдолга и открытых вопросов помечены ✅.
+
 ## Шаг 0. Версия и API FastMCP
 
 ### Определённая версия
 
 - `pyproject.toml`: пин `fastmcp>=2.12,<3` (+ `mcp>=1.0,<2` — в mcp 2.x
   `FastMCP` переименован в `MCPServer`, миграция отложена).
-- В lock-файле разрешена **fastmcp 2.14.x**.
+- В lock-файле разрешена **fastmcp 2.14.x**; фактически используется
+  **fastmcp 2.14.7 + pyjwt 2.15.1** (миграция выполнена, см. итерацию 6).
 
 ### Подтверждённые сигнатуры (используются в коде)
 
@@ -16,9 +24,9 @@
 | `RouteMap(pattern=/methods=/tags=, mcp_type=MCPType.EXCLUDE/TOOL)` | server.py недели 1 | `route_maps.BASE_ROUTE_MAPS` + `build_service_route_maps(policy)` |
 | `create_streamable_http_app(server=, streamable_http_path=, stateless_http=True)` | server.py недели 1 | транспорт /mcp |
 | `FastMCP(name, auth=AuthProvider)` | публичный API fastmcp 2.x | защита resource server'а |
-| `fastmcp.server.auth.AuthProvider` (`verify_token -> VerifiedToken \| None`, `handle_auth_error`) + `VerifiedToken(token=, claims=, client_id=, scopes=)` | публичный API 2.x | база для `GatewayAuthProvider`; 401/403 через handle_auth_error |
+| `fastmcp.server.auth.AuthProvider` (`verify_token -> AccessToken \| None`, `handle_auth_error`) + `AccessToken(token=, claims=, client_id=, scopes=)` | публичный API 2.14+ | база для `GatewayAuthProvider`; 401/403 через handle_auth_error. **В 2.14+ `VerifiedToken` переименован в `AccessToken`** |
 | `fastmcp.server.dependencies.get_access_token()` → contextvar | публичный API 2.x | auth-hook в downstream.py, executor.py, whoami |
-| `FastMCP.mount(prefix, server)` | публичный API 2.x | композиция per-service серверов |
+| `FastMCP.mount(server, prefix=...)` | публичный API 2.14+ | композиция per-service серверов. **В 2.14+ порядок аргументов сменился с `mount(prefix, server)`** |
 | `mcp.tool(name=, description=)(fn)` | meta_tools/curated_tools (CI) | регистрация tools со строгими pydantic-схемами из сигнатур |
 
 ## Что переиспользовано из FastMCP (не писали с нуля)
@@ -28,7 +36,7 @@
 - route maps (`RouteMap`/`MCPType`);
 - JWT/Bearer-валидация на транспортном уровне: `FastMCP(auth=...)` отдаёт
   401 и кладёт claims в contextvar — свой ASGI middleware не писали;
-- композиция серверов: `mount(prefix, sub_server)`.
+- композиция серверов: `mount(sub_server, prefix=...)` (сигнатура 2.14+).
 
 ## Архитектура
 
@@ -37,7 +45,7 @@
         │  POST /mcp (streamable http, stateless)
         ▼
 ┌─ FastAPI ────────────────────────────────────────────────┐
-│  /health  /ready (spec+redis+jwks, кэш TTL)  /metrics    │
+│  /health  /ready (503 при not_ready)  /metrics           │
 │  mount("/", create_streamable_http_app(root))            │
 │                                                          │
 │  root = FastMCP("mcp-gateway", auth=GatewayAuthProvider) │
@@ -46,8 +54,8 @@
 │    ├─ curated billing: find_customer_by_identifier,      │
 │    │   get_customer_recent_payments, get_order_status,   │
 │    │   search_invoices  (→ DownstreamExecutor)           │
-│    ├─ mount("/billing", billing-svc)                     │
-│    └─ mount("/crm",     crm-svc)                         │
+│    ├─ mount: billing-svc @ /billing                      │
+│    └─ mount: crm-svc     @ /crm                          │
 └──────────────────────────────────────────────────────────┘
          │ tool call → contextvar (get_access_token)
          ▼
@@ -63,6 +71,13 @@
     5. Authorization: Bearer <service-token> + скрытые
        X-Tenant-ID / X-API-Version / X-Request-ID
 ```
+
+> **Актуально (N2):** `invoke_operation` больше не получает «голый» httpx-клиент —
+> при настроенном token exchange legacy-спека оборачивается в `ServicePolicy`
+> (`name="legacy"`, `base_url` из `servers[0]`) и клиент строится через
+> `make_service_client`, т.е. meta-tools идут через тот же пайплайн
+> scopes → rate limit → exchange → breaker. Без `MCP_LEGACY_AUDIENCE` при
+> настроенном exchange — fail closed (actionable error-dict), не анонимный вызов.
 
 ## Итерация 2 (шаги 1–4): закрытые пробелы
 
@@ -105,7 +120,7 @@
 - Шейпинг: `shape_response` (limit/fields/max_chars → truncated/hint);
   проекция полей отсекает «внутренние» поля billing'а.
 - Ошибки: 400/401/403/**404**/422/5xx → actionable-dict (`format_http_error`,
-  новый分支 404); устойчивость — `rate_limited`/`insufficient_scopes`/
+  новая ветка 404); устойчивость — `rate_limited`/`insufficient_scopes`/
   `circuit_open`/`request_failed` dict'ами с retry_after.
 
 ### Шаг 6 — метрики и устойчивость
@@ -115,17 +130,26 @@
   (count/sum/max), gauges (`circuit_breaker` per service). Ключи prometheus-
   style; `GET /metrics` → JSON-снимок.
 - Retry только для идемпотентных методов: GET/HEAD — один транспортный retry,
-  POST и остальные не повторяются никогда (атем в executor'ах обоих путей).
+  POST и остальные не повторяются никогда (в executor'ах обоих путей).
 - Timeout на каждый вызов — из политики сервиса; circuit breaker per-service
   (не глобальный); открытый breaker → dict с `retry_after_seconds`.
 
 ### Шаг 7 — /ready
 
-- Проверки: спека + Redis (если настроен) + **JWKS-probe** (если задан
-  `MCP_OIDC_JWKS_URL`); результаты кэшируются на `checks_cache_ttl=10s`,
-  чтобы K8s-пробы не долбили IdP/Redis.
+- Проверки: спека загружена **или сервисы реально смонтированы** + Redis
+  (если настроен) + **JWKS-probe** (если задан `MCP_OIDC_JWKS_URL`);
+  результаты кэшируются на `checks_cache_ttl=10s`, чтобы K8s-пробы не
+  долбили IdP/Redis.
+- **HTTP-статус (N1):** `ready` → 200, `not_ready` → **503** — K8s httpGet-проба
+  смотрит только на статус-код. Кэшируются и результат, и статус. `/health`
+  всегда 200 (liveness).
+- **Готовность по факту монтирования (N8):** `services_ready` считается по
+  числу смонтированных сервисов (`gateway_mounted_count`), а не по наличию
+  YAML-политик: все спеки битые и legacy-спеки нет → 503.
+- **Параллельные пробы (N17):** `asyncio.Lock` + double-check — одновременные
+  `/ready` не запускают проверки повторно.
 - Downstream живым вызовом НЕ пингуется: состояние сервисов видно через
-  gauge `circuit_breaker` в /metrics (кэшированный статус вместо探针).
+  gauge `circuit_breaker` в /metrics (кэшированный статус вместо живой пробы).
 
 ### Шаг 8 — тесты (матрица сценариев ТЗ)
 
@@ -197,24 +221,33 @@ gateway'а, чеклист добавления нового микросерв�
 
 ## Технический долг / риски
 
-1. **`from_openapi(..., auth=...)`** — kwarg форвардится в конструктор FastMCP;
-   фикс при несовместимости: root `FastMCP(auth=...)` + mount legacy-сервера.
+> Статусы актуализированы после hardening-прохода и аудита N1–N20 (итерация 6).
+> Закрытые пункты помечены ✅ и оставлены для истории.
+
+1. ✅ **`from_openapi(..., auth=...)`** — kwarg форвардится в конструктор FastMCP;
+   на fastmcp 2.14.7 работает (миграция выполнена, тесты зелёные). Запасной
+   вариант при несовместимости: root `FastMCP(auth=...)` + mount legacy-сервера.
 2. **Circuit breaker per-replica** — состояние не шарится через Redis
-   (порог эффективнно ×N). Вариант: счётчик неудач в Redis.
+   (порог эффективно ×N). Вариант: счётчик неудач в Redis.
 3. **Rate limit fixed-window** — всплеск до 2×limit на стыке окон.
 4. **Ошибки устойчивости** в hook-пути (`from_openapi` tools) всплывают как
-   ошибки инструмента fastmcp; в executor-пути уже dict'и. Кандидат на
+   ошибки инструмента fastmcp; в executor-пути уже dict'и (включая
+   `rate_limit_backend_unavailable` при fail_closed, N6). Кандидат на
    неделю 3: единый middleware/обёртка для обоих путей.
 5. **Имена смонтированных инструментов** зависят от версии fastmcp —
    фиксируется тестом композиции.
-6. **Redis-кэш обменных токенов хранит значения открытыми** (internal Redis +
-   ACL assumed). Вариант: envelope-шифрование ключом из KMS.
+6. **Redis-кэш обменных токенов хранит значения открытыми.** Частично закрыто
+   (N14): warning на старте при `backend=redis` без TLS + docs/state-backends.md
+   требует ACL/TLS (`rediss://`)/сетевую изоляцию. Plaintext остаётся;
+   envelope-шифрование ключом из KMS — по-прежнему кандидат.
 7. **`JWTVerifier` fastmcp не используется намеренно** — замена одним
    конструктором при желании команды.
 8. **Миграция mcp 1.x → 2.x** — отложена, пин в pyproject.
 9. **private_key_jwt/mTLS — заглушки**: интерфейс готов, реализация ждёт стенда.
-10. **REQUIRED_SCOPES проверяется на сервисных вызовах и executor'ах**;
-    meta-tools его не требуют — кандидат: единый tool-call middleware.
+10. ✅ **REQUIRED_SCOPES на meta-tools** — закрыто (N2): `invoke_operation`
+    при настроенном exchange идёт через `make_service_client` и проверяет
+    required_scopes/rate limit/exchange/breaker. Dev-mode (без exchange)
+    сохраняет задокументированный passthrough.
 11. **Метрики in-process**: /metrics отдаёт JSON-снимок одной реплики;
     для агрегации нужен Prometheus scrape (ключи уже prom-style) или Redis.
 12. **Курированные tools только для billing** — регистрация по имени политики
@@ -224,19 +257,20 @@ gateway'а, чеклист добавления нового микросерв�
 
 Пакет `redis>=5.2` убран из runtime-зависимостей: gateway ходит в Redis своим
 минимальным async RESP2-клиентом (`src/mcp_gateway/resp_client.py`, детали —
-docs/state-backends.md). Пункты 1–12 техдолга выше сценарием B **не изменились**;
-ниже — что добавилось/осталось открытым после PR #3.
+docs/state-backends.md). Сам сценарий B пункты 1–12 техдолга выше **не менял**
+(часть из них позже закрыта итерацией 6: ✅ #1, #6 частично, #10); ниже — что
+добавилось/осталось открытым после PR #3, с актуальными статусами.
 
-### Прогоны и артефакты (закрыть первыми)
+### Прогоны и артефакты
 
-1. **`uv.lock` не пересобран.** Ветка собиралась через GitHub API (без shell),
-   поэтому в lock-файле осталась старая запись `requires-dist: redis>=5.2.0`
-   у пакета mcp-gateway. Действие: `uv lock` (+ `uv sync`) и коммит lock'а —
-   иначе `uv sync --frozen` в CI продолжит тянуть пакет redis (работать будет,
-   но критерий «redis нет в зависимостях» в lock-артефакте не виден).
-2. **`make test` / `make lint` ещё не прогнаны локально** по той же причине
-   (нет shell в инструментарии сборки ветки). Ожидание: зелёный CI/локальный
-   прогон — формальное условие приёмки сценария B и триггер для E2 (ниже).
+1. ✅ **`uv.lock` пересобран.** В `requires-dist` пакета `mcp-gateway` записи
+   `redis>=5.2.0` больше нет — пакет `redis` убран из прямых runtime-зависимостей.
+   В lock он остаётся только **транзитивно через fastmcp** (fakeredis/
+   burner-redis/py-key-value-aio), не как наша зависимость.
+2. ✅ **`make test` / `make lint` прогнаны локально, зелёные.** `bash
+   scripts/test.sh` (ruff check + ruff format + mypy strict + pytest):
+   **226 passed, 3 skipped** после аудита N1–N20 (итерация 6). Условие приёмки
+   сценария B выполнено; триггер для E2 (п.9) снят.
 3. **Integration-прогон против реального Redis опционален**: тест под маркером
    `redis_integration` скипается без `REDIS_TEST_URL`, а в CI по умолчанию
    Redis нет. Открытый вопрос: добавить ли job с redis-service контейнером в
@@ -245,17 +279,18 @@ docs/state-backends.md). Пункты 1–12 техдолга выше сцен�
 
 ### Свой клиент vs redis-py (осознанные ограничения — следить)
 
-4. **Повтор команды после обрыва посреди ответа.** Reconnect — одна попытка с
-   повторной отправкой; если команда уже исполнилась сервером, ответ потерян,
-   а эффект применён. Worst case для `INCR` — счётчик окна +1 (лимит на одно
-   окно строже на единицу). При **таймауте** повтора нет вовсе (команда могла
-   исполниться) — открытая развилка: логировать/метриковать такие случаи
-   (сейчас только debug-лог `RESP <cmd>`), чтобы видеть деградацию соединения.
-5. **`INCR` + `EXPIRE` неатомарны** (как и у redis-py без pipeline): если pod
-   умрёт между командами на первом INCR окна, ключ счётчика останется без TTL —
-   окно не сбросится, лимит «прилипнет». Варианты: Lua-скрипт/`SET NX EX` +
-   `INCR`, либо принять (ключ перестанет расти после конца окна, а новый ключ
-   окна создаётся другим window_id — фактический вред ограничен одним ключом).
+4. ✅ **Повтор команды после обрыва посреди ответа — закрыт (N5).** Повтор
+   допустим только для идемпотентных чтений (`GET/TTL/PING`) либо если ошибка
+   произошла **до** отправки (сбой connect/write/drain). Записи
+   (`INCR/SET/DEL/EXPIRE`), ушедшие в сокет, не повторяются → `INCR` не
+   удваивает счётчик окна. При таймауте повтора нет. Осталось открытым:
+   метрика reconnect/timeout для наблюдаемости деградации соединения
+   (сейчас debug-лог `RESP <cmd>`) — кандидат недели 3.
+5. ✅ **`INCR` + `EXPIRE` неатомарны — закрыт (N5).** Лимитер создаёт ключ через
+   `SET key 0 EX <window+1> NX`, затем `INCR`: TTL гарантирован атомарно с
+   момента создания, «вечных» ключей без TTL не бывает даже при обрыве между
+   созданием и INCR. Раунд-трип `TTL` убран — `retry_after` считается локально
+   от границы окна (`window - time.time() % window`).
 6. **TLS только `ssl.create_default_context()`**: self-signed CA и mTLS до
    Redis не настраиваются. Триггер для доработки: появление `rediss://` с
    внутренним CA в бою → `ssl.SSLContext(ca_certs=/client_cert)` из env.
@@ -266,15 +301,18 @@ docs/state-backends.md). Пункты 1–12 техдолга выше сцен�
 8. **`/ready` создаёт новое соединение на пробу** (ping + aclose, без
    keep-alive). При `checks_cache_ttl=10s` это ≤6 подключений/мин на реплику —
    приемлемо; открытая опция: переиспользовать клиент бэкендов для readiness.
+   Добавлено в итерации 6: `/ready` отдаёт 503 при not_ready (N1), готовность
+   по факту монтирования (N8), `asyncio.Lock` от параллельных проб (N17).
 
 ### Конфигурация и объём (отложено осознанно)
 
-9. **E2: pydantic-settings → stdlib dataclass Settings — отложен.** Условие
-   ТЗ «делать только если A–D зелёные» проверяется прогоном из п.2; кроме
-   того, ~10 тестов конструируют `Settings(_env_file=None, …)` /
-   `model_construct` и ловят pydantic `ValidationError` — миграция задевает
-   их все и по объёму равна шагам A–D вместе. Кандидат на отдельный PR после
-   зелёного прогона; публичные атрибуты Settings при этом не меняются.
+9. **E2: pydantic-settings → stdlib dataclass Settings — по-прежнему отложен.**
+   Условие ТЗ «делать только если A–D зелёные» теперь выполнено (п.2 закрыт),
+   но миграция не входит в объём аудита N1–N20. После итерации 6 число тестов,
+   конструирующих `Settings(_env_file=None, …)` / `model_construct` и ловящих
+   pydantic `ValidationError`, выросло (добавлены N12/N19) — миграция задевает
+   их все и по объёму равна шагам A–D вместе. Кандидат на отдельный PR;
+   публичные атрибуты Settings при этом не меняются.
 10. **Redis-free baseline остаётся дефолтом**: свой клиент ничего не меняет в
     матрице backend'ов (none/memory/redis, off/local/redis) и в запрете
     silent fallback — это зафиксировано в docs/state-backends.md; открытым
@@ -283,9 +321,95 @@ docs/state-backends.md). Пункты 1–12 техдолга выше сцен�
 
 ### Чеклист закрытия
 
-- [ ] `uv lock` + коммит lock'а (п.1);
-- [ ] зелёный `make test && make lint` в CI/локально (п.2);
+- [x] `uv lock` + коммит lock'а (п.1) — redis убран из прямых зависимостей;
+- [x] зелёный `make test && make lint` локально (п.2) — 226 passed, 3 skipped;
 - [ ] решение по CI-job с реальным Redis (п.3);
-- [ ] метрика/лог для reconnect и timeout своего клиента (п.4) — кандидат
+- [x] no-retry записей + атомарный TTL своего клиента (п.4/п.5, N5);
+- [ ] метрика reconnect/timeout своего клиента (остаток п.4) — кандидат
       недели 3 вместе с observability breaker'а;
-- [ ] E2 отдельным PR после зелёного прогона (п.9).
+- [ ] E2 отдельным PR (п.9) — триггер «зелёный прогон» снят, объём не изменился.
+
+## Итерация 6: hardening, миграция fastmcp 2.14+ и аудит N1–N20
+
+### Hardening-проход (до аудита)
+
+Точечные фиксы безопасности/устойчивости без смены публичных контрактов:
+
+- **whitelist `jwt_algorithm`** — только асимметричные RS*/ES*; запрет `none`
+  и HS* (защита от Algorithm Confusion);
+- **JWKS storm backoff** — при сбое fetch'а кэш не дёргает IdP на каждом
+  запросе (короткий backoff, в т.ч. на холодном старте с пустым кэшем);
+- **TTL/leeway-баг кэша** — почти истёкший токен (`expires_in ≤ leeway`) больше
+  не кэшируется на 30s: TTL = `max(1, expires_in − leeway)`;
+- **error redaction** — сырое тело ответа IdP не попадает в сообщение ошибки
+  (только поля `error`/`error_description`);
+- **O(1) LRU-eviction** — `MemoryTTLCache`/`LocalTokenBucketRateLimiter` на
+  `OrderedDict` вместо O(N) `min(...)`;
+- **race condition circuit breaker** — переходы состояний и учёт ошибок под
+  `asyncio.Lock`, в half_open ровно один probe.
+
+### Миграция fastmcp 2.14+ / pyjwt 2.15
+
+- `VerifiedToken` → **`AccessToken`** (`fastmcp.server.auth`);
+- `FastMCP.mount(prefix, server)` → **`mount(server, prefix=...)`**;
+- auth-middleware fastmcp 2.14+ (401 без Bearer, проброс `AccessToken` в
+  contextvar) включается только при явном `auth=` в
+  `create_streamable_http_app(...)` — без него `/mcp` оставался открытым;
+- `AuthProvider.__init__` требует вызова `super().__init__()`;
+- `RouteMap.methods` типизирован как `list[HttpMethod]`;
+- `pyjwt.algorithms.RSAAlgorithm.from_jwk` принимает только `RSAPublicKey`.
+
+### Аудит N1–N20 (точечные фиксы, без новых зависимостей)
+
+Принцип сохранён: **никаких silent fallback** — деградация при runtime-сбоях
+явная (лог + метрика + конфигурируемая политика). Каждое исправление помечено
+в коде `# FIX(N<номер>)`. Новые параметры только опциональные — обратная
+совместимость `register_meta_tools`/`create_server`/`mount_services`/
+`RespClient` сохранена.
+
+| N | Приоритет | Суть | Где |
+| --- | --- | --- | --- |
+| N1 | P0 | `/ready` → **503** при `not_ready` (кэш результата+статуса); `/health` всегда 200 | health.py |
+| N2 | P0 | `invoke_operation` через auth-пайплайн (legacy `ServicePolicy` + `make_service_client`); fail closed без `MCP_LEGACY_AUDIENCE` | server.py, meta_tools.py, config.py |
+| N3 | P0 | исключённые пути/методы не попадают в индекс meta-tools (общие хелперы с route maps) | route_maps.py, index.py |
+| N4 | P0 | path-параметры кодируются `quote(..., safe="")`; проверка незаменённых `{placeholder}` | meta_tools.py, billing_tools.py |
+| N5 | P1 | атомарный `SET … NX EX` + `INCR` (TTL с момента создания); no-retry записей, ушедших в сокет | backends.py, resp_client.py |
+| N6 | P1 | сбой Redis не валит gateway: кэш → warning+метрика+прямой exchange; лимитер `MCP_RATE_LIMIT_ON_ERROR=fail_closed\|fail_open` | token_exchange.py, ratelimit.py, config.py |
+| N7 | P1 | cleanup-стек: все per-service/executor/внутренние httpx-клиенты закрываются при shutdown | server.py, services_server.py, billing_tools.py |
+| N8 | P1 | `services_ready` по факту монтирования (`gateway_mounted_count`), а не наличия YAML | server.py |
+| N9 | P2 | неизвестный `kid` → один `force_refresh` JWKS (rate-limit ≥10s от шторма kid) | auth.py |
+| N10 | P2 | кап `max_chars` и на error-пути; тело >1 МБ не парсится целиком | shaping.py, meta_tools.py |
+| N11 | P2 | Redis ACL: `username` в URL → двухаргументный `AUTH username password` | resp_client.py |
+| N12 | P2 | fail-fast валидация политик (timeout/retries/breaker/rate_limit/base_url/name) | service_policy.py |
+| N13 | P2 | `page_limit` клампится 1..100 (общий `clamp`), `None` явно | utils.py, meta_tools.py, billing_tools.py |
+| N14 | P3 | docs: токены в Redis plaintext → ACL/TLS/изоляция; warning при `backend=redis` без TLS | backends.py, docs/state-backends.md, runbook.md |
+| N15 | P3 | 429 IdP → retryable; `Retry-After` в формате HTTP-date | token_exchange.py, shaping.py |
+| N16 | P3 | не-dict payload / нечисловой `expires_in` → понятная ошибка без сырого тела | token_exchange.py |
+| N17 | P3 | `_CheckCache`: `asyncio.Lock` + double-check от параллельных проб | health.py |
+| N18 | P3 | hint добавляется до проверки капа | shaping.py |
+| N19 | P3 | `auth_enabled` + JWKS, но пуст `oidc_issuer_url` → fail-fast | config.py |
+| N20 | P3 | лимит размера спеки 10 МБ (файл и URL) до парсинга | spec_loader.py |
+
+### Новые переменные окружения
+
+- `MCP_LEGACY_AUDIENCE` — audience обменного токена legacy-сервиса; без неё при
+  настроенном exchange `invoke_operation` fail closed (N2);
+- `MCP_LEGACY_SCOPES_READ` / `MCP_LEGACY_SCOPES_WRITE` (дефолт `read`/`write`);
+- `MCP_RATE_LIMIT_ON_ERROR` — `fail_closed` (дефолт) | `fail_open` (N6).
+
+Документированы в `.env.example`, `deploy/k8s/01-configmap.yaml`, Helm
+`values.yaml` + `templates/configmap.yaml`, таблице README. Пробники Helm
+остались `httpGet` (видят 503 от `/ready`).
+
+### Тесты и приёмка
+
+- Новый `tests/test_audit_fixes.py` — по блоку на каждую находку N1–N20;
+  обновлены тесты, asserting старое поведение (`/ready` 200→503, issuer,
+  заглушки `SET … NX EX`, reconnect на идемпотентном чтении).
+- **`bash scripts/test.sh` зелёный: 226 passed, 3 skipped** (ruff check +
+  ruff format + mypy strict + pytest).
+- `scripts/check_auth_flow.py` — все 7 проверок auth flow end-to-end пройдены.
+- Критерии: `/ready` 503 при любом `not_ready`; `invoke_operation` через
+  scopes → rate limit → exchange → breaker; исключённые пути/методы закрыты во
+  всех meta-tools; обрыв Redis не оставляет вечных ключей и не удваивает INCR;
+  все созданные клиенты закрываются при shutdown.

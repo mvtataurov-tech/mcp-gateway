@@ -37,16 +37,23 @@ from fastmcp.server.http import StarletteWithLifespan, create_streamable_http_ap
 from fastmcp.server.openapi import RouteMap
 
 from .auth import build_auth_provider
-from .backends import build_rate_limiter_backend, build_token_cache, describe_backends
+from .backends import (
+    build_rate_limiter_backend,
+    build_token_cache,
+    describe_backends,
+    warn_if_redis_insecure,
+)
 from .billing_tools import register_billing_tools
 from .config import Settings, get_settings
 from .curated_tools import register_curated_tools
+from .downstream import make_service_client
 from .health import get_health_router
 from .index import build_index
 from .meta_tools import register_meta_tools
 from .metrics import MetricsRegistry
 from .preprocess import preprocess_spec
 from .ratelimit import RateLimiter
+from .resilience import CircuitBreaker
 from .route_maps import BASE_ROUTE_MAPS
 from .service_policy import ServicePolicy, load_service_policies
 from .services_server import mount_services
@@ -111,13 +118,17 @@ def _register_backend_cleanup(cleanup: list[Callable[[], Awaitable[None]]], *bac
             cleanup.append(aclose)
 
 
-def _build_token_exchange(settings: Settings) -> TokenExchangeClient | None:
+def _build_token_exchange(
+    settings: Settings, metrics: MetricsRegistry | None = None
+) -> TokenExchangeClient | None:
     """TokenExchangeClient из настроек; None — dev-mode без обмена.
 
     Секрет берётся только из env (MCP_TOKEN_EXCHANGE_CLIENT_SECRET);
     стратегия аутентификации клиента — MCP_TOKEN_EXCHANGE_CLIENT_AUTH;
     кэш — build_token_cache(settings): none|memory|redis (Redis опционален,
     backend=redis без URL падает ещё на валидации Settings).
+
+    FIX(N6): ``metrics`` — для counter сбоев кэша (деградация видна в /metrics).
     """
     if not (
         settings.token_exchange_url
@@ -141,6 +152,7 @@ def _build_token_exchange(settings: Settings) -> TokenExchangeClient | None:
             client_secret=settings.token_exchange_client_secret,
         ),
         max_cache_ttl=settings.token_cache_max_ttl_seconds,
+        metrics=metrics,
     )
 
 
@@ -156,6 +168,7 @@ def create_server(
     rate_limiter_factory: Callable[[ServicePolicy], Any] | None = None,
     auth_provider: AuthProvider | None = None,
     metrics: MetricsRegistry | None = None,
+    cleanup: list[Callable[[], Awaitable[None]]] | None = None,
 ) -> FastMCP:
     """Создаёт корневой FastMCP: meta-tools + curated tools + mount сервисов.
 
@@ -165,15 +178,63 @@ def create_server(
 
     ``auth_provider`` передаётся в конструктор/from_openapi: transport-level
     защиту (401 на /mcp) и проброс claims делает fastmcp.
+
+    FIX(N2): при наличии legacy-спеки и настроенном token exchange meta-tools
+    (и from_openapi) получают клиент через ``make_service_client`` — вызовы
+    идут через scopes → rate limit → token exchange → breaker, а не «голый»
+    httpx. Без audience для legacy — fail closed (invoke_operation вернёт
+    actionable error-dict). Dev-mode (без exchange) сохраняет passthrough.
+
+    FIX(N7): ``cleanup`` — стек очистки; внутренний/legacy клиент и клиенты
+    сервисов/billing регистрируются и закрываются при shutdown.
     """
     settings = settings or get_settings()
     registry = metrics if metrics is not None else MetricsRegistry()
     operations = build_index(spec) if spec is not None else []
 
+    # FIX(N2): legacy-спека → auth-пайплайн вместо «голого» http_client.
+    legacy_audience_missing = False
     http_client = client
     if http_client is None:
-        base_url = _base_url(spec) if spec is not None else None
-        http_client = _make_http_client(base_url, settings.request_timeout)
+        if spec is not None:
+            base_url = _base_url(spec)
+            if token_exchange is not None:
+                legacy_policy = ServicePolicy(
+                    name="legacy",
+                    base_url=base_url or "",
+                    audience=settings.legacy_audience or "",
+                    scopes_read=tuple(settings.legacy_scopes_read),
+                    scopes_write=tuple(settings.legacy_scopes_write),
+                )
+                if not settings.legacy_audience:
+                    # Fail closed: exchange настроен, но audience не назначена —
+                    # invoke_operation вернёт error-dict, а не анонимный вызов.
+                    legacy_audience_missing = True
+                    logger.warning(
+                        "Token exchange настроен, но MCP_LEGACY_AUDIENCE не задан — "
+                        "invoke_operation будет fail closed (legacy-сервису не назначена audience)"
+                    )
+                    http_client = _make_http_client(base_url, settings.request_timeout)
+                else:
+                    legacy_limiter = (
+                        rate_limiter_factory(legacy_policy)
+                        if rate_limiter_factory is not None
+                        else rate_limiter
+                    )
+                    http_client = make_service_client(
+                        legacy_policy,
+                        token_exchange,
+                        rate_limiter=legacy_limiter,
+                        breaker=CircuitBreaker(name="legacy"),
+                        required_scopes=settings.required_scopes,
+                    )
+            else:
+                http_client = _make_http_client(base_url, settings.request_timeout)
+        else:
+            http_client = _make_http_client(None, settings.request_timeout)
+        # FIX(N7): внутренний клиент create_server (ветка client=None) — в cleanup.
+        if cleanup is not None:
+            cleanup.append(http_client.aclose)
 
     if spec is not None:
         # Весь OpenAPI-конвейер (парсер, $ref, pydantic-схемы) — заслуга fastmcp.
@@ -194,6 +255,7 @@ def create_server(
         client=http_client,
         limit=settings.default_list_limit,
         max_chars=settings.max_response_chars,
+        legacy_audience_missing=legacy_audience_missing,
     )
     register_curated_tools(mcp, policies=tuple(services))
     # Курированные tools первого реального сервиса (шаг 5): None и лог,
@@ -207,10 +269,12 @@ def create_server(
         required_scopes=settings.required_scopes,
         limit=settings.default_list_limit,
         max_chars=settings.max_response_chars,
+        cleanup=cleanup,
     )
 
+    mounted: list[FastMCP] = []
     if services:
-        mount_services(
+        mounted = mount_services(
             mcp,
             list(services),
             token_exchange=token_exchange,
@@ -218,7 +282,12 @@ def create_server(
             rate_limiter_factory=rate_limiter_factory,
             specs=service_specs,
             required_scopes=settings.required_scopes,
+            cleanup=cleanup,
         )
+    # FIX(N8): фактическое число смонтированных сервисов (не просто наличие
+    # политик в YAML) — create_app считает по нему services_ready. Динамический
+    # атрибут на экземпляре FastMCP (без слома его контракта); mypy не знает поле.
+    mcp.gateway_mounted_count = len(mounted)  # type: ignore[attr-defined]
     return mcp
 
 
@@ -265,8 +334,10 @@ def create_app(
     jwks_probe: Callable[[], Awaitable[None]] | None = None
     if server is None:
         policies = load_service_policies(settings.services_config_path)
-        token_exchange = _build_token_exchange(settings)
+        token_exchange = _build_token_exchange(settings, registry)
         logger.info("State backends: %s", describe_backends(settings))
+        # FIX(N14): warning при backend=redis и URL без TLS (токены plaintext).
+        warn_if_redis_insecure(settings)
 
         # Rate limit: off → лимитера нет вовсе; local/redis → общий backend
         # (одно соединение Redis на процесс при backend=redis).
@@ -279,6 +350,9 @@ def create_app(
                 limit=settings.rate_limit_rpm,
                 window_seconds=float(settings.rate_limit_window),
                 backend=rl_backend,
+                # FIX(N6): явная политика при сбое backend'а + метрика.
+                on_error=settings.rate_limit_on_error,
+                metrics=registry,
             )
 
             def limiter_factory(policy: ServicePolicy) -> RateLimiter | None:
@@ -292,6 +366,8 @@ def create_app(
                     window_seconds=float(settings.rate_limit_window),
                     namespace=policy.name,
                     backend=rl_backend,
+                    on_error=settings.rate_limit_on_error,
+                    metrics=registry,
                 )
 
         # Свой RESP-клиент redis-бэкендов + httpx-клиент token exchange —
@@ -315,13 +391,10 @@ def create_app(
             except Exception as exc:  # noqa: BLE001 — спека сломана ≠ сервер не стартует
                 logger.warning("Спека не загружена (%s) — только meta-tools", exc)
                 spec = None
-        client: httpx.AsyncClient | None = None
-        if spec is not None:
-            client = _make_http_client(_base_url(spec), settings.request_timeout)
-            cleanup.append(client.aclose)
+        # FIX(N2/N7): клиент строит create_server (legacy auth-hook при настроенном
+        # exchange) и сам регистрирует его в cleanup-стеке — здесь не создаём.
         server = create_server(
             spec=spec,
-            client=client,
             settings=settings,
             services=policies,
             token_exchange=token_exchange,
@@ -329,6 +402,7 @@ def create_app(
             rate_limiter_factory=limiter_factory,
             auth_provider=auth_provider,
             metrics=registry,
+            cleanup=cleanup,
         )
 
     # Streamable HTTP транспорт MCP (не stdio). Stateless — несколько реплик
@@ -353,7 +427,14 @@ def create_app(
         description="MCP Streamable HTTP Gateway",
         lifespan=_build_lifespan(mcp_app, cleanup),
     )
-    services_ready = bool(policies) or spec is not None
+    # FIX(N8): services_ready по факту монтирования, а не наличия YAML-политик.
+    # Политики есть, но все спеки битые → mounted=0 → not_ready. Для внешнего
+    # server без атрибута — прежний fallback (bool(policies) or spec).
+    mounted_count = getattr(server, "gateway_mounted_count", None)
+    if mounted_count is None:
+        services_ready = bool(policies) or spec is not None
+    else:
+        services_ready = (spec is not None) or bool(mounted_count)
     app.include_router(get_health_router(spec_ready=lambda: services_ready, jwks_probe=jwks_probe))
 
     @app.get("/metrics")

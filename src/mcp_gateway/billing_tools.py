@@ -19,6 +19,7 @@ request_failed) — тоже dict'и с retry_after, а не stacktrace.
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastmcp import FastMCP
@@ -26,10 +27,12 @@ from fastmcp import FastMCP
 from .downstream import InsufficientScopesError, RateLimitedError
 from .executor import DownstreamExecutor
 from .metrics import MetricsRegistry
+from .ratelimit import RateLimitBackendError
 from .resilience import CircuitOpenError
 from .service_policy import ServicePolicy
 from .shaping import DEFAULT_LIST_LIMIT, DEFAULT_MAX_CHARS, shape_response
 from .token_exchange import TokenExchangeClient
+from .utils import clamp
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +52,6 @@ _INVOICE_FIELDS = [
 ]
 
 
-def _clamp(value: int, low: int = 1, high: int = 50) -> int:
-    return max(low, min(high, value))
-
-
 def register_billing_tools(
     mcp: FastMCP,
     *,
@@ -64,10 +63,14 @@ def register_billing_tools(
     limit: int = DEFAULT_LIST_LIMIT,
     max_chars: int = DEFAULT_MAX_CHARS,
     client: httpx.AsyncClient | None = None,
+    cleanup: list[Callable[[], Awaitable[None]]] | None = None,
 ) -> dict[str, Callable[..., Awaitable[dict[str, Any]]]] | None:
     """Регистрирует 4 billing-tools; None — если политики billing нет.
 
     Возвращает исходные функции (как meta_tools.MetaTools) — нужны тестам.
+
+    FIX(N7): ``cleanup`` — стек очистки create_app; клиент DownstreamExecutor
+    регистрируется и закрывается при shutdown (утечки httpx-клиентов нет).
     """
     policy = next((p for p in policies if p.name == BILLING_SERVICE_NAME), None)
     if policy is None:
@@ -83,6 +86,9 @@ def register_billing_tools(
         required_scopes=required_scopes,
         client=client,
     )
+    # FIX(N7): клиент executor'а — в cleanup-стек приложения.
+    if cleanup is not None:
+        cleanup.append(executor.aclose)
 
     async def _call_and_shape(
         method: str,
@@ -101,6 +107,9 @@ def register_billing_tools(
                 "message": str(exc),
                 "retry_after_seconds": round(exc.retry_after, 1),
             }
+        except RateLimitBackendError as exc:
+            # FIX(N6): backend лимитера недоступен (fail_closed) — actionable-dict.
+            return {"error": "rate_limit_backend_unavailable", "message": str(exc)}
         except InsufficientScopesError as exc:
             return {"error": "insufficient_scopes", "message": str(exc)}
         except CircuitOpenError as exc:
@@ -142,13 +151,15 @@ def register_billing_tools(
         Сначала проверяет существование клиента; если карточки нет —
         возвращает ошибку не найденного клиента без второго вызова.
         """
-        customer = await _call_and_shape("GET", f"/customers/{customer_id}")
+        # FIX(N4): кодируем path-параметр, чтобы спецсимволы не меняли путь.
+        cid = quote(str(customer_id), safe="")
+        customer = await _call_and_shape("GET", f"/customers/{cid}")
         if isinstance(customer, dict) and "error" in customer:
             return customer
         payments = await _call_and_shape(
             "GET",
-            f"/customers/{customer_id}/payments",
-            params={"limit": _clamp(limit)},
+            f"/customers/{cid}/payments",
+            params={"limit": clamp(limit, high=50)},
             fields=_PAYMENT_FIELDS,
         )
         # Ошибка платежей не «съедается»: возвращается вместе с карточкой —
@@ -160,10 +171,12 @@ def register_billing_tools(
 
         Если события недоступны — возвращает хотя бы статус с подсказкой.
         """
-        order = await _call_and_shape("GET", f"/orders/{order_id}")
+        # FIX(N4): кодируем path-параметр, чтобы спецсимволы не меняли путь.
+        oid = quote(str(order_id), safe="")
+        order = await _call_and_shape("GET", f"/orders/{oid}")
         if isinstance(order, dict) and "error" in order:
             return order
-        events = await _call_and_shape("GET", f"/orders/{order_id}/events", params={"limit": 5})
+        events = await _call_and_shape("GET", f"/orders/{oid}/events", params={"limit": 5})
         result: dict[str, Any] = {"order": order}
         if isinstance(events, dict) and "error" in events:
             result["hint"] = "События заказа недоступны — показан только статус."
@@ -179,7 +192,7 @@ def register_billing_tools(
         Возвращает список счетов с ключевыми полями; при переполнении —
         truncated=true и подсказка сузить фильтр.
         """
-        params: dict[str, Any] = {"q": query, "limit": _clamp(limit, high=100)}
+        params: dict[str, Any] = {"q": query, "limit": clamp(limit, high=100)}
         if status:
             params["status"] = status
         return await _call_and_shape(

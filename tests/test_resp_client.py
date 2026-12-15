@@ -363,14 +363,20 @@ async def test_auth_and_select(server: FakeRedisServer) -> None:
 
 
 async def test_reconnect_after_server_drop(server: FakeRedisServer) -> None:
-    """Сервер закрыл соединение → следующая команда переподключается."""
+    """Сервер закрыл соединение → идемпотентное чтение переподключается.
+
+    FIX(N5): повтор после обрыва допустим только для идемпотентных чтений
+    (GET/TTL/PING) или до отправки команды. Запись, ушедшая в сокет, не
+    повторяется (команда могла исполниться) — поэтому reconnect проверяем
+    на GET, а no-retry для записи — отдельным тестом.
+    """
     client = RespClient.from_url(server.url)
     try:
+        assert await client.set("before-drop", "v") is True
         assert await client.ping() is True
         server.close_connections()
-        # Следующая команда попадает в мёртвый сокет → reconnect + повтор.
-        assert await client.set("after-reconnect", "ok") is True
-        assert await client.get("after-reconnect") == b"ok"
+        # GET попадает в мёртвый сокет → reconnect + повтор (идемпотентно).
+        assert await client.get("before-drop") == b"v"
     finally:
         await client.aclose()
 

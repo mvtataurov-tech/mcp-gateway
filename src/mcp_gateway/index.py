@@ -7,6 +7,8 @@
 from dataclasses import dataclass
 from typing import Any
 
+from .route_maps import is_excluded_method, is_excluded_path
+
 HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
 
 
@@ -36,8 +38,16 @@ def build_index(spec: dict[str, Any]) -> list[OperationInfo]:
     for path, item in paths.items():
         if not isinstance(item, dict):
             continue
+        # FIX(N3): служебные пути (internal/admin/health) не попадают в индекс —
+        # фильтр один раз при построении, поэтому search/describe/invoke закрыты.
+        if is_excluded_path(path):
+            continue
         for method, operation in item.items():
             if method.lower() not in HTTP_METHODS or not isinstance(operation, dict):
+                continue
+            # FIX(N3): DELETE/TRACE/OPTIONS не индексируются (длинный хвост
+            # не-agent операций сохраняется — он и есть назначение meta-tools).
+            if is_excluded_method(method):
                 continue
             request_body = operation.get("requestBody")
             responses = operation.get("responses") or {}

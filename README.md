@@ -44,7 +44,7 @@ make dev       # локальный запуск (нужен источник с
 | --- | --- |
 | `/mcp` | Streamable HTTP транспорт MCP (stateless, Bearer-защита) |
 | `GET /health` | Liveness probe (процесс; Redis никогда не проверяет) |
-| `GET /ready` | Readiness probe (спека загружена + JWKS; Redis — только при backend=redis) |
+| `GET /ready` | Readiness probe (спека загружена/сервисы смонтированы + JWKS; Redis — только при backend=redis). **HTTP 503 при `not_ready`**, 200 при `ready` — K8s httpGet-проба видит статус-код |
 
 ## Скрипты: тесты, сборка, деплой
 
@@ -196,10 +196,15 @@ services:
 | `MCP_SERVICES_CONFIG_PATH` | — | YAML per-service политик |
 | `MCP_RATE_LIMIT_RPM` | `120` | Запросов вниз в минуту на client_id |
 | `MCP_RATE_LIMIT_WINDOW` | `60` | Окно rate limit, сек |
+| `MCP_RATE_LIMIT_ON_ERROR` | `fail_closed` | Сбой backend'а лимитера: `fail_closed` (ошибка вызывающему) \| `fail_open` (пропустить + warning + counter) |
+| `MCP_LEGACY_AUDIENCE` | — | Audience обменного токена legacy-сервиса; без неё при настроенном exchange `invoke_operation` fail closed |
+| `MCP_LEGACY_SCOPES_READ` | `read` | Scopes legacy для GET/HEAD (comma-separated) |
+| `MCP_LEGACY_SCOPES_WRITE` | `write` | Scopes legacy для остальных методов (comma-separated) |
 
 Если спека не загрузилась/сломана — сервер стартует только с meta-tools,
-а `/ready` отдаёт `not_ready`. Сломанная спека одного сервиса пропускает
-только этот сервис.
+а `/ready` отдаёт `not_ready` с **HTTP 503**. Сломанная спека одного сервиса
+пропускает только этот сервис; если все спеки сервисов битые и legacy-спеки
+нет — `/ready` тоже 503 (готовность считается по факту монтирования).
 
 ### Команды Makefile
 

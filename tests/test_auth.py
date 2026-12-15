@@ -173,6 +173,8 @@ def test_build_auth_provider_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_build_auth_provider_from_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_OIDC_JWKS_URL", "https://idp.test/certs")
+    # FIX(N19): при включённом auth и заданном JWKS issuer обязателен (fail fast).
+    monkeypatch.setenv("MCP_OIDC_ISSUER_URL", "https://idp.test")
     monkeypatch.setenv("MCP_RESOURCE_AUDIENCE", "mcp-gateway")
     get_settings.cache_clear()
     try:

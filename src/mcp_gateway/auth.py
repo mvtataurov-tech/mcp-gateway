@@ -34,6 +34,10 @@ JwksFetcher = Callable[[], Awaitable[dict[str, Any]]]
 # FIX: короткий backoff при сбое fetch'а JWKS (защита от JWKS storm): пока IdP
 # недоступен, кэш не дёргает его на каждом входящем запросе.
 _JWKS_ERROR_BACKOFF_SECONDS = 10.0
+# FIX(N9): минимальный интервал между принудительными обновлениями JWKS (при
+# неизвестном kid). Переиспользует величину backoff'а — защита от абьюза
+# случайными kid: шторм не дёргает IdP чаще этого интервала.
+_JWKS_FORCE_REFRESH_MIN_INTERVAL = _JWKS_ERROR_BACKOFF_SECONDS
 
 
 def _default_jwks_fetcher(jwks_url: str) -> JwksFetcher:
@@ -57,6 +61,8 @@ class JwksCache:
         self._ttl = ttl_seconds
         self._keys: list[dict[str, Any]] | None = None
         self._expires_at: float = 0.0
+        # FIX(N9): время последнего принудительного refresh (rate-limit от абьюза).
+        self._last_force_at: float = 0.0
 
     async def keys(self) -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -84,6 +90,33 @@ class JwksCache:
                 self._expires_at = now + self._ttl
                 logger.debug("JWKS обновлён: %d ключей", len(self._keys))
         return self._keys or []
+
+    async def force_refresh(self) -> bool:
+        """FIX(N9): принудительное обновление JWKS (ротация ключа / неизвестный kid).
+
+        Не чаще ``_JWKS_FORCE_REFRESH_MIN_INTERVAL`` — шторм случайных kid не
+        дёргает IdP чаще интервала. При сбое fetch'а уважаем backoff (как keys()).
+        Возвращает True, если кэш реально обновлён.
+        """
+        now = time.monotonic()
+        if now - self._last_force_at < _JWKS_FORCE_REFRESH_MIN_INTERVAL:
+            return False
+        self._last_force_at = now
+        try:
+            data = await self._fetcher()
+        except Exception as exc:  # noqa: BLE001 — любой сбой fetch'а → backoff
+            logger.warning(
+                "JWKS force_refresh failed (%s); повтор не раньше чем через %.0fs",
+                exc,
+                _JWKS_ERROR_BACKOFF_SECONDS,
+            )
+            self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
+            return False
+        raw = data.get("keys") if isinstance(data, dict) else None
+        self._keys = [key for key in (raw or []) if isinstance(key, dict)]
+        self._expires_at = now + self._ttl
+        logger.debug("JWKS принудительно обновлён: %d ключей", len(self._keys))
+        return True
 
 
 def _extract_scopes(claims: dict[str, Any]) -> list[str]:
@@ -145,6 +178,12 @@ class GatewayAuthProvider(AuthProvider):
         kid = header.get("kid")
         keys = await self._jwks.keys()
         candidates = [key for key in keys if key.get("kid") == kid] if kid else list(keys)
+        # FIX(N9): kid не найден в кэше → один принудительный refresh → повторный
+        # поиск (ротация ключа подхватывается сразу). Всё ещё нет — текущее
+        # поведение (fallback на все ключи). force_refresh rate-limited от абьюза.
+        if kid and not candidates and await self._jwks.force_refresh():
+            keys = await self._jwks.keys()
+            candidates = [key for key in keys if key.get("kid") == kid]
         if not candidates:
             # Ротация: kid ещё не в кэше — пробуем все известные ключи.
             candidates = list(keys)

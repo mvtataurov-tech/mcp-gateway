@@ -22,6 +22,13 @@ data:
   # --- Per-service политики (файл монтируется из mcp-gateway-services) ---
   MCP_SERVICES_CONFIG_PATH: "/etc/mcp-gateway/services.yaml"
 
+  # --- Legacy single-spec: auth-пайплайн invoke_operation (N2) ---
+  # Audience обменного токена legacy-сервиса; без неё при настроенном exchange
+  # invoke_operation fail closed. Раскомментируйте и задайте под окружение:
+  # MCP_LEGACY_AUDIENCE: "api://legacy"
+  MCP_LEGACY_SCOPES_READ: "read"
+  MCP_LEGACY_SCOPES_WRITE: "write"
+
   # --- State backends (Redis опционален; docs/state-backends.md) ---
   # Redis-free baseline: memory/local, REDIS_URL не задан и не проверяется.
   MCP_TOKEN_CACHE_BACKEND: "memory"        # none | memory | redis
@@ -32,6 +39,8 @@ data:
   MCP_CIRCUIT_BREAKER_BACKEND: "local"
   MCP_RATE_LIMIT_RPM: "120"
   MCP_RATE_LIMIT_WINDOW: "60"
+  # Политика при сбое backend'а лимитера (N6): fail_closed (дефолт) | fail_open.
+  MCP_RATE_LIMIT_ON_ERROR: "fail_closed"
   # MCP_REDIS_URL — только если какой-то backend переключён на redis
   # (backend=redis без URL — fail fast на старте, silent fallback нет):
   # MCP_REDIS_URL: "redis://redis.mcp-gateway.svc.cluster.local:6379/0"

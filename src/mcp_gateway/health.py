@@ -17,12 +17,14 @@ Redis-проба идёт через свой RESP-клиент (resp_client.py)
 на проверку, ping, aclose() в finally — пакет ``redis`` не нужен.
 """
 
+import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 
 from .backends import redis_required_by_backends
 from .config import get_settings
@@ -32,12 +34,19 @@ logger = logging.getLogger(__name__)
 
 
 class _CheckCache:
-    """Кэш результата проверок: повторный прогон не чаще раза в TTL."""
+    """Кэш результата проверок: повторный прогон не чаще раза в TTL.
+
+    FIX(N1): кэшируем и результат, и HTTP-статус (ready→200, not_ready→503).
+    FIX(N17): asyncio.Lock + double-check — параллельные /ready не запускают
+    пробы одновременно (первый прогон, остальные ждут и берут кэш).
+    """
 
     def __init__(self, ttl_seconds: float) -> None:
         self._ttl = max(0.0, ttl_seconds)
         self._checked_at: float | None = None
         self._result: dict[str, Any] | None = None
+        self._status_code: int = 200
+        self._lock = asyncio.Lock()
 
     def fresh(self) -> bool:
         return (
@@ -46,13 +55,22 @@ class _CheckCache:
             and (time.monotonic() - self._checked_at) < self._ttl
         )
 
-    def store(self, result: dict[str, Any]) -> None:
+    def store(self, result: dict[str, Any], status_code: int) -> None:
         self._result = result
+        self._status_code = status_code
         self._checked_at = time.monotonic()
 
     @property
     def result(self) -> dict[str, Any] | None:
         return self._result
+
+    @property
+    def status_code(self) -> int:
+        return self._status_code
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        return self._lock
 
 
 def get_health_router(
@@ -104,14 +122,28 @@ def get_health_router(
         """Liveness probe: процесс жив. Redis никогда не проверяется."""
         return {"status": "ok"}
 
+    def _response(result: dict[str, Any]) -> JSONResponse:
+        # FIX(N1): K8s httpGet-проба смотрит только на статус-код, поэтому
+        # not_ready обязан отдавать HTTP 503 (200 — только при ready).
+        status_code = 200 if result.get("status") == "ready" else 503
+        return JSONResponse(result, status_code=status_code)
+
     @router.get("/ready")
-    async def readiness_check() -> dict[str, Any]:
+    async def readiness_check() -> JSONResponse:
         if cache.fresh():
             cached = cache.result
             assert cached is not None  # fresh ⇒ result задан
-            return cached
-        result = await _run_checks()
-        cache.store(result)
-        return result
+            return JSONResponse(cached, status_code=cache.status_code)
+        # FIX(N17): lock + double-check после захвата — параллельные /ready не
+        # запускают пробы одновременно; дождавшиеся берут свежий кэш.
+        async with cache.lock:
+            if cache.fresh():
+                cached = cache.result
+                assert cached is not None
+                return JSONResponse(cached, status_code=cache.status_code)
+            result = await _run_checks()
+            response = _response(result)
+            cache.store(result, response.status_code)
+            return response
 
     return router

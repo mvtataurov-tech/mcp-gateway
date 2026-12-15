@@ -23,13 +23,19 @@
 """
 
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
 _READ_METHODS = frozenset({"GET", "HEAD"})
+
+# FIX(N12): имя сервиса — без /, пробелов и .. (используется как prefix mount
+# и namespace rate limit); допустимы буквы/цифры/_/-, первый символ — буква/цифра.
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
 @dataclass(frozen=True)
@@ -66,6 +72,38 @@ def _as_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
     if isinstance(value, list) and value:
         return tuple(str(item) for item in value)
     return default
+
+
+def _validate_policy(policy: ServicePolicy) -> None:
+    """FIX(N12): fail-fast валидация политики при загрузке.
+
+    Понятный ValueError с именем сервиса для каждого невалидного значения —
+    битая политика не должна молча доживать до runtime-сбоя.
+    """
+    name = policy.name
+    if not _NAME_RE.match(name):
+        raise ValueError(
+            f"Политика сервиса {name!r}: недопустимое имя — разрешены буквы/цифры/"
+            "_/- (без /, пробелов и ..), первый символ буква/цифра."
+        )
+    if urlparse(policy.base_url).scheme not in ("http", "https"):
+        raise ValueError(
+            f"Политика сервиса {name!r}: base_url должен иметь схему http/https "
+            f"(получено {policy.base_url!r})."
+        )
+    if policy.timeout <= 0:
+        raise ValueError(f"Политика сервиса {name!r}: timeout должен быть > 0.")
+    if policy.max_retries < 0:
+        raise ValueError(f"Политика сервиса {name!r}: max_retries должен быть >= 0.")
+    if policy.cb_failure_threshold < 1:
+        raise ValueError(f"Политика сервиса {name!r}: cb_failure_threshold должен быть >= 1.")
+    if policy.cb_recovery_seconds <= 0:
+        raise ValueError(f"Политика сервиса {name!r}: cb_recovery_seconds должен быть > 0.")
+    if policy.rate_limit_per_minute is not None and policy.rate_limit_per_minute < 1:
+        raise ValueError(
+            f"Политика сервиса {name!r}: rate_limit_per_minute должен быть >= 1 "
+            "(или None — глобальный лимит)."
+        )
 
 
 def load_service_policies(path: str | None) -> list[ServicePolicy]:
@@ -106,26 +144,25 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
         rate_limit_raw = entry.get("rate_limit_per_minute")
         expose_raw = entry.get("expose_destructive")
         api_version_raw = entry.get("api_version")
-        policies.append(
-            ServicePolicy(
-                name=name,
-                base_url=base_url_raw.rstrip("/"),
-                audience=audience,
-                spec_path=(str(entry["spec_path"]) if entry.get("spec_path") else None),
-                spec_url=(str(entry["spec_url"]) if entry.get("spec_url") else None),
-                scopes_read=_as_tuple(entry.get("scopes_read"), ("read",)),
-                scopes_write=_as_tuple(entry.get("scopes_write"), ("write",)),
-                timeout=float(timeout_raw) if timeout_raw is not None else 30.0,
-                max_retries=int(retries_raw) if retries_raw is not None else 2,
-                cb_failure_threshold=(int(cb_threshold_raw) if cb_threshold_raw is not None else 5),
-                cb_recovery_seconds=(
-                    float(cb_recovery_raw) if cb_recovery_raw is not None else 30.0
-                ),
-                expose_destructive=bool(expose_raw) if expose_raw is not None else False,
-                rate_limit_per_minute=(int(rate_limit_raw) if rate_limit_raw is not None else None),
-                api_version=(str(api_version_raw) if api_version_raw is not None else None),
-            )
+        policy = ServicePolicy(
+            name=name,
+            base_url=base_url_raw.rstrip("/"),
+            audience=audience,
+            spec_path=(str(entry["spec_path"]) if entry.get("spec_path") else None),
+            spec_url=(str(entry["spec_url"]) if entry.get("spec_url") else None),
+            scopes_read=_as_tuple(entry.get("scopes_read"), ("read",)),
+            scopes_write=_as_tuple(entry.get("scopes_write"), ("write",)),
+            timeout=float(timeout_raw) if timeout_raw is not None else 30.0,
+            max_retries=int(retries_raw) if retries_raw is not None else 2,
+            cb_failure_threshold=(int(cb_threshold_raw) if cb_threshold_raw is not None else 5),
+            cb_recovery_seconds=(float(cb_recovery_raw) if cb_recovery_raw is not None else 30.0),
+            expose_destructive=bool(expose_raw) if expose_raw is not None else False,
+            rate_limit_per_minute=(int(rate_limit_raw) if rate_limit_raw is not None else None),
+            api_version=(str(api_version_raw) if api_version_raw is not None else None),
         )
+        # FIX(N12): fail-fast валидация до того, как политика попадёт в runtime.
+        _validate_policy(policy)
+        policies.append(policy)
 
     logger.info("Загружено политик сервисов: %d", len(policies))
     return policies

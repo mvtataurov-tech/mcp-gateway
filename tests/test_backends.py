@@ -41,8 +41,14 @@ class FakeRedisClient:
     async def get(self, key: str) -> str | None:
         return self.store.get(key)
 
-    async def set(self, key: str, value: str, ex: int | None = None) -> None:
+    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
+        # FIX(N5): поддержка SET … NX EX (лимитер создаёт ключ с TTL атомарно).
+        if nx and key in self.store:
+            return False
         self.store[key] = value
+        if ex is not None:
+            self.ttls[key] = ex
+        return True
 
     async def delete(self, key: str) -> None:
         self.store.pop(key, None)

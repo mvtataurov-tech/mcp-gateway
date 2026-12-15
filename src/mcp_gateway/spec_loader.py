@@ -15,16 +15,33 @@ from .config import Settings
 
 logger = logging.getLogger(__name__)
 
+# FIX(N20): лимит размера спеки (файл и URL) до парсинга — защита от OOM/зависания
+# yaml-парсера на гигантском или вредоносном документе.
+MAX_SPEC_BYTES = 10 * 1024 * 1024  # 10 МБ
+
+
+def _reject_oversized(size: int, source: str) -> None:
+    if size > MAX_SPEC_BYTES:
+        raise ValueError(
+            f"Спека {source} слишком большая: {size} байт > лимита {MAX_SPEC_BYTES} "
+            f"({MAX_SPEC_BYTES // (1024 * 1024)} МБ)."
+        )
+
 
 def load_spec(settings: Settings) -> dict[str, Any]:
     """Загружает спеку: файл (MCP_OPENAPI_SPEC_PATH) или URL (MCP_OPENAPI_SPEC_URL)."""
     if settings.openapi_spec_path:
         source = settings.openapi_spec_path
-        raw = Path(source).read_text(encoding="utf-8")
+        path = Path(source)
+        # FIX(N20): размер файла проверяем до чтения/парсинга.
+        _reject_oversized(path.stat().st_size, source)
+        raw = path.read_text(encoding="utf-8")
     elif settings.openapi_spec_url:
         source = settings.openapi_spec_url
         response = httpx.get(source, timeout=settings.request_timeout)
         response.raise_for_status()
+        # FIX(N20): размер тела URL проверяем до парсинга.
+        _reject_oversized(len(response.content), source)
         raw = response.text
     else:
         raise ValueError("Не задан ни MCP_OPENAPI_SPEC_PATH, ни MCP_OPENAPI_SPEC_URL")

@@ -10,11 +10,21 @@ from mcp_gateway.ratelimit import RateLimiter
 
 
 class FakeRedis:
-    """Мини-заглушка redis.asyncio: incr/expire/ttl."""
+    """Мини-заглушка redis.asyncio: set/incr/expire/ttl."""
 
     def __init__(self) -> None:
+        self.store: dict[str, str] = {}
         self.counters: dict[str, int] = {}
         self.ttls: dict[str, int] = {}
+
+    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
+        # FIX(N5): SET … NX EX — атомарное создание ключа с TTL.
+        if nx and key in self.store:
+            return False
+        self.store[key] = value
+        if ex is not None:
+            self.ttls[key] = ex
+        return True
 
     async def incr(self, key: str) -> int:
         self.counters[key] = self.counters.get(key, 0) + 1

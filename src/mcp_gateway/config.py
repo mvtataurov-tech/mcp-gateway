@@ -73,6 +73,14 @@ class Settings(BaseSettings):
     # Пустой список = не проверять (полагается только на транспортный auth).
     required_scopes: list[str] = []
 
+    # --- FIX(N2): auth-пайплайн для legacy-спеки (invoke_operation) ---
+    # Audience обменного токена для legacy-сервиса. Если token exchange настроен,
+    # но audience не задана — invoke_operation fail closed (actionable error-dict),
+    # а не тихий анонимный passthrough.
+    legacy_audience: str | None = None
+    legacy_scopes_read: list[str] = ["read"]
+    legacy_scopes_write: list[str] = ["write"]
+
     # --- Token exchange до IdP (исходящие токены сервисам) ---
     token_exchange_url: str | None = None  # token endpoint IdP
     token_exchange_client_id: str | None = None
@@ -119,6 +127,14 @@ class Settings(BaseSettings):
     )
     rate_limit_rpm: int = 120  # запросов вниз в минуту на client_id
     rate_limit_window: int = 60  # размер окна, секунд
+    # FIX(N6): политика при сбое backend'а лимитера (Redis лёг). Лимитер — граница
+    # безопасности, поэтому деградация явная и конфигурируемая, не молчаливая:
+    #   fail_closed (дефолт) — понятная ошибка вызывающему (вызов не пропускаем);
+    #   fail_open — пропустить + warning + counter rate_limit_backend_errors_total.
+    rate_limit_on_error: Literal["fail_closed", "fail_open"] = Field(
+        "fail_closed",
+        validation_alias=AliasChoices("MCP_RATE_LIMIT_ON_ERROR", "RATE_LIMIT_ON_ERROR"),
+    )
 
     # --- Circuit breaker (всегда local per-pod) ---
     circuit_breaker_backend: Literal["local"] = Field(
@@ -137,6 +153,14 @@ class Settings(BaseSettings):
         Env — всегда строка; pydantic-settings пытается распарсить complex-поле
         как JSON и при неудаче отдаёт сырую строку сюда.
         """
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+    @field_validator("legacy_scopes_read", "legacy_scopes_write", mode="before")
+    @classmethod
+    def _split_legacy_scopes(cls, value: object) -> object:
+        """FIX(N2): ``MCP_LEGACY_SCOPES_READ=\"a,b\"`` → ``["a", "b"]`` (как required_scopes)."""
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
@@ -197,6 +221,22 @@ class Settings(BaseSettings):
                 "MCP_AUTH_ENABLED=true, но MCP_OIDC_JWKS_URL не задан — "
                 "Bearer-защита отключится молча (dev-mode). Задайте JWKS-URL "
                 "или явно подтвердите dev-mode через MCP_DEV_MODE=true."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_issuer_when_jwks(self) -> "Settings":
+        """FIX(N19): auth включён и JWKS задан, но issuer пуст — fail fast.
+
+        Без MCP_OIDC_ISSUER_URL проверка ``iss`` входящих токенов не выполняется
+        (pyjwt получает issuer=None), что молча ослабляет валидацию. Требуем
+        явный issuer, когда Bearer-защита реально включена (задан JWKS-URL).
+        """
+        if self.auth_enabled and self.oidc_jwks_url and not self.oidc_issuer_url:
+            raise ValueError(
+                "MCP_AUTH_ENABLED=true и MCP_OIDC_JWKS_URL задан, но "
+                "MCP_OIDC_ISSUER_URL пуст — проверка iss входящих токенов "
+                "невозможна. Задайте MCP_OIDC_ISSUER_URL (iss вашего IdP)."
             )
         return self
 

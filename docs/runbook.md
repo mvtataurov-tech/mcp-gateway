@@ -188,7 +188,10 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/mcp \
 | `/mcp` → 401 с валидным токеном | не совпал `aud` (`MCP_RESOURCE_AUDIENCE`) или `iss` (`MCP_OIDC_ISSUER_URL`, без trailing slash); лог gateway: «JWT не подтверждён ни одним ключом» |
 | `/mcp` → 401, JWKS задан, но токен свежий | рассинхрон часов (>leeway) или IdP отдаёт другой `kid` — rotation fallback пробует все ключи кэша, TTL кэша `MCP_JWKS_CACHE_TTL` |
 | Сервисный вызов без `Authorization` внизу | в логах «Token exchange не настроен» → не заданы все три `MCP_TOKEN_EXCHANGE_*`; или dev-mode passthrough (нет auth-контекста) |
-| `/ready → not_ready` | нет ни legacy-спеки, ни `MCP_SERVICES_CONFIG_PATH`; либо Redis недоступен (проверка в /ready) |
+| `/ready → not_ready` (HTTP **503**) | нет ни legacy-спеки, ни смонтированных сервисов (все спеки битые); либо JWKS/Redis недоступен. K8s httpGet-проба видит 503 и не пускает трафик |
+| Warning на старте «Redis … без TLS» | `backend=redis` и `MCP_REDIS_URL` не `rediss://`: токены в Redis plaintext. Включите TLS + ACL + сетевую изоляцию (docs/state-backends.md, N14) |
+| `invoke_operation → legacy_audience_missing` | token exchange настроен, но `MCP_LEGACY_AUDIENCE` не задан — fail closed. Задайте audience legacy-сервиса (N2) |
+| `rate_limit_backend_unavailable` | Redis лимитера лёг при `MCP_RATE_LIMIT_ON_ERROR=fail_closed`. Проверьте Redis; `fail_open` — осознанное послабление (N6) |
 | Сервис пропущен при старте | «Сервис … пропущен: спека недоступна» — spec_path/spec_url; см. `reports/smoke-gateway.log` |
 | Smoke падает на проверке 5 | мок получил токен, но не тот aud/scope → политики в `examples/services.local.yaml`; смотреть `downstream_auth` в ответе и лог dev-idp (`POST /token grant=… aud=…`) |
 | Порт занят | `GATEWAY_PORT/ORDERS_PORT/CUSTOMERS_PORT/IDP_PORT` — env для smoke.sh |

@@ -115,7 +115,8 @@ def test_readiness_check_with_redis_down(
     _patch_resp_client(monkeypatch, FailingRedis())
 
     response = client.get("/ready")
-    assert response.status_code == 200
+    # FIX(N1): not_ready → HTTP 503 (K8s httpGet-проба видит статус-код).
+    assert response.status_code == 503
     body = response.json()
     assert body["status"] == "not_ready"
     assert "connection refused" in body["error"]
@@ -135,7 +136,8 @@ def test_readiness_not_ready_when_spec_broken(
         return TestClient(create_app())
 
     response = broken_app().get("/ready")
-    assert response.status_code == 200
+    # FIX(N1): сломанная спека → not_ready → HTTP 503.
+    assert response.status_code == 503
     body: dict[str, Any] = response.json()
     assert body["status"] == "not_ready"
     assert "спека" in body["error"].lower()
