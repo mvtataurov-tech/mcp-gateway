@@ -3,6 +3,8 @@ tool call + token exchange, backend=none, изоляция пользовате�
 fail-fast и отсутствие silent fallback, per-pod лимиты, breaker и гигиена логов.
 
 Пункты ТЗ шага I: 1–11 (п.12 — tests/test_helm_render.py).
+Redis-проба /ready идёт через свой RESP-клиент: патчится ``RespClient.from_url``
+в модуле health (пакет ``redis`` из зависимостей убран).
 """
 
 import asyncio
@@ -48,13 +50,24 @@ def _clean_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class FailingRedis:
-    """Заглушка redis.asyncio.Redis, которая падает на ping."""
+    """Заглушка RespClient, которая падает на ping."""
 
     async def ping(self) -> bool:
         raise ConnectionError("connection refused")
 
     async def aclose(self) -> None:
         return None
+
+
+def _patch_health_resp_client(monkeypatch: pytest.MonkeyPatch, factory: Any) -> None:
+    """Подменяем RespClient в модуле health (фабрика from_url → factory(url))."""
+
+    class StubRespClient:
+        @staticmethod
+        def from_url(url: str) -> Any:
+            return factory(url)
+
+    monkeypatch.setattr("mcp_gateway.health.RespClient", StubRespClient)
 
 
 def _billing_policy() -> ServicePolicy:
@@ -145,13 +158,13 @@ def test_start_without_redis_url() -> None:
 
 
 def test_ready_true_without_redis_in_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Пункт 2: /ready=true без Redis; Redis вообще не должен трогаться."""
+    """Пункт 2: /ready=true без Redis; RESP-клиент вообще не должен создаваться."""
     app = create_app()
 
     def boom(url: str) -> Any:
         raise AssertionError("Redis проверен без backend=redis")
 
-    monkeypatch.setattr("redis.asyncio.from_url", boom)
+    _patch_health_resp_client(monkeypatch, boom)
     body = TestClient(app).get("/ready").json()
     assert body == {"status": "ready"}
 
@@ -244,7 +257,7 @@ def test_ready_false_when_redis_backend_and_down(
         return settings
 
     monkeypatch.setattr("mcp_gateway.health.get_settings", mock_settings)
-    monkeypatch.setattr("redis.asyncio.from_url", lambda url: FailingRedis())
+    _patch_health_resp_client(monkeypatch, lambda url: FailingRedis())
 
     body = TestClient(create_app()).get("/ready").json()
     assert body["status"] == "not_ready"

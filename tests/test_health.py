@@ -4,6 +4,9 @@
 когда какой-то backend=redis (TOKEN_CACHE_BACKEND или RATE_LIMIT_BACKEND);
 в baseline memory/local Redis не требуется. Спека — фикстура, JWKS-probe
 и кэш проверок — юнит-тесты фабрики роутера.
+
+Redis-проба идёт через свой RESP-клиент: в тестах патчится фабрика
+``RespClient.from_url`` внутри модуля health (пакет ``redis`` больше не нужен).
 """
 
 from typing import Any
@@ -33,7 +36,7 @@ def client() -> TestClient:
 
 
 class FakeRedis:
-    """Заглушка redis.asyncio.Redis с успешным ping."""
+    """Заглушка RespClient с успешным ping."""
 
     async def ping(self) -> bool:
         return True
@@ -43,10 +46,21 @@ class FakeRedis:
 
 
 class FailingRedis(FakeRedis):
-    """Заглушка Redis, который падает на ping."""
+    """Заглушка RespClient, который падает на ping."""
 
     async def ping(self) -> bool:
         raise ConnectionError("connection refused")
+
+
+def _patch_resp_client(monkeypatch: pytest.MonkeyPatch, client_stub: Any) -> None:
+    """health._check_redis создаёт клиент через RespClient.from_url — патчим фабрику."""
+
+    class StubRespClient:
+        @staticmethod
+        def from_url(url: str) -> Any:
+            return client_stub
+
+    monkeypatch.setattr("mcp_gateway.health.RespClient", StubRespClient)
 
 
 def test_health_check(client: TestClient) -> None:
@@ -78,8 +92,7 @@ def test_readiness_check_with_redis_ok(client: TestClient, monkeypatch: pytest.M
         return settings
 
     monkeypatch.setattr("mcp_gateway.health.get_settings", mock_settings)
-    # redis.from_url — синхронная фабрика; патчим её в модуле redis.asyncio.
-    monkeypatch.setattr("redis.asyncio.from_url", lambda url: FakeRedis())
+    _patch_resp_client(monkeypatch, FakeRedis())
 
     response = client.get("/ready")
     assert response.status_code == 200
@@ -96,7 +109,7 @@ def test_readiness_check_with_redis_down(
         return settings
 
     monkeypatch.setattr("mcp_gateway.health.get_settings", mock_settings)
-    monkeypatch.setattr("redis.asyncio.from_url", lambda url: FailingRedis())
+    _patch_resp_client(monkeypatch, FailingRedis())
 
     response = client.get("/ready")
     assert response.status_code == 200
