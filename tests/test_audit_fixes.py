@@ -216,7 +216,8 @@ async def test_n2_create_server_wires_legacy_client(
     exchange = StubExchange()
 
     # audience задан → hook-клиент (есть event_hooks), флаг False.
-    server.create_server(
+    # FIX(async-spec): create_server — корутина (async mount_services).
+    await server.create_server(
         spec=fixture_spec,
         settings=_settings(legacy_audience="legacy-api"),
         token_exchange=exchange,  # type: ignore[arg-type]
@@ -226,7 +227,7 @@ async def test_n2_create_server_wires_legacy_client(
 
     # audience не задан → fail closed флаг True.
     captured_kwargs.clear()
-    server.create_server(
+    await server.create_server(
         spec=fixture_spec,
         settings=_settings(legacy_audience=None),
         token_exchange=exchange,  # type: ignore[arg-type]
@@ -521,7 +522,8 @@ async def test_n7_cleanup_closes_service_and_internal_clients(
     }
     policy = ServicePolicy(name="orders", base_url="http://orders.test", audience="orders-api")
     cleanup: list[Any] = []
-    server.create_server(
+    # FIX(async-spec): create_server — корутина (async mount_services).
+    await server.create_server(
         spec=orders_spec,
         services=[policy],
         service_specs={"orders": orders_spec},
@@ -760,7 +762,7 @@ def test_n12_invalid_base_url_rejected(tmp_path: Path, bad_url: str) -> None:
         "services:\n"
         "  - name: orders\n"
         f"    base_url: {bad_url}\n"
-        "    audience: orders-api\n",
+        "    audience: a\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="base_url"):
@@ -914,7 +916,7 @@ def test_n18_hint_included_before_cap() -> None:
     full = shape_payload(payload, limit=5, max_chars=10**9)
     assert "hint" in full
     with_hint = len(json.dumps(full, ensure_ascii=False))
-    no_hint = len(json.dumps({k: v for k, v in full.items() if k != "hint"}, ensure_ascii=False))
+    no_hint = len(json.dumps(payload[:5], ensure_ascii=False))
     # Кап между длиной без hint и с hint: после фикса hint учтён → кап срабатывает.
     mid = (no_hint + with_hint) // 2
     result = shape_payload(payload, limit=5, max_chars=mid)
@@ -947,14 +949,16 @@ def test_n19_jwks_with_issuer_ok() -> None:
 # --- N20: лимит размера спеки -------------------------------------------------
 
 
-def test_n20_oversized_file_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_n20_oversized_file_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    # FIX(async-spec): load_spec — корутина (httpx.AsyncClient).
     monkeypatch.setattr("mcp_gateway.spec_loader.MAX_SPEC_BYTES", 10)
     settings = _settings(openapi_spec_path=str(SPEC_PATH))
     with pytest.raises(ValueError, match="слишком большая"):
-        load_spec(settings)
+        await load_spec(settings)
 
 
-def test_n20_oversized_url_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_n20_oversized_url_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    # FIX(async-spec): патчим AsyncClient вместо httpx.get — загрузка стала async.
     monkeypatch.setattr("mcp_gateway.spec_loader.MAX_SPEC_BYTES", 10)
 
     class FakeResponse:
@@ -964,7 +968,19 @@ def test_n20_oversized_url_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
         def raise_for_status(self) -> None:
             return None
 
-    monkeypatch.setattr("mcp_gateway.spec_loader.httpx.get", lambda *a, **k: FakeResponse())
+    class FakeAsyncClient:
+        async def __aenter__(self) -> "FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        async def get(self, url: str) -> FakeResponse:
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        "mcp_gateway.spec_loader.httpx.AsyncClient", lambda **kwargs: FakeAsyncClient()
+    )
     settings = _settings(openapi_spec_url="http://spec.internal/openapi.json")
     with pytest.raises(ValueError, match="слишком большая"):
-        load_spec(settings)
+        await load_spec(settings)

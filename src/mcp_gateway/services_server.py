@@ -5,6 +5,10 @@
 ``root.mount(service_mcp, prefix="<name>")``. Транспорт, регистрация инструментов,
 парсинг спеки и route maps — заслуга fastmcp; кастомны только политики токенов
 и route maps с учётом ``expose_destructive``.
+
+FIX(async-spec): load_policy_spec/mount_services — корутины (httpx.AsyncClient
+вместо блокирующего httpx.get): синхронный GET по spec_url замораживал бы весь
+event loop gateway'а на время загрузки спеки сервиса.
 """
 
 import logging
@@ -26,18 +30,23 @@ from .token_exchange import TokenExchangeClient
 logger = logging.getLogger(__name__)
 
 
-def load_policy_spec(policy: ServicePolicy) -> dict[str, Any] | None:
+async def load_policy_spec(policy: ServicePolicy) -> dict[str, Any] | None:
     """Спека сервиса из spec_path (приоритет) или spec_url; None при сбое.
 
     Сломанная спека одного сервиса не роняет gateway — только логируется,
     сервис пропускается (тот же принцип, что у legacy-пути в server.py).
+
+    FIX(async-spec): ``async def`` + httpx.AsyncClient вместо синхронного
+    httpx.get — загрузка спеки по URL не блокирует event loop.
     """
     try:
         if policy.spec_path:
             raw = Path(policy.spec_path).read_text(encoding="utf-8")
             source = policy.spec_path
         elif policy.spec_url:
-            response = httpx.get(policy.spec_url, timeout=policy.timeout)
+            # FIX(async-spec): async-загрузка спеки по URL (AsyncClient вместо httpx.get).
+            async with httpx.AsyncClient(timeout=policy.timeout) as client:
+                response = await client.get(policy.spec_url)
             response.raise_for_status()
             raw = response.text
             source = policy.spec_url
@@ -95,7 +104,7 @@ def create_service_server(
     )
 
 
-def mount_services(
+async def mount_services(
     root: FastMCP,
     policies: list[ServicePolicy],
     *,
@@ -119,10 +128,13 @@ def mount_services(
 
     FIX(S3): ``breaker_registry`` пробрасывается в create_service_server —
     breaker'ы сервисов агрегируются в readiness /ready.
+
+    FIX(async-spec): ``async def`` — load_policy_spec теперь корутина
+    (httpx.AsyncClient), вызовы грузятся через await.
     """
     mounted: list[FastMCP] = []
     for policy in policies:
-        spec = (specs or {}).get(policy.name) or load_policy_spec(policy)
+        spec = (specs or {}).get(policy.name) or await load_policy_spec(policy)
         if spec is None:
             logger.warning("Сервис %r пропущен: спека недоступна", policy.name)
             continue

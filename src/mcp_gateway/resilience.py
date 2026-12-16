@@ -41,6 +41,11 @@ class CircuitBreaker:
     атомарны под ``asyncio.Lock`` (по смыслу — CAS: состояние меняется вместе
     с меткой «probe запущен»). Ровно один запрос проходит как probe; остальные
     параллельные получают CircuitOpenError, пока probe не завершится.
+
+    FIX(cancelled-probe): сброс _probe_in_flight гарантирован try/finally —
+    отмена probe-задачи (shutdown/timeout вызывающего), даже доставленная на
+    ``await self._lock`` внутри except-обработчика, не оставляет флаг залипшим:
+    breaker в half_open не вечно отдаёт CircuitOpenError без попыток восстановления.
     """
 
     def __init__(
@@ -122,6 +127,22 @@ class CircuitBreaker:
                 self._state = "closed"
                 self._failures = 0
             return result
+        finally:
+            # FIX(cancelled-probe/finally): гарантия сброса probe-флага. Отмена,
+            # доставленная на `await self._lock` ВНУТРИ except/else-обработчика
+            # (зазор между выходом из try и сбросом _probe_in_flight), прерывала
+            # сам обработчик — флаг залипал навсегда, и breaker в half_open вечно
+            # отдавал CircuitOpenError даже после восстановления downstream.
+            # В нормальных ветках флаг уже снят — здесь это no-op. shield:
+            # повторная отмена во время захвата лока не прерывает сброс (он
+            # завершится фоновой задачей _release_probe).
+            if is_probe and self._probe_in_flight:
+                await asyncio.shield(self._release_probe())
+
+    async def _release_probe(self) -> None:
+        """Снять probe-флаг под локом (идемпотентно; страховка finally в call())."""
+        async with self._lock:
+            self._probe_in_flight = False
 
     def _on_failure(self) -> None:  # pragma: no cover — запасной хук для тестов
         self._failures += 1
@@ -156,7 +177,7 @@ class CircuitBreakerRegistry:
         self._breakers: list[CircuitBreaker] = []
 
     def register(self, breaker: CircuitBreaker) -> None:
-        """Добавляет breaker под наблюдение readiness-пробы.
+        """Добавить breaker под наблюдение readiness-пробы.
 
         Args:
             breaker: Экземпляр ``CircuitBreaker``, созданный при сборке

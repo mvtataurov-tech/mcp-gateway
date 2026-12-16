@@ -29,13 +29,20 @@ FIX(S2/S3) wiring (create_app / create_server):
     per-service, billing-executor); любой breaker в состоянии open → /ready
     отдаёт 503, и Kubernetes выводит pod из балансировки, пока downstream не
     восстановится (half_open probe отказом не считается — см. resilience.py).
+
+FIX(async-spec): load_spec/mount_services/create_server — корутины (async-загрузка
+спеки через httpx.AsyncClient вместо блокирующего httpx.get). create_app остаётся
+синхронной точкой входа (main(), TestClient, scripts) — async-сборка дефолтного
+сервера исполняется через _run_build.
 """
 
+import asyncio
 import logging
 import signal
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 import uvicorn
@@ -82,6 +89,31 @@ logger = logging.getLogger(__name__)
 
 # Алиас для существующих тестов/отладки; источник истины — route_maps.py.
 ROUTE_MAPS: list[RouteMap] = BASE_ROUTE_MAPS
+
+T = TypeVar("T")
+
+
+def _run_build(coro: Coroutine[Any, Any, T]) -> T:
+    """Исполняет корутину сборки из синхронной фабрики create_app.
+
+    FIX(async-spec): load_spec/mount_services/create_server стали асинхронными
+    (httpx.AsyncClient вместо блокирующего httpx.get), но create_app остаётся
+    синхронной точкой входа (main(), TestClient-тесты, scripts/check_auth_flow).
+    Без запущенного loop'а корутина исполняется через asyncio.run; если create_app
+    вызвали изнутри работающего loop'а — блокирующий wait внутри чужого loop'а
+    невозможен, поэтому сборка уезжает в отдельный поток со своим loop'ом.
+
+    Loop-safety: все создаваемые при сборке объекты (httpx.AsyncClient, FastMCP,
+    RespClient с asyncio.Lock) ленивы к соединениям — привязка к loop'у происходит
+    при первом использовании, а не при создании, поэтому cross-loop передача
+    результатов сборки безопасна.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
 
 
 def _base_url(spec: dict[str, Any]) -> str | None:
@@ -171,7 +203,7 @@ def _build_token_exchange(
     )
 
 
-def create_server(
+async def create_server(
     spec: dict[str, Any] | None = None,
     *,
     client: httpx.AsyncClient | None = None,
@@ -207,6 +239,10 @@ def create_server(
     FIX(S3): ``breaker_registry`` — реестр readiness-пробы /ready; legacy-
     breaker регистрируется здесь же и пробрасывается в billing-tools и
     смонтированные сервисы (их breaker'ы агрегируются в /ready → 503 при open).
+
+    FIX(async-spec): ``async def`` — mount_services грузит спеки сервисов через
+    httpx.AsyncClient; вызывающая сторона обязана await'нуть (create_app делает
+    это через _run_build, тесты — напрямую).
     """
     settings = settings or get_settings()
     registry = metrics if metrics is not None else MetricsRegistry()
@@ -299,7 +335,8 @@ def create_server(
 
     mounted: list[FastMCP] = []
     if services:
-        mounted = mount_services(
+        # FIX(async-spec): mount_services — корутина (async-загрузка спеки сервисов).
+        mounted = await mount_services(
             mcp,
             list(services),
             token_exchange=token_exchange,
@@ -350,7 +387,11 @@ def create_app(
     spec: dict[str, Any] | None = None,
     server: FastMCP | None = None,
 ) -> FastAPI:
-    """Создаёт основное ASGI-приложение (FastAPI) для запуска через uvicorn."""
+    """Создаёт основное ASGI-приложение (FastAPI) для запуска через uvicorn.
+
+    FIX(async-spec): остаётся синхронной фабрикой (main(), TestClient, scripts),
+    хотя сборка дефолтного сервера внутри асинхронна — исполняется через _run_build.
+    """
     settings = get_settings()
     cleanup: list[Callable[[], Awaitable[None]]] = []
 
@@ -363,78 +404,94 @@ def create_app(
     # breaker'ов) и в health-router (/ready → 503 при любом open-breaker).
     cb_registry = CircuitBreakerRegistry()
     if server is None:
-        policies = load_service_policies(settings.services_config_path)
-        token_exchange = _build_token_exchange(settings, registry)
-        logger.info("State backends: %s", describe_backends(settings))
-        # FIX(N14): warning при backend=redis и URL без TLS (токены plaintext).
-        warn_if_redis_insecure(settings)
 
-        # Rate limit: off → лимитера нет вовсе; local/redis → общий backend
-        # (одно соединение Redis на процесс при backend=redis).
-        rate_limiter: RateLimiter | None = None
-        rl_backend: Any = None
-        limiter_factory: Callable[[ServicePolicy], Any] | None = None
-        if settings.rate_limit_backend != "off":
-            rl_backend = build_rate_limiter_backend(settings)
-            rate_limiter = RateLimiter(
-                limit=settings.rate_limit_rpm,
-                window_seconds=float(settings.rate_limit_window),
-                backend=rl_backend,
-                # FIX(N6): явная политика при сбое backend'а + метрика.
-                on_error=settings.rate_limit_on_error,
-                metrics=registry,
-            )
+        async def _build_default_server() -> tuple[FastMCP, dict[str, Any] | None]:
+            """Сборка сервера из конфигурации (async — FIX(async-spec)).
 
-            def limiter_factory(policy: ServicePolicy) -> RateLimiter | None:
-                """Per-service лимитер: override из политики или глобальный дефолт.
+            load_spec/mount_services/create_server корутины (httpx.AsyncClient
+            вместо блокирующего httpx.get), поэтому вся сборка дефолтного
+            сервера — корутина; policies/jwks_probe/spec обновляются через
+            nonlocal и возвращаются наружу вместе с сервером.
+            """
+            nonlocal policies, jwks_probe, spec
 
-                Namespace = имя сервиса: счётчики разных сервисов не пересекаются.
-                Backend общий (одно соединение на процесс, не на сервис).
-                """
-                return RateLimiter(
-                    limit=policy.rate_limit_per_minute or settings.rate_limit_rpm,
+            policies = load_service_policies(settings.services_config_path)
+            token_exchange = _build_token_exchange(settings, registry)
+            logger.info("State backends: %s", describe_backends(settings))
+            # FIX(N14): warning при backend=redis и URL без TLS (токены plaintext).
+            warn_if_redis_insecure(settings)
+
+            # Rate limit: off → лимитера нет вовсе; local/redis → общий backend
+            # (одно соединение Redis на процесс при backend=redis).
+            rate_limiter: RateLimiter | None = None
+            rl_backend: Any = None
+            limiter_factory: Callable[[ServicePolicy], Any] | None = None
+            if settings.rate_limit_backend != "off":
+                rl_backend = build_rate_limiter_backend(settings)
+                rate_limiter = RateLimiter(
+                    limit=settings.rate_limit_rpm,
                     window_seconds=float(settings.rate_limit_window),
-                    namespace=policy.name,
                     backend=rl_backend,
+                    # FIX(N6): явная политика при сбое backend'а + метрика.
                     on_error=settings.rate_limit_on_error,
                     metrics=registry,
                 )
 
-        # Свой RESP-клиент redis-бэкендов + httpx-клиент token exchange —
-        # закрываем при остановке (без aclose() объекты пропускаются).
-        _register_backend_cleanup(
-            cleanup,
-            rl_backend,
-            token_exchange.cache if token_exchange is not None else None,
-            token_exchange,
-        )
+                def limiter_factory(policy: ServicePolicy) -> RateLimiter | None:
+                    """Per-service лимитер: override из политики или глобальный дефолт.
 
-        auth_provider = build_auth_provider(settings)
-        if settings.oidc_jwks_url:
-            # Шаг 7: readiness проверяет доступность JWKS IdP; результат
-            # кэшируется на checks_cache_ttl секунд внутри роутера.
-            jwks_probe = _make_jwks_probe(settings.oidc_jwks_url)
+                    Namespace = имя сервиса: счётчики разных сервисов не пересекаются.
+                    Backend общий (одно соединение на процесс, не на сервис).
+                    """
+                    return RateLimiter(
+                        limit=policy.rate_limit_per_minute or settings.rate_limit_rpm,
+                        window_seconds=float(settings.rate_limit_window),
+                        namespace=policy.name,
+                        backend=rl_backend,
+                        on_error=settings.rate_limit_on_error,
+                        metrics=registry,
+                    )
 
-        if spec is None:
-            try:
-                spec = load_spec(settings)
-            except Exception as exc:  # noqa: BLE001 — спека сломана ≠ сервер не стартует
-                logger.warning("Спека не загружена (%s) — только meta-tools", exc)
-                spec = None
-        # FIX(N2/N7): клиент строит create_server (legacy auth-hook при настроенном
-        # exchange) и сам регистрирует его в cleanup-стеке — здесь не создаём.
-        server = create_server(
-            spec=spec,
-            settings=settings,
-            services=policies,
-            token_exchange=token_exchange,
-            rate_limiter=rate_limiter,
-            rate_limiter_factory=limiter_factory,
-            auth_provider=auth_provider,
-            metrics=registry,
-            cleanup=cleanup,
-            breaker_registry=cb_registry,
-        )
+            # Свой RESP-клиент redis-бэкендов + httpx-клиент token exchange —
+            # закрываем при остановке (без aclose() объекты пропускаются).
+            _register_backend_cleanup(
+                cleanup,
+                rl_backend,
+                token_exchange.cache if token_exchange is not None else None,
+                token_exchange,
+            )
+
+            auth_provider = build_auth_provider(settings)
+            if settings.oidc_jwks_url:
+                # Шаг 7: readiness проверяет доступность JWKS IdP; результат
+                # кэшируется на checks_cache_ttl секунд внутри роутера.
+                jwks_probe = _make_jwks_probe(settings.oidc_jwks_url)
+
+            if spec is None:
+                try:
+                    # FIX(async-spec): async-загрузка спеки — httpx.get блокировал бы event loop.
+                    spec = await load_spec(settings)
+                except Exception as exc:  # noqa: BLE001 — спека сломана ≠ сервер не стартует
+                    logger.warning("Спека не загружена (%s) — только meta-tools", exc)
+                    spec = None
+            # FIX(N2/N7): клиент строит create_server (legacy auth-hook при настроенном
+            # exchange) и сам регистрирует его в cleanup-стеке — здесь не создаём.
+            built = await create_server(
+                spec=spec,
+                settings=settings,
+                services=policies,
+                token_exchange=token_exchange,
+                rate_limiter=rate_limiter,
+                rate_limiter_factory=limiter_factory,
+                auth_provider=auth_provider,
+                metrics=registry,
+                cleanup=cleanup,
+                breaker_registry=cb_registry,
+            )
+            return built, spec
+
+        # FIX(async-spec): синхронная точка входа исполняет async-сборку здесь.
+        server, spec = _run_build(_build_default_server())
 
     # Streamable HTTP транспорт MCP (не stdio). Stateless — несколько реплик
     # в K8s без sticky-сессий. Внутри mcp_app роут уже "/mcp"
@@ -446,10 +503,9 @@ def create_app(
         server=server,
         streamable_http_path="/mcp",
         stateless_http=True,
-        # FIX: fastmcp 2.14+ включает auth-middleware (401 без Bearer,
-        # RequireAuthMiddleware, проброс AccessToken в contextvar) только
-        # при явном auth=; без него /mcp оставался открытым, а executor
-        # работал в passthrough без обменного токена.
+        # FIX: fastmcp 2.14+ включает auth-middleware (401 без Bearer, RequireAuthMiddleware,
+        # проброс AccessToken в contextvar) только при явном auth=; без него /mcp
+        # оставался открытым, а executor работал в passthrough без обменного токена.
         auth=server.auth,
     )
 
