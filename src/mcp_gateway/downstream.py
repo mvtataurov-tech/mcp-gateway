@@ -64,7 +64,9 @@ def set_current_client_ip(ip: str | None) -> Token[str | None]:
     """Ставит IP клиента текущего запроса в contextvar.
 
     Args:
-        ip: Адрес клиента (``Request.client.host``) или None, если неизвестен.
+        ip: Адрес клиента (``Request.client.host`` либо X-Forwarded-For /
+            X-Real-IP от доверенного прокси — см. server._extract_client_ip,
+            FIX 2.1) или None, если неизвестен.
 
     Returns:
         Токен ContextVar для ``reset_current_client_ip``.

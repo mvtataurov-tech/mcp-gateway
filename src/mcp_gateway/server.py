@@ -24,7 +24,10 @@ Redis-клиенты бэкендов — свой RESP-клиент (resp_clien
 FIX(S2/S3) wiring (create_app / create_server):
   * http-middleware ставит IP клиента из Starlette Request в contextvar
     (downstream.set_current_client_ip) — fallback-ключ rate-limiter'а, когда у
-    токена нет client_id/sub; без него ip:-ветка resolve_caller_key мертва;
+    токена нет client_id/sub; без него ip:-ветка resolve_caller_key мертва.
+    FIX(2.1): за балансировщиком request.client.host — адрес прокси, поэтому
+    IP извлекается через _extract_client_ip (X-Forwarded-For / X-Real-IP при
+    MCP_TRUST_PROXY_HEADERS=true и доверенном peer из MCP_TRUSTED_PROXIES);
   * CircuitBreakerRegistry агрегирует breaker'ы всех сервисов (legacy,
     per-service, billing-executor); любой breaker в состоянии open → /ready
     отдаёт 503, и Kubernetes выводит pod из балансировки, пока downstream не
@@ -37,6 +40,7 @@ FIX(async-spec): load_spec/mount_services/create_server — корутины (as
 """
 
 import asyncio
+import ipaddress
 import logging
 import signal
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
@@ -148,6 +152,59 @@ def _make_jwks_probe(jwks_url: str) -> Callable[[], Awaitable[None]]:
             response.raise_for_status()
 
     return probe
+
+
+def _valid_ip(candidate: str) -> bool:
+    """Корректный ли IP-адрес (валидация заголовков прокси, FIX 2.1)."""
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    return True
+
+
+def _extract_client_ip(request: Request, settings: Settings) -> str | None:
+    """IP клиента с учётом заголовков доверенного прокси (FIX 2.1).
+
+    За балансировщиком (Nginx/ALB) ``request.client.host`` — адрес самого
+    прокси: все клиенты попадают в один бакет ``ip:<proxy_ip>`` rate-limiter'а.
+    При ``trust_proxy_headers=true`` IP берётся из X-Forwarded-For / X-Real-IP,
+    но только если запрос пришёл с доверенного прокси (peer входит в
+    ``trusted_proxies``, либо список пуст — доверяем любому peer при явном
+    флаге). Значение заголовка валидируется как IP: мусорная подделка не
+    попадает в ключ лимитера и откатывается на client.host.
+
+    Returns:
+        IP клиента либо None, если неизвестен (нет client и нет заголовков).
+    """
+    peer = request.client.host if request.client else None
+    trusted_peer = (
+        not settings.trusted_proxies
+        or (peer is not None and peer in settings.trusted_proxies)
+    )
+    if settings.trust_proxy_headers and trusted_peer:
+        forwarded_for = request.headers.get("X-Forwarded-For")
+        if forwarded_for:
+            # Берём первый (самый левый) адрес — это оригинальный клиент.
+            candidate = forwarded_for.split(",")[0].strip()
+            if _valid_ip(candidate):
+                return candidate
+            logger.warning(
+                "X-Forwarded-For: некорректный IP %r (peer=%s) — откат на client.host",
+                candidate,
+                peer,
+            )
+        real_ip = request.headers.get("X-Real-IP")
+        if real_ip:
+            candidate = real_ip.strip()
+            if _valid_ip(candidate):
+                return candidate
+            logger.warning(
+                "X-Real-IP: некорректный IP %r (peer=%s) — откат на client.host",
+                candidate,
+                peer,
+            )
+    return peer
 
 
 def _register_backend_cleanup(cleanup: list[Callable[[], Awaitable[None]]], *backends: Any) -> None:
@@ -521,12 +578,16 @@ def create_app(
     # ASGI-request того же task chain, поэтому contextvar виден downstream-hook'
     # и DownstreamExecutor'у. Reset в finally — токен ContextVar возвращается
     # к предыдущему значению (loop-safety при параллельных запросах).
+    # FIX(2.1): за балансировщиком request.client.host — адрес прокси; IP
+    # извлекается через _extract_client_ip (X-Forwarded-For / X-Real-IP при
+    # trust_proxy_headers и доверенном peer), иначе все клиенты делили бы
+    # один бакет ip:<proxy_ip>.
     @app.middleware("http")
     async def _client_ip_middleware(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         """Ставит IP клиента в contextvar для rate-limiter'а downstream."""
-        token = set_current_client_ip(request.client.host if request.client else None)
+        token = set_current_client_ip(_extract_client_ip(request, settings))
         try:
             return await call_next(request)
         finally:
