@@ -63,6 +63,18 @@ class FakeRedisClient:
     async def ttl(self, key: str) -> int:
         return self.ttls.get(key, -1)
 
+    async def eval(self, script: str, numkeys: int, *args: object) -> int:
+        # FIX(N5): семантика Lua-скрипта RedisRateLimiter — INCR + условный
+        # EXPIRE (только при первом инкременте) единым атомарным сообщением.
+        assert numkeys == 1
+        key = str(args[0])
+        ttl = int(args[1])
+        count = self.counters.get(key, 0) + 1
+        self.counters[key] = count
+        if count == 1:
+            self.ttls[key] = ttl
+        return count
+
 
 # --- MemoryTTLCache -------------------------------------------------------------------
 
@@ -87,7 +99,7 @@ async def test_memory_cache_ttl_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_memory_cache_bounded_eviction() -> None:
     cache = MemoryTTLCache(max_entries=3)
     for i in range(4):
-        await cache.set(f"k{i}", "v", ttl_seconds=60)
+        await cache.set(f"k{i}", f"v{i}", ttl_seconds=60)
     assert len(cache) == 3
     assert await cache.get("k0") is None  # самая старая вытеснена
     assert await cache.get("k3") == "v"
@@ -194,8 +206,7 @@ def test_build_token_cache_by_backend() -> None:
 
 def test_build_rate_limiter_by_backend() -> None:
     assert isinstance(
-        build_rate_limiter_backend(_settings(rate_limit_backend="off")),
-        DisabledRateLimiter,
+        build_rate_limiter_backend(_settings(rate_limit_backend="off")), DisabledRateLimiter
     )
     assert isinstance(
         build_rate_limiter_backend(_settings(rate_limit_backend="local")),
