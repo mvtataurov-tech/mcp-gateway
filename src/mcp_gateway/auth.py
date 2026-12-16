@@ -111,6 +111,9 @@ class AuthFailureLimiter:
                 self._state.pop(next(iter(self._state)))  # самый старый
             self._state[key] = (now, 1)
         else:
+            # FIX(audit7-6): обновлённый ключ — в конец порядка (вытесняется самый давно
+            # неактивный, а не самый давно вставленный).
+            self._state.pop(key, None)
             self._state[key] = (entry[0], entry[1] + 1)
 
 
@@ -352,6 +355,15 @@ class JwksCache:
             self._expires_at = now + self._ttl
             self._last_success = now
             logger.debug("JWKS 304 Not Modified — ключи не изменились, TTL продлён")
+            return None
+        # FIX(audit7-5): документ без пригодных ключей (IdP вернул 200 с пустым/битым
+        # телом) не заменяет непустой кэш — иначе все токены отклонялись бы до TTL.
+        # Ключи считаются «не обновлёнными»: _last_success не двигаем, предел
+        # устаревания (jwks_max_stale) продолжает работать.
+        raw_keys = result.data.get("keys") if isinstance(result.data, dict) else None
+        if self._entries and not (isinstance(raw_keys, list) and raw_keys):
+            logger.error("JWKS: ответ IdP без ключей — прежний кэш сохранён")
+            self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
             return None
         count = self._store(result.data)
         self._etag = result.etag

@@ -40,7 +40,7 @@ import logging
 import ssl
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -106,9 +106,10 @@ class RedisEndpoint:
             host=host,
             port=parsed.port or 6379,
             db=db,
-            password=parsed.password,
+            # FIX(audit7-1): urlparse не декодирует userinfo — «p%40ss» уходило в AUTH как есть.
+            password=unquote(parsed.password) if parsed.password is not None else None,
             tls=tls,
-            username=parsed.username,
+            username=unquote(parsed.username) if parsed.username else None,
         )
 
 
@@ -329,6 +330,12 @@ class RespClient:
                 # без повтора: команда могла уже исполниться на сервере.
                 await self._drop()
                 raise
+            except (ValueError, NotImplementedError, UnicodeDecodeError) as exc:
+                # FIX(audit7-2): нарушение протокола RESP (битый кадр, слишком длинная
+                # строка) оставляло непрочитанный хвост в сокете — следующая команда
+                # получала чужой ответ. Соединение сбрасываем, повтор не делаем.
+                await self._drop()
+                raise ConnectionError(f"RESP {name}: нарушение протокола ответа") from exc
             except (OSError, EOFError) as exc:
                 await self._drop()
                 # FIX(N5): повторяем только идемпотентное чтение или если
