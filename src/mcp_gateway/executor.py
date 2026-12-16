@@ -10,7 +10,10 @@ X-API-Version (из политики) и X-Request-ID (генерится на �
 
 Пайплайн ``call()``:
   1. REQUIRED_SCOPES gate (scopes вызывающего);
-  2. Rate limit по client_id (backend off|local|redis; namespace = сервис);
+  2. Rate limit по ключу вызывающего — FIX(S2): тот же резолв, что и в
+     downstream-hook'е (client_id → sub claim → IP запроса; общий
+     "anonymous"-бакет неallows исчерпать квоту всех); backend off|local|redis,
+     namespace = сервис;
   3. Token exchange через breaker + retry (transport / 5xx IdP); tenant из
      claims уходит в ключ кэша обменного токена;
   4. HTTP-вызов с timeout; идемпотентные методы (GET/HEAD) получают один
@@ -31,7 +34,12 @@ from typing import Any
 
 import httpx
 
-from .downstream import InsufficientScopesError, RateLimitedError
+from .downstream import (
+    InsufficientScopesError,
+    RateLimitedError,
+    UnidentifiableCallerError,
+    resolve_caller_key,
+)
 from .metrics import MetricsRegistry
 from .resilience import CircuitBreaker, CircuitBreakerRegistry, retry_async
 from .service_policy import ServicePolicy
@@ -192,10 +200,18 @@ class DownstreamExecutor:
                     policy.name, list(self._required_scopes), sorted(context.scopes)
                 )
             # 2. Rate limit по вызывающему (backend off|local|redis).
+            # FIX(S2): ключ резолвится тем же resolve_caller_key, что и в
+            # downstream-hook'е: client_id → sub claim → IP запроса. Дефолтный
+            # "anonymous" ExecutorContext.client_id больше не общий бакет —
+            # плейсхолдер уходит на sub/ip; при отсутствии всех источников
+            # вызов отклоняется, а не делит квоту со всеми.
             if self._rate_limiter is not None:
-                result = await self._rate_limiter.check(context.client_id)
+                caller_key = resolve_caller_key(context)
+                if caller_key is None:
+                    raise UnidentifiableCallerError(policy.name)
+                result = await self._rate_limiter.check(caller_key)
                 if not result.allowed:
-                    raise RateLimitedError(context.client_id, result.retry_after)
+                    raise RateLimitedError(caller_key, result.retry_after)
             # Скрытые параметры: tenant из claims, не из схемы tool'а.
             raw_tenant = context.claims.get("tenant_id")
             if raw_tenant:

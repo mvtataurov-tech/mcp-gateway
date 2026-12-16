@@ -9,7 +9,8 @@ MCP-вызова (``get_access_token()`` — contextvar, который запо
    FIX(S2): ключ строится как client_id → sub claim → IP запроса (contextvar,
    ставит middleware в server.py); общего "anonymous"-бакета больше нет —
    исчерпать лимит всех через него нельзя. Валидный JWT без identity и без
-   IP отклоняется (UnidentifiableCallerError).
+   IP отклоняется (UnidentifiableCallerError). Тот же резолв ключа
+   использует DownstreamExecutor (executor.py) на своём пути rate-limit.
 3. Scopes по методу: GET/HEAD → scopes_read, остальные → scopes_write.
 4. Token exchange (subject = входящий токен пользователя) через breaker+retry;
    ретраятся только транспортные ошибки и 5xx IdP (RetryableTokenExchangeError);
@@ -52,9 +53,11 @@ logger = logging.getLogger(__name__)
 _client_ip_var: ContextVar[str | None] = ContextVar("mcp_gateway_client_ip", default=None)
 
 # Значения client_id, которые считаем отсутствующей identity: auth.py ставит
-# "unknown" последним fallback'ом AccessToken.client_id — общий бакет "unknown"
-# так же allows исчерпание лимита всем, как и "anonymous".
-_PLACEHOLDER_CLIENT_IDS = frozenset({"", "unknown"})
+# "unknown" последним fallback'ом AccessToken.client_id, а DownstreamExecutor
+# (executor.py) — "anonymous" при отсутствии auth-контекста. Общий бакет
+# любого из этих значений так же allows исчерпание лимита всем, как и
+# "anonymous", поэтому все плейсхолдеры трактуются как «identity нет».
+_PLACEHOLDER_CLIENT_IDS = frozenset({"", "unknown", "anonymous"})
 
 
 def set_current_client_ip(ip: str | None) -> Token[str | None]:
@@ -241,7 +244,8 @@ def resolve_caller_key(access: Any) -> str | None:
     неймспейсят источник identity, чтобы разные субъекты не коллидировали.
 
     Args:
-        access: AccessToken fastmcp (или дакл-тип с client_id/claims).
+        access: AccessToken fastmcp (или дакл-тип с client_id/claims;
+            ExecutorContext из executor.py совместим по атрибутам).
 
     Returns:
         Строка-ключ либо None, если identity неразрешима — вызывающая сторона
