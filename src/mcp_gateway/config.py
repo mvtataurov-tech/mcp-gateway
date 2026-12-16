@@ -22,6 +22,7 @@ Backend=redis требует ``redis_url`` — валидатор роняет �
 
 from functools import lru_cache
 from typing import Annotated, Literal
+from urllib.parse import urlparse
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -29,6 +30,25 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 # FIX: whitelist асимметричных алгоритмов JWT для валидатора jwt_algorithm —
 # явный запрет "none" и симметричных HS* (защита от Algorithm Confusion).
 _ALLOWED_JWT_ALGORITHMS = frozenset({"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"})
+
+
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def check_secure_url(url: str, label: str) -> None:
+    """FIX(audit2-8): ValueError, если URL не https (localhost допускается).
+
+    Секреты клиента и токены нельзя отправлять по открытому HTTP. Исключение —
+    loopback для локальной разработки; прочее — через MCP_ALLOW_INSECURE_URLS.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme == "https":
+        return
+    if parsed.scheme == "http" and (parsed.hostname or "") in _LOCAL_HOSTS:
+        return
+    raise ValueError(
+        f"{label}={url!r}: требуется https:// (для dev — MCP_ALLOW_INSECURE_URLS=true)"
+    )
 
 
 class Settings(BaseSettings):
@@ -96,6 +116,26 @@ class Settings(BaseSettings):
     # — только при документированном расхождении часов. Переопределение:
     # MCP_JWT_LEEWAY (см. также дефолт GatewayAuthProvider.leeway).
     jwt_leeway: int = 10
+    # FIX(audit2-6): опциональная проверка заголовка typ (RFC 9068: "at+jwt") и
+    # обязательность claim sub; лимит неуспешных попыток аутентификации на IP
+    # (0 — выключено) защищает от CPU-амплификации поддельными токенами.
+    jwt_required_typ: str | None = None
+    jwt_require_sub: bool = False
+    auth_fail_limit: int = 30
+    auth_fail_window: int = 60
+    # FIX(audit2-10): /docs, /redoc, /openapi.json по умолчанию выключены.
+    enable_docs: bool = False
+    # FIX(audit2-5): open-breaker этих сервисов выводит под из балансировки
+    # (пусто — все сервисы, прежнее поведение); остальные дают degraded (200).
+    ready_required_services: Annotated[list[str], NoDecode] = []
+    # FIX(audit2-5): False — /ready не раскрывает тексты исключений (только код).
+    ready_verbose_errors: bool = True
+    # FIX(audit2-8): разрешить http:// для URL IdP/сервисов (только dev).
+    allow_insecure_urls: bool = False
+    # FIX(audit2-8): явный base_url legacy-сервиса (приоритетнее servers[0] спеки)
+    # и allowlist хостов (пусто — без ограничений).
+    legacy_base_url: str | None = None
+    allowed_hosts: Annotated[list[str], NoDecode] = []
     # FIX: явное подтверждение dev-mode. auth_enabled=true без JWKS-URL раньше
     # тихо отключало Bearer-защиту (только warning в лог); теперь требует
     # явного MCP_DEV_MODE=true — иначе fail fast на старте (_validate_auth_jwks).
@@ -196,6 +236,37 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
+
+    @field_validator("ready_required_services", mode="before")
+    @classmethod
+    def _split_ready_required(cls, value: object) -> object:
+        """``MCP_READY_REQUIRED_SERVICES="a,b"`` → ``["a", "b"]``."""
+        if isinstance(value, str):
+            return [h.strip() for h in value.split(",") if h.strip()]
+        return value
+
+    @field_validator("allowed_hosts", mode="before")
+    @classmethod
+    def _split_allowed_hosts(cls, value: object) -> object:
+        """FIX(audit2-8): ``MCP_ALLOWED_HOSTS="a,b"`` → ``["a", "b"]`` (нижний регистр)."""
+        if isinstance(value, str):
+            return [h.strip().lower() for h in value.split(",") if h.strip()]
+        return value
+
+    @model_validator(mode="after")
+    def _validate_secure_urls(self) -> "Settings":
+        """FIX(audit2-8): URL IdP/JWKS/token exchange — только https (кроме localhost)."""
+        if self.allow_insecure_urls:
+            return self
+        for env_name, url in (
+            ("MCP_TOKEN_EXCHANGE_URL", self.token_exchange_url),
+            ("MCP_OIDC_JWKS_URL", self.oidc_jwks_url),
+            ("MCP_OIDC_ISSUER_URL", self.oidc_issuer_url),
+            ("MCP_LEGACY_BASE_URL", self.legacy_base_url),
+        ):
+            if url:
+                check_secure_url(url, env_name)
+        return self
 
     @field_validator("trusted_proxies", mode="before")
     @classmethod

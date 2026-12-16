@@ -247,12 +247,49 @@ tool call (per-service hook / DownstreamExecutor):
   pip-audit и gitleaks; `deploy/k8s/05-networkpolicy.yaml` ограничивает
   ingress/egress.
 
+- **Два breaker'а на сервис**: отдельно для IdP-обмена токена и для HTTP-вызова
+  downstream. Ответ 5xx downstream считается отказом (ответ при этом возвращается
+  вызывающему). Отмена задачи (`CancelledError`) отказом не считается.
+- **`/ready` и degraded**: `MCP_READY_REQUIRED_SERVICES` — список критичных
+  сервисов; открытый breaker критичного сервиса даёт 503, остальных — 200 с полем
+  `"degraded": [...]`. Тексты исключений в ответе скрываются при
+  `MCP_READY_VERBOSE_ERRORS=false` (в манифестах так и задано).
+- **Фоновый повтор монтирования**: сервисы, чья спека недоступна на старте,
+  перемонтируются в фоне с backoff; `/ready` отражает состояние динамически.
+
+### Аудит-2: дополнительные меры
+
+- **Auth**: pre-auth лимит неудачных попыток по IP (`MCP_AUTH_FAIL_LIMIT=30`,
+  `MCP_AUTH_FAIL_WINDOW=60`) → 429; недоступный JWKS при пустом кэше → 503
+  `Retry-After` вместо 401; неизвестный `kid` отклоняется без перебора ключей;
+  проверка `typ` (`MCP_JWT_REQUIRED_TYP`) и `sub` (`MCP_JWT_REQUIRE_SUB`).
+- **URL**: `MCP_TOKEN_EXCHANGE_URL`, JWKS, issuer и `MCP_LEGACY_BASE_URL` должны
+  быть https (или localhost); исключение — `MCP_ALLOW_INSECURE_URLS=true`.
+  `MCP_ALLOWED_HOSTS` ограничивает хосты `servers` из спеки; `MCP_LEGACY_BASE_URL`
+  переопределяет `servers[0]`.
+- **Документация API** (`/docs`, `/redoc`, `/openapi.json`) выключена; включается
+  `MCP_ENABLE_DOCS=true`. На старте предупреждение, если `/metrics` открыт.
+- **Размер ответа**: ответ сгенерированных tools больше лимита → 413
+  `response_too_large`. RESP-клиент ограничивает размер bulk/массивов/вложенность
+  и ждёт лок не дольше `3*timeout`.
+- **Кэш токенов в Redis**: запись — envelope `{"k","v"}` с проверкой ключа при
+  чтении; записи старого формата считаются промахом (кэш прогреется заново).
+- **Meta-tools**: параметры различаются по месту (`path.id`, `query.id`;
+  неоднозначное имя → `ambiguous_parameter`); header-параметры отправляются
+  (опасные — `Authorization`, `Host`, `Cookie`, `X-Tenant-ID` — запрещены, CR/LF
+  отклоняются); cookie → `unsupported_parameter_location`.
+  `search_operations`/`describe_operation` ограничены rate limit'ом.
+- **Деплой**: `deploy/k8s/05-networkpolicy.yaml` (egress 443 и приватные сети);
+  образ закреплён (`0.4.0`), в Helm пустой `image.tag` → `Chart.AppVersion`.
+- Отсутствие настроенного token exchange даёт ошибку
+  `token_exchange_not_configured` (и предупреждение на старте).
+
 ### Известные ограничения
 
 - Rate limit в Redis — fixed window: на границе окна возможен burst до 2x.
 - Обменные токены в Redis хранятся в открытом виде — нужны TLS (`rediss://`),
   ACL и сетевая изоляция.
-- RESP-клиент использует одно соединение и `EVAL` (без пула и `EVALSHA`).
+- RESP-клиент использует одно соединение и `EVAL` (без пула и `EVALSHA`); ожидание лока и размер ответов ограничены.
 - Meta-tools индексируют только legacy-спеку; операции смонтированных
   сервисов в `search_operations` не попадают (дубликаты `operation_id`
   только логируются).
@@ -260,8 +297,7 @@ tool call (per-service hook / DownstreamExecutor):
   в ошибку инструмента); в curated billing-tools они переводятся в error-dict.
 - Локальный лимитер (`local`) per-pod и вытесняется при флуде уникальными
   ключами; корректный `trusted_proxies` смягчает проблему.
-- Образ в манифестах использует тег `latest` как плейсхолдер — `deploy.sh`
-  подставляет конкретный тег; в production закрепляйте версию или digest.
+- Образ в манифестах закреплён на версии; в production лучше закреплять digest.
 
 ### Секреты и Redis
 
@@ -403,6 +439,16 @@ services:
 | `MCP_JWT_ALGORITHM` | `RS256` | Алгоритм подписи; whitelist RS*/ES* (запрет `none`/HS*) |
 | `MCP_JWKS_CACHE_TTL` | `300` | TTL кэша JWKS, сек |
 | `MCP_JWT_LEEWAY` | `30` | Clock skew допуск, сек |
+| `MCP_JWT_REQUIRED_TYP` | — | Если задан, заголовок `typ` токена должен совпасть (например `at+jwt`) |
+| `MCP_JWT_REQUIRE_SUB` | `false` | Требовать claim `sub` |
+| `MCP_AUTH_FAIL_LIMIT` | `30` | Неудачных проверок токена с IP за окно до 429 |
+| `MCP_AUTH_FAIL_WINDOW` | `60` | Окно лимита неудачных проверок, сек |
+| `MCP_ENABLE_DOCS` | `false` | Включить `/docs`, `/redoc`, `/openapi.json` |
+| `MCP_ALLOW_INSECURE_URLS` | `false` | Разрешить http для IdP/exchange/legacy URL (не localhost) |
+| `MCP_LEGACY_BASE_URL` | — | Переопределяет `servers[0]` спеки |
+| `MCP_ALLOWED_HOSTS` | — | Разрешённые хосты `servers` (comma-separated) |
+| `MCP_READY_REQUIRED_SERVICES` | — | Критичные для `/ready` сервисы (остальные — degraded) |
+| `MCP_READY_VERBOSE_ERRORS` | `true` | Показывать тексты ошибок в `/ready` (в манифестах `false`) |
 | `MCP_DEV_MODE` | `false` | Явное подтверждение dev-mode: auth без JWKS-URL |
 | `MCP_REQUIRED_SCOPES` | — | Scopes, обязательные для вызова tools (comma-separated; пусто = не проверять) |
 | **Token exchange (RFC 8693)** | | |

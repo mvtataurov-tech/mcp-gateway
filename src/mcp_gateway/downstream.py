@@ -38,8 +38,9 @@ from typing import Any
 
 import httpx
 
-from .resilience import CircuitBreaker, retry_async
+from .resilience import BreakerAsyncClient, CircuitBreaker, retry_async
 from .service_policy import ServicePolicy
+from .shaping import MAX_BODY_BYTES
 from .token_exchange import (
     RetryableTokenExchangeError,
     ServiceToken,
@@ -146,6 +147,17 @@ class UnauthenticatedError(RuntimeError):
 
 
 # --- Резолв access-токена из MCP-контекста -------------------------------------------
+
+
+class TokenExchangeNotConfiguredError(RuntimeError):
+    """Есть токен вызывающего, но обмен токенов (RFC 8693) не настроен (FIX(audit2-2))."""
+
+    def __init__(self, service: str) -> None:
+        super().__init__(
+            f"Сервис '{service}': token exchange не настроен (MCP_TOKEN_EXCHANGE_URL и "
+            "учётные данные клиента), вызов отклонён."
+        )
+        self.service = service
 
 
 @dataclass(frozen=True)
@@ -308,6 +320,7 @@ def make_service_client(
     breaker: CircuitBreaker | None = None,
     required_scopes: Sequence[str] = (),
     require_auth: bool = False,
+    http_breaker: CircuitBreaker | None = None,
 ) -> httpx.AsyncClient:
     """AsyncClient для сервиса с auth-hook'ом (base_url из политики).
 
@@ -358,9 +371,12 @@ def make_service_client(
         tenant = str(raw_tenant) if raw_tenant else None
 
         async def _exchange() -> ServiceToken:
-            assert token_exchange is not None  # гарантировано вызывающим
+            # FIX(audit2-2): вместо assert — управляемая ошибка конфигурации.
+            if token_exchange is None:
+                raise TokenExchangeNotConfiguredError(policy.name)
+            exchange = token_exchange
             return await retry_async(
-                lambda: token_exchange.get_service_token(
+                lambda: exchange.get_service_token(
                     subject_token=str(token_value),
                     audience=policy.audience,
                     scopes=scopes,
@@ -380,4 +396,6 @@ def make_service_client(
     }
     if policy.base_url:
         kwargs["base_url"] = policy.base_url
-    return httpx.AsyncClient(**kwargs)
+    # FIX(audit2-3): breaker сервиса (http_breaker) оборачивает сам HTTP-вызов,
+    # а ``breaker`` — только обмен токена у IdP.
+    return BreakerAsyncClient(breaker=http_breaker, max_response_bytes=MAX_BODY_BYTES, **kwargs)

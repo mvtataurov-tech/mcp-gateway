@@ -20,6 +20,7 @@ PING/EVAL. Создание клиента — единственная точк
 """
 
 import asyncio
+import json
 import logging
 import math
 import time
@@ -162,7 +163,8 @@ class RedisTokenCache:
             self._client = client  # инъекция для тестов
         else:
             _require_redis_url(redis_url, "TOKEN_CACHE_BACKEND=redis")
-            assert redis_url is not None  # гарантия _require_redis_url (fail fast)
+            if redis_url is None:  # гарантия _require_redis_url (fail fast)
+                raise RuntimeError("redis_url обязателен")
             self._client = RespClient.from_url(redis_url)
 
     @property
@@ -176,15 +178,30 @@ class RedisTokenCache:
         return self._client
 
     async def get(self, key: str) -> str | None:
-        value = await self._client.get(_TOKEN_CACHE_PREFIX + key)
-        if isinstance(value, bytes):
-            return value.decode()
-        # FIX: клиент типизирован Any (инъекция заглушек) — сужаем тип явно,
-        # иначе mypy no-any-return на объявленном str | None.
-        return value if isinstance(value, str) else None
+        raw = await self._client.get(_TOKEN_CACHE_PREFIX + key)
+        if isinstance(raw, bytes):
+            raw = raw.decode()
+        if not isinstance(raw, str):
+            return None
+        # FIX(audit2-1): запись привязана к своему ключу (envelope {"k","v"}).
+        # Если значение пришло от другого ключа (рассинхронизация соединения,
+        # коллизия, подмена в Redis) — считаем промахом, а не отдаём чужой токен.
+        try:
+            envelope = json.loads(raw)
+        except ValueError:
+            return None
+        if (
+            isinstance(envelope, dict)
+            and envelope.get("k") == key
+            and isinstance(envelope.get("v"), str)
+        ):
+            return str(envelope["v"])
+        logger.warning("Redis token cache: запись не соответствует ключу — игнорируем")
+        return None
 
     async def set(self, key: str, value: str, ttl_seconds: int) -> None:
-        await self._client.set(_TOKEN_CACHE_PREFIX + key, value, ex=max(1, int(ttl_seconds)))
+        envelope = json.dumps({"k": key, "v": value}, separators=(",", ":"))
+        await self._client.set(_TOKEN_CACHE_PREFIX + key, envelope, ex=max(1, int(ttl_seconds)))
 
     async def delete(self, key: str) -> None:
         await self._client.delete(_TOKEN_CACHE_PREFIX + key)
@@ -305,7 +322,8 @@ class RedisRateLimiter:
             self._client = client  # инъекция для тестов
         else:
             _require_redis_url(redis_url, "RATE_LIMIT_BACKEND=redis")
-            assert redis_url is not None  # гарантия _require_redis_url (fail fast)
+            if redis_url is None:  # гарантия _require_redis_url (fail fast)
+                raise RuntimeError("redis_url обязателен")
             self._client = RespClient.from_url(redis_url)
 
     @property

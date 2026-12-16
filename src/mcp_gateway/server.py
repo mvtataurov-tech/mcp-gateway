@@ -40,14 +40,16 @@ FIX(async-spec): load_spec/mount_services/create_server — корутины (as
 """
 
 import asyncio
+import functools
 import hmac
 import ipaddress
 import logging
 import signal
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 import httpx
 import uvicorn
@@ -76,6 +78,7 @@ from .downstream import (
 )
 from .health import get_health_router
 from .index import build_index
+from .meta_limit import MetaToolRateLimitMiddleware
 from .meta_tools import register_meta_tools
 from .metrics import MetricsRegistry
 from .preprocess import preprocess_spec
@@ -133,6 +136,43 @@ def _base_url(spec: dict[str, Any]) -> str | None:
         # не делаем — фиксируем как есть и просим объявить конкретный URL.
         logger.warning("servers[0].url содержит шаблонные переменные: %s", url)
     return url or None
+
+
+def _enforce_allowed_host(url: str, settings: Settings, label: str) -> None:
+    """FIX(audit2-8): хост URL должен входить в MCP_ALLOWED_HOSTS (если список задан)."""
+    allowed = {host.lower() for host in settings.allowed_hosts}
+    if not allowed:
+        return
+    host = (urlparse(url).hostname or "").lower()
+    if host not in allowed:
+        raise ValueError(f"{label}: хост {host!r} не входит в MCP_ALLOWED_HOSTS")
+
+
+def _validate_startup_config(
+    settings: Settings,
+    policies: Sequence[ServicePolicy],
+    token_exchange: TokenExchangeClient | None,
+) -> None:
+    """Проверки конфигурации на старте (FIX(audit2-2/8/10)).
+
+    * auth включён, сервисы заданы, а token exchange нет — вызовы сервисов будут
+      отклонены (TokenExchangeNotConfiguredError); громкая ошибка в лог;
+    * base_url сервисов проверяются по MCP_ALLOWED_HOSTS; http:// предупреждается;
+    * открытый /metrics при включённом auth — предупреждение.
+    """
+    if settings.auth_enabled and policies and token_exchange is None:
+        logger.error(
+            "MCP_AUTH_ENABLED=true и services.yaml задан, но token exchange не настроен "
+            "(MCP_TOKEN_EXCHANGE_URL/CLIENT_ID/CLIENT_SECRET): вызовы сервисов будут отклонены"
+        )
+    for policy in policies:
+        _enforce_allowed_host(policy.base_url, settings, f"сервис {policy.name}")
+        if urlparse(policy.base_url).scheme == "http" and token_exchange is not None:
+            logger.warning(
+                "Сервис %s: base_url по http:// — обменный токен уходит без TLS", policy.name
+            )
+    if settings.auth_enabled and not settings.metrics_token:
+        logger.warning("/metrics открыт без токена: задайте MCP_METRICS_TOKEN")
 
 
 def _make_http_client(base_url: str | None, timeout: float) -> httpx.AsyncClient:
@@ -374,7 +414,11 @@ async def create_server(
     http_client = client
     if http_client is None:
         if spec is not None:
-            base_url = _base_url(spec)
+            # FIX(audit2-8): явный MCP_LEGACY_BASE_URL приоритетнее servers[0] спеки
+            # (источник спеки не должен определять, куда уйдёт обменный токен).
+            base_url = settings.legacy_base_url or _base_url(spec)
+            if base_url:
+                _enforce_allowed_host(base_url, settings, "legacy base_url")
             if token_exchange is not None:
                 legacy_policy = ServicePolicy(
                     name="legacy",
@@ -402,11 +446,16 @@ async def create_server(
                     legacy_breaker = CircuitBreaker(name="legacy")
                     if breaker_registry is not None:
                         breaker_registry.register(legacy_breaker)
+                    # FIX(audit2-3): breaker HTTP-вызова legacy-сервиса.
+                    legacy_http_breaker = CircuitBreaker(name="legacy")
+                    if breaker_registry is not None:
+                        breaker_registry.register(legacy_http_breaker)
                     http_client = make_service_client(
                         legacy_policy,
                         token_exchange,
                         rate_limiter=legacy_limiter,
                         breaker=legacy_breaker,
+                        http_breaker=legacy_http_breaker,
                         required_scopes=settings.required_scopes,
                         require_auth=require_auth,
                     )
@@ -439,6 +488,9 @@ async def create_server(
         max_chars=settings.max_response_chars,
         legacy_audience_missing=legacy_audience_missing,
     )
+    if rate_limiter is not None:
+        # FIX(audit2-14): meta-tools без downstream-вызова тоже под лимитом.
+        mcp.add_middleware(MetaToolRateLimitMiddleware(rate_limiter))
     register_curated_tools(mcp, policies=tuple(services))
     # Курированные tools первого реального сервиса (шаг 5): None и лог,
     # если в политиках нет billing — тогда просто не регистрируются.
@@ -459,9 +511,11 @@ async def create_server(
     mounted: list[FastMCP] = []
     if services:
         # FIX(async-spec): mount_services — корутина (async-загрузка спеки сервисов).
+        failed_policies: list[ServicePolicy] = []
         mounted = await mount_services(
             mcp,
             list(services),
+            failed=failed_policies,
             token_exchange=token_exchange,
             rate_limiter=rate_limiter,
             rate_limiter_factory=rate_limiter_factory,
@@ -475,12 +529,57 @@ async def create_server(
     # политик в YAML) — create_app считает по нему services_ready. Динамический
     # атрибут на экземпляре FastMCP (без слома его контракта); mypy не знает поле.
     mcp.gateway_mounted_count = len(mounted)  # type: ignore[attr-defined]
+
+    if services and failed_policies:
+        # FIX(audit2-13): сервисы со сбойной спекой не остаются размонтированными
+        # до рестарта — фоновая задача create_app периодически повторяет загрузку.
+        async def _retry_mount() -> int:
+            pending = list(failed_policies)
+            if not pending:
+                return 0
+            still_failed: list[ServicePolicy] = []
+            newly = await mount_services(
+                mcp,
+                pending,
+                failed=still_failed,
+                token_exchange=token_exchange,
+                rate_limiter=rate_limiter,
+                rate_limiter_factory=rate_limiter_factory,
+                required_scopes=settings.required_scopes,
+                cleanup=cleanup,
+                breaker_registry=breaker_registry,
+                require_auth=require_auth,
+            )
+            failed_policies[:] = still_failed
+            mcp.gateway_mounted_count += len(newly)  # type: ignore[attr-defined]
+            return len(failed_policies)
+
+        mcp.gateway_retry_mount = _retry_mount  # type: ignore[attr-defined]
     return mcp
+
+
+async def _retry_mount_loop(
+    retry: Callable[[], Awaitable[int]], *, base_delay: float = 15.0, max_delay: float = 300.0
+) -> None:
+    """Повторяет монтирование не загрузившихся сервисов с экспоненциальной паузой."""
+    delay = base_delay
+    while True:
+        await asyncio.sleep(delay)
+        try:
+            remaining = await retry()
+        except Exception as exc:  # noqa: BLE001 — фоновая задача не должна падать
+            logger.warning("Повтор монтирования сервисов не удался: %s", exc)
+            remaining = 1
+        if remaining == 0:
+            logger.info("Все сервисы смонтированы")
+            return
+        delay = min(max_delay, delay * 2)
 
 
 def _build_lifespan(
     mcp_app: StarletteWithLifespan,
     cleanup: Sequence[Callable[[], Awaitable[None]]] = (),
+    background: Sequence[Callable[[], Awaitable[None]]] = (),
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[dict[str, Any]]]:
     """Lifespan родителя: пробрасывает lifespan смонтированного Starlette
     (session manager) и выполняет очистку ресурсов при остановке.
@@ -493,9 +592,16 @@ def _build_lifespan(
         async with AsyncExitStack() as stack:
             await stack.enter_async_context(mcp_app.lifespan(mcp_app))
             logger.info("mcp-gateway: MCP доступен на /mcp (streamable http, stateless)")
+            # FIX(audit2-13): фоновые задачи (повтор монтирования сервисов).
+            tasks: list[asyncio.Task[None]] = [asyncio.ensure_future(job()) for job in background]
             try:
                 yield {}
             finally:
+                for task in tasks:
+                    task.cancel()
+                for task in tasks:
+                    with suppress(asyncio.CancelledError):
+                        await task
                 for close in cleanup:
                     try:
                         await close()
@@ -558,6 +664,7 @@ def create_app(
 
             policies = load_service_policies(settings.services_config_path)
             token_exchange = _build_token_exchange(settings, registry)
+            _validate_startup_config(settings, policies, token_exchange)
             logger.info("State backends: %s", describe_backends(settings))
             # FIX(N14): warning при backend=redis и URL без TLS (токены plaintext).
             warn_if_redis_insecure(settings)
@@ -664,10 +771,20 @@ def create_app(
         auth=server.auth,
     )
 
+    # FIX(audit2-10): интерактивная документация FastAPI раскрывает поверхность
+    # API без аутентификации — по умолчанию выключена (MCP_ENABLE_DOCS=true).
+    retry_mount = getattr(server, "gateway_retry_mount", None)
+    background: list[Callable[[], Awaitable[None]]] = []
+    if retry_mount is not None:
+        background.append(functools.partial(_retry_mount_loop, retry_mount))
+
     app = FastAPI(
         title="mcp-gateway",
         description="MCP Streamable HTTP Gateway",
-        lifespan=_build_lifespan(mcp_app, cleanup),
+        lifespan=_build_lifespan(mcp_app, cleanup, background),
+        docs_url="/docs" if settings.enable_docs else None,
+        redoc_url="/redoc" if settings.enable_docs else None,
+        openapi_url="/openapi.json" if settings.enable_docs else None,
     )
 
     # FIX(S2): IP клиента текущего запроса → contextvar (downstream.py).
@@ -695,21 +812,26 @@ def create_app(
     # FIX(N8): services_ready по факту монтирования, а не наличия YAML-политик.
     # Политики есть, но все спеки битые → mounted=0 → not_ready. Для внешнего
     # server без атрибута — прежний fallback (bool(policies) or spec).
-    mounted_count = getattr(server, "gateway_mounted_count", None)
-    if mounted_count is None:
-        services_ready = bool(policies) or spec is not None
-    else:
-        services_ready = (spec is not None) or bool(mounted_count)
+    def _services_ready() -> bool:
+        # FIX(audit2-13): считается динамически — после фонового повтора
+        # монтирования /ready становится зелёным без рестарта.
+        count = getattr(server, "gateway_mounted_count", None)
+        if count is None:
+            return bool(policies) or spec is not None
+        return (spec is not None) or bool(count)
+
     # FIX(S3): breaker_registry в readiness — любой open-breaker (downstream не
     # восстанавливается) → /ready 503, K8s выводит pod из балансировки.
     # FIX(3.3): redis_client_provider — /ready пингует соединение state-бэкенда
     # вместо нового RespClient на каждую проверку (fallback — legacy-путь).
     app.include_router(
         get_health_router(
-            spec_ready=lambda: services_ready,
+            spec_ready=_services_ready,
             jwks_probe=jwks_probe,
             breaker_registry=cb_registry,
             redis_client_provider=_provide_redis_client,
+            required_services=settings.ready_required_services or None,
+            verbose_errors=settings.ready_verbose_errors,
         )
     )
 

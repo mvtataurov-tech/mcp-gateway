@@ -12,6 +12,7 @@ import httpx
 from .downstream import (
     InsufficientScopesError,
     RateLimitedError,
+    TokenExchangeNotConfiguredError,
     UnauthenticatedError,
     UnidentifiableCallerError,
 )
@@ -41,6 +42,12 @@ def gateway_error_to_dict(exc: BaseException, *, service: str = "") -> dict[str,
             "error": "circuit_open",
             "message": str(exc),
             "retry_after_seconds": round(exc.retry_after, 1),
+        }
+    if isinstance(exc, TokenExchangeNotConfiguredError):
+        return {
+            "error": "token_exchange_not_configured",
+            "message": str(exc),
+            "hint": "Администратору: настройте token exchange или отключите MCP_AUTH_ENABLED.",
         }
     if isinstance(exc, TokenExchangeError):
         return {

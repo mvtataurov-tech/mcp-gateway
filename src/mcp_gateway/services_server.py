@@ -103,11 +103,20 @@ def create_service_server(
     )
     if breaker_registry is not None:
         breaker_registry.register(breaker)
+    # FIX(audit2-3): отдельный breaker HTTP-вызова сервиса (5xx/таймауты).
+    http_breaker = CircuitBreaker(
+        name=policy.name,
+        failure_threshold=policy.cb_failure_threshold,
+        recovery_timeout=policy.cb_recovery_seconds,
+    )
+    if breaker_registry is not None:
+        breaker_registry.register(http_breaker)
     client = make_service_client(
         policy,
         token_exchange,
         rate_limiter=rate_limiter,
         breaker=breaker,
+        http_breaker=http_breaker,
         required_scopes=required_scopes,
         require_auth=require_auth,
     )
@@ -134,6 +143,7 @@ async def mount_services(
     cleanup: list[Callable[[], Awaitable[None]]] | None = None,
     breaker_registry: CircuitBreakerRegistry | None = None,
     require_auth: bool = False,
+    failed: list[ServicePolicy] | None = None,
 ) -> list[FastMCP]:
     """Строит per-service серверы и монтирует их в root по ``/<name>``.
 
@@ -148,6 +158,9 @@ async def mount_services(
     FIX(S3): ``breaker_registry`` пробрасывается в create_service_server —
     breaker'ы сервисов агрегируются в readiness /ready.
 
+    FIX(audit2-13): ``failed`` — список, в который складываются политики сервисов,
+    чья спека не загрузилась (для фонового повтора монтирования).
+
     FIX(async-spec): ``async def`` — load_policy_spec теперь корутина
     (httpx.AsyncClient), вызовы грузятся через await.
     """
@@ -156,6 +169,8 @@ async def mount_services(
         spec = (specs or {}).get(policy.name) or await load_policy_spec(policy)
         if spec is None:
             logger.warning("Сервис %r пропущен: спека недоступна", policy.name)
+            if failed is not None:
+                failed.append(policy)
             continue
         limiter = rate_limiter_factory(policy) if rate_limiter_factory is not None else rate_limiter
         service_mcp = create_service_server(

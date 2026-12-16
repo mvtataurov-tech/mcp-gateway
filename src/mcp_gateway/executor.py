@@ -38,12 +38,13 @@ import httpx
 from .downstream import (
     InsufficientScopesError,
     RateLimitedError,
+    TokenExchangeNotConfiguredError,
     UnauthenticatedError,
     UnidentifiableCallerError,
     resolve_caller_key,
 )
 from .metrics import MetricsRegistry
-from .resilience import CircuitBreaker, CircuitBreakerRegistry, retry_async
+from .resilience import CircuitBreaker, CircuitBreakerRegistry, guarded_response, retry_async
 from .service_policy import ServicePolicy
 from .shaping import request_limited
 from .token_exchange import RetryableTokenExchangeError, ServiceToken, TokenExchangeClient
@@ -109,6 +110,7 @@ class DownstreamExecutor:
         metrics: MetricsRegistry | None = None,
         client: httpx.AsyncClient | None = None,
         require_auth: bool = False,
+        http_breaker: CircuitBreaker | None = None,
     ) -> None:
         self._require_auth = require_auth  # FIX(S5): fail closed без токена
         self._policy = policy
@@ -123,6 +125,15 @@ class DownstreamExecutor:
         # создаёт create_app; None — юниты/внешнее использование).
         if breaker_registry is not None:
             breaker_registry.register(self._breaker)
+        # FIX(audit2-3): отдельный breaker HTTP-вызова сервиса (5xx/таймауты);
+        # self._breaker защищает только обмен токена у IdP.
+        self._http_breaker = http_breaker or CircuitBreaker(
+            name=policy.name,
+            failure_threshold=policy.cb_failure_threshold,
+            recovery_timeout=policy.cb_recovery_seconds,
+        )
+        if breaker_registry is not None:
+            breaker_registry.register(self._http_breaker)
         self._required_scopes = tuple(required_scopes)
         self._metrics = metrics
         if metrics is not None:
@@ -154,7 +165,8 @@ class DownstreamExecutor:
         меняется — тот же exchange с audience политики сервиса).
         """
         exchange = self._exchange
-        assert exchange is not None  # гарантировано вызывающим
+        if exchange is None:  # FIX(audit2-2): управляемая ошибка вместо assert
+            raise TokenExchangeNotConfiguredError(self._policy.name)
         return await exchange.get_service_token(
             subject_token=subject_token,
             audience=self._policy.audience,
@@ -274,7 +286,7 @@ class DownstreamExecutor:
 
         try:
             response = await retry_async(
-                _send,
+                functools.partial(guarded_response, self._http_breaker, _send),
                 attempts=1 if idempotent else 0,
                 base_delay=0.25,
                 retry_on=(httpx.TransportError,),

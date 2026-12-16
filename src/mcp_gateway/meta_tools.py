@@ -85,6 +85,24 @@ def _example_value(schema: Any) -> Any:
     return by_type.get(str(schema.get("type")), "...")
 
 
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+# Заголовки, которые параметры операции переопределять не вправе (авторизация и
+# служебные заголовки шлюза/транспорта).
+_FORBIDDEN_HEADERS = frozenset(
+    {"authorization", "host", "content-length", "transfer-encoding", "cookie", "x-tenant-id"}
+)
+
+
+def _safe_header_value(name: str, value: Any) -> str | None:
+    """Значение header-параметра или None, если имя/значение небезопасны (FIX(audit2-9))."""
+    if not _HEADER_NAME_RE.match(name) or name.lower() in _FORBIDDEN_HEADERS:
+        return None
+    text = str(value)
+    if len(text) > 1024 or any(ch in text for ch in "\r\n\x00"):
+        return None
+    return text
+
+
 def _example_request(op: OperationInfo) -> dict[str, Any]:
     """Пример корректного вызова: path-параметры плейсхолдерами + поля body."""
     example: dict[str, Any] = {}
@@ -222,15 +240,42 @@ def register_meta_tools(
             }
 
         arguments = params or {}
-        param_by_name = {
-            str(p["name"]): p for p in op.parameters if isinstance(p, dict) and "name" in p
-        }
+        # FIX(audit2-9): параметры ключуются парой (in, name). Одноимённые параметры
+        # разных расположений адресуются как "path.id"/"query.id"; голое имя при
+        # неоднозначности — ошибка (раньше значения молча склеивались).
+        entries = [p for p in op.parameters if isinstance(p, dict) and "name" in p]
+        names_count: dict[str, int] = {}
+        for entry in entries:
+            names_count[str(entry["name"])] = names_count.get(str(entry["name"]), 0) + 1
+
+        def _arg_key(p: dict[str, Any]) -> str | None:
+            """Ключ аргумента для параметра p (None — не передан)."""
+            name = str(p["name"])
+            qualified = f"{p.get('in')}.{name}"
+            if qualified in arguments:
+                return qualified
+            if names_count[name] == 1 and name in arguments:
+                return name
+            return None
+
+        ambiguous = sorted(n for n, c in names_count.items() if c > 1 and n in arguments)
+        if ambiguous:
+            return {
+                "error": "ambiguous_parameter",
+                "message": (
+                    f"Параметры {', '.join(ambiguous)} объявлены в нескольких местах; "
+                    "укажите расположение: 'path.<имя>', 'query.<имя>', 'header.<имя>'."
+                ),
+                "example_request": _example_request(op),
+            }
+        qualified_keys = {f"{p.get('in')}.{p['name']}" for p in entries}
+        unique_names = {n for n, c in names_count.items() if c == 1}
 
         # Валидация обязательных path-параметров до похода в сеть.
         missing = [
-            name
-            for name, p in param_by_name.items()
-            if p.get("in") == "path" and bool(p.get("required", True)) and name not in arguments
+            str(p["name"])
+            for p in entries
+            if p.get("in") == "path" and bool(p.get("required", True)) and _arg_key(p) is None
         ]
         if missing:
             return {
@@ -241,16 +286,19 @@ def register_meta_tools(
 
         url = op.path
         query_params: dict[str, Any] = {}
-        for name, p in param_by_name.items():
-            if name not in arguments:
+        header_params: dict[str, str] = {}
+        for p in entries:
+            key = _arg_key(p)
+            if key is None:
                 continue
+            name = str(p["name"])
             location = p.get("in")
             if location == "path":
                 # FIX(N4): кодируем значение path-параметра (quote, safe=""),
                 # чтобы ../, ?, #, пробел и т.п. не меняли путь/query/fragment.
                 # FIX(S3): ещё и отклоняем "." / ".." (httpx схлопывает dot-segments).
                 try:
-                    encoded = encode_path_param(arguments[name])
+                    encoded = encode_path_param(arguments[key])
                 except InvalidPathParamError as exc:
                     return {
                         "error": "invalid_path_param",
@@ -258,7 +306,21 @@ def register_meta_tools(
                     }
                 url = url.replace("{" + name + "}", encoded)
             elif location == "query":
-                query_params[name] = arguments[name]
+                query_params[name] = arguments[key]
+            elif location == "header":
+                # FIX(audit2-9): header-параметры раньше молча отбрасывались.
+                header_value = _safe_header_value(name, arguments[key])
+                if header_value is None:
+                    return {
+                        "error": "invalid_header_param",
+                        "message": f"Параметр {name!r} (header): недопустимое имя или значение.",
+                    }
+                header_params[name] = header_value
+            else:
+                return {
+                    "error": "unsupported_parameter_location",
+                    "message": f"Параметр {name!r}: расположение {location!r} не поддерживается.",
+                }
 
         # FIX(N4): после подстановки не должно остаться незаменённых {placeholder}.
         if _PLACEHOLDER_RE.search(url):
@@ -270,9 +332,9 @@ def register_meta_tools(
 
         # FIX(B2): обязательные query-параметры проверяются до похода в сеть.
         missing_query = [
-            name
-            for name, p in param_by_name.items()
-            if p.get("in") == "query" and p.get("required") is True and name not in arguments
+            str(p["name"])
+            for p in entries
+            if p.get("in") == "query" and p.get("required") is True and _arg_key(p) is None
         ]
         if missing_query:
             return {
@@ -282,7 +344,20 @@ def register_meta_tools(
             }
 
         body: Any = None
-        leftover = {k: v for k, v in arguments.items() if k not in param_by_name}
+        leftover = {k: v for k, v in arguments.items() if k not in unique_names | qualified_keys}
+        missing_headers = [
+            str(p["name"])
+            for p in entries
+            if p.get("in") == "header" and p.get("required") is True and _arg_key(p) is None
+        ]
+        if missing_headers:
+            return {
+                "error": "missing_required_params",
+                "message": (
+                    f"Не переданы обязательные header-параметры: {', '.join(missing_headers)}."
+                ),
+                "example_request": _example_request(op),
+            }
         if op.request_body is None:
             # FIX(B2): раньше неизвестные аргументы молча отбрасывались, и опечатка
             # в имени фильтра давала вызов без фильтра.
@@ -313,6 +388,7 @@ def register_meta_tools(
                 url,
                 params=query_params or None,
                 json=body,
+                headers=header_params or None,
             )
         except httpx.HTTPError as exc:
             return {"error": "request_failed", "message": f"Сбой запроса: {exc}"}

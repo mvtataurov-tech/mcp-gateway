@@ -31,6 +31,20 @@ spec:
       ports:
         - {port: 53, protocol: UDP}
         - {port: 53, protocol: TCP}
+    # HTTPS наружу и внутрь (IdP, внешние спеки, сервисы по TLS).
     - ports:
         - {port: 443, protocol: TCP}
+    # FIX(audit2-11): внутренние сервисы и Redis — только в приватных диапазонах
+    # и на типовых портах (80/8080/8000/8443 — HTTP-сервисы, 6379 — Redis).
+    # Уточните CIDR/порты под своё окружение; без этого HTTP-сервисы по 80/8080
+    # были бы заблокированы, а 6379 был открыт в интернет.
+    - to:
+        - ipBlock: {cidr: 10.0.0.0/8}
+        - ipBlock: {cidr: 172.16.0.0/12}
+        - ipBlock: {cidr: 192.168.0.0/16}
+      ports:
+        - {port: 80, protocol: TCP}
+        - {port: 8000, protocol: TCP}
+        - {port: 8080, protocol: TCP}
+        - {port: 8443, protocol: TCP}
         - {port: 6379, protocol: TCP}
