@@ -18,11 +18,14 @@ _TRUNCATION_MARKER = "...[truncated]"
 
 def preprocess_spec(spec: dict[str, Any]) -> dict[str, Any]:
     """Возвращает копию спеки с обрезанными description/enum и без x-* ключей."""
-    cleaned = _clean(spec)
+    cleaned = _clean(spec, {})
     return cleaned if isinstance(cleaned, dict) else spec
 
 
-def _clean(node: Any) -> Any:
+def _clean(node: Any, memo: dict[int, Any]) -> Any:
+    # FIX(audit4-1): общие объекты (YAML-алиасы) чистятся один раз — обход линеен.
+    if isinstance(node, (dict, list)) and id(node) in memo:
+        return memo[id(node)]
     if isinstance(node, dict):
         result: dict[str, Any] = {}
         for key, value in node.items():
@@ -35,8 +38,11 @@ def _clean(node: Any) -> Any:
                 # enum остаётся валидным списком значений — просто короче.
                 result[key] = value[:MAX_ENUM_VALUES]
             else:
-                result[key] = _clean(value)
+                result[key] = _clean(value, memo)
+        memo[id(node)] = result
         return result
     if isinstance(node, list):
-        return [_clean(item) for item in node]
+        cleaned_list = [_clean(item, memo) for item in node]
+        memo[id(node)] = cleaned_list
+        return cleaned_list
     return node

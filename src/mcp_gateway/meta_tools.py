@@ -10,7 +10,7 @@ Route maps оставляют прямыми инструментами толь
 
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -89,13 +89,41 @@ _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 # Заголовки, которые параметры операции переопределять не вправе (авторизация и
 # служебные заголовки шлюза/транспорта).
 _FORBIDDEN_HEADERS = frozenset(
-    {"authorization", "host", "content-length", "transfer-encoding", "cookie", "x-tenant-id"}
+    {
+        "authorization",
+        "proxy-authorization",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "cookie",
+        "x-tenant-id",
+        "x-real-ip",
+        "forwarded",
+        "via",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+        "expect",
+    }
 )
+# FIX(audit4-4): семейства служебных заголовков (подмена IP/identity downstream-сервису).
+_FORBIDDEN_HEADER_PREFIXES = ("x-forwarded-", "proxy-", "x-user-", "x-auth-", "x-gateway-")
 
 
-def _safe_header_value(name: str, value: Any) -> str | None:
+def _is_forbidden_header(name: str, extra: frozenset[str] = frozenset()) -> bool:
+    lowered = name.lower()
+    return (
+        lowered in _FORBIDDEN_HEADERS
+        or lowered in extra
+        or lowered.startswith(_FORBIDDEN_HEADER_PREFIXES)
+    )
+
+
+def _safe_header_value(name: str, value: Any, extra: frozenset[str] = frozenset()) -> str | None:
     """Значение header-параметра или None, если имя/значение небезопасны (FIX(audit2-9))."""
-    if not _HEADER_NAME_RE.match(name) or name.lower() in _FORBIDDEN_HEADERS:
+    if not _HEADER_NAME_RE.match(name) or _is_forbidden_header(name, extra):
         return None
     text = str(value)
     if len(text) > 1024 or any(ch in text for ch in "\r\n\x00"):
@@ -135,6 +163,7 @@ def register_meta_tools(
     limit: int = DEFAULT_LIST_LIMIT,
     max_chars: int = DEFAULT_MAX_CHARS,
     legacy_audience_missing: bool = False,
+    forbidden_headers: Sequence[str] = (),
 ) -> MetaTools:
     """Регистрирует три meta-tools на экземпляре FastMCP.
 
@@ -147,6 +176,7 @@ def register_meta_tools(
     (actionable error-dict), а не тихий анонимный вызов. search/describe
     (read-only метаданные) продолжают работать.
     """
+    extra_forbidden = frozenset(h.lower() for h in forbidden_headers)  # FIX(audit4-4)
 
     async def search_operations_tool(
         query: str, service: str | None = None
@@ -309,7 +339,7 @@ def register_meta_tools(
                 query_params[name] = arguments[key]
             elif location == "header":
                 # FIX(audit2-9): header-параметры раньше молча отбрасывались.
-                header_value = _safe_header_value(name, arguments[key])
+                header_value = _safe_header_value(name, arguments[key], extra_forbidden)
                 if header_value is None:
                     return {
                         "error": "invalid_header_param",

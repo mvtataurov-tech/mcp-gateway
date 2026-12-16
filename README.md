@@ -285,6 +285,17 @@ tool call (per-service hook / DownstreamExecutor):
 - Отсутствие настроенного token exchange даёт ошибку
   `token_exchange_not_configured` (и предупреждение на старте).
 
+- **Спеки (аудит-4)**: размер спеки по URL проверяется по мере стрим-загрузки;
+  YAML-бомбы (алиасы, раздувающие документ при обходе), циклы и глубина > 64
+  отклоняются при разборе (лимит развёрнутого размера — 1 000 000 узлов). URL спек
+  (`MCP_OPENAPI_SPEC_URL`, `spec_url` сервисов) должны быть https и входить в
+  `MCP_ALLOWED_HOSTS`, если он задан.
+- **Auth под блокировкой**: для заблокированного IP невалидные по форме, сроку,
+  `iss`/`aud` или `kid` токены отклоняются дёшево (429) без проверки подписи и без
+  обращения к JWKS.
+- **Статусы-отказы breaker'а** хранятся на реестре breaker'ов (без глобального
+  состояния): `CircuitBreakerRegistry(count_500=...)`.
+
 ### Известные ограничения
 
 - Rate limit в Redis — fixed window: на границе окна возможен burst до 2x.
@@ -441,6 +452,7 @@ services:
 | `MCP_JWKS_CACHE_TTL` | `300` | TTL кэша JWKS, сек |
 | `MCP_JWT_LEEWAY` | `30` | Clock skew допуск, сек |
 | `MCP_JWKS_MAX_STALE` | `3600` | Сколько секунд после последнего успешного fetch'а можно использовать устаревшие JWKS при недоступном IdP (0 — без предела); затем 503 |
+| `MCP_FORBIDDEN_HEADERS` | — | Дополнительные запрещённые header-параметры meta-tools (comma-separated); встроенный список включает `X-Forwarded-*`, `X-Real-IP`, `Proxy-*`, `Connection`, `X-User-*`, `X-Auth-*` и др. |
 | `MCP_CB_COUNT_500` | `false` | Считать отказом breaker'а и HTTP 500 (по умолчанию только 502/503/504) |
 | `MCP_JWT_REQUIRED_TYP` | — | Если задан, заголовок `typ` токена должен совпасть (например `at+jwt`) |
 | `MCP_JWT_REQUIRE_SUB` | `false` | Требовать claim `sub` |

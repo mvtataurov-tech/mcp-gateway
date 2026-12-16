@@ -29,7 +29,6 @@ from mcp_gateway.resilience import (
     CircuitBreaker,
     CircuitBreakerRegistry,
     CircuitOpenError,
-    configure_failure_statuses,
 )
 from mcp_gateway.server import _validate_startup_config
 from mcp_gateway.service_policy import ServicePolicy
@@ -60,7 +59,6 @@ def _reset_statuses(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("MCP_AUTH_ENABLED", "false")
     get_settings.cache_clear()
     yield
-    configure_failure_statuses(count_500=False)
 
 
 # --- audit3-1: лимит не блокирует валидные токены ------------------------------------
@@ -122,8 +120,9 @@ async def test_http_500_does_not_open_breaker_but_503_does() -> None:
 
 @respx.mock
 async def test_count_500_setting_restores_old_behavior() -> None:
-    configure_failure_statuses(count_500=True)
+    registry = CircuitBreakerRegistry(count_500=True)
     breaker = CircuitBreaker(name="s", failure_threshold=2, recovery_timeout=60)
+    registry.register(breaker)
     respx.get("http://s.test/x").mock(return_value=httpx.Response(500))
     async with BreakerAsyncClient(base_url="http://s.test", breaker=breaker) as client:
         for _ in range(2):

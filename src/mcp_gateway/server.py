@@ -69,7 +69,7 @@ from .backends import (
     warn_if_redis_insecure,
 )
 from .billing_tools import register_billing_tools
-from .config import Settings, get_settings
+from .config import Settings, check_secure_url, get_settings
 from .curated_tools import register_curated_tools
 from .downstream import (
     make_service_client,
@@ -83,7 +83,7 @@ from .meta_tools import register_meta_tools
 from .metrics import MetricsRegistry
 from .preprocess import preprocess_spec
 from .ratelimit import RateLimiter
-from .resilience import CircuitBreaker, CircuitBreakerRegistry, configure_failure_statuses
+from .resilience import CircuitBreaker, CircuitBreakerRegistry
 from .route_maps import BASE_ROUTE_MAPS
 from .service_policy import ServicePolicy, load_service_policies
 from .services_server import mount_services
@@ -165,8 +165,17 @@ def _validate_startup_config(
             "MCP_AUTH_ENABLED=true и services.yaml задан, но token exchange не настроен "
             "(MCP_TOKEN_EXCHANGE_URL/CLIENT_ID/CLIENT_SECRET): вызовы сервисов будут отклонены"
         )
+    if settings.openapi_spec_url:
+        if not settings.allow_insecure_urls:
+            check_secure_url(settings.openapi_spec_url, "MCP_OPENAPI_SPEC_URL")  # FIX(audit4-3)
+        _enforce_allowed_host(settings.openapi_spec_url, settings, "openapi_spec_url")
     for policy in policies:
         _enforce_allowed_host(policy.base_url, settings, f"сервис {policy.name}")
+        if policy.spec_url:
+            # FIX(audit4-3): спека сервиса — тоже доверенный вход (набор инструментов).
+            if not settings.allow_insecure_urls:
+                check_secure_url(policy.spec_url, f"spec_url сервиса {policy.name}")
+            _enforce_allowed_host(policy.spec_url, settings, f"spec_url сервиса {policy.name}")
         if urlparse(policy.base_url).scheme == "http" and token_exchange is not None:
             logger.warning(
                 "Сервис %s: base_url по http:// — обменный токен уходит без TLS", policy.name
@@ -509,6 +518,7 @@ async def create_server(
         limit=settings.default_list_limit,
         max_chars=settings.max_response_chars,
         legacy_audience_missing=legacy_audience_missing,
+        forbidden_headers=settings.forbidden_headers,
     )
     if rate_limiter is not None:
         # FIX(audit2-14): meta-tools без downstream-вызова тоже под лимитом.
@@ -644,7 +654,6 @@ def create_app(
     хотя сборка дефолтного сервера внутри асинхронна — исполняется через _run_build.
     """
     settings = get_settings()
-    configure_failure_statuses(count_500=settings.cb_count_500)  # FIX(audit3-2)
     cleanup: list[Callable[[], Awaitable[None]]] = []
 
     # Readiness: достаточно legacy-спеки ИЛИ смонтированных сервисов.
@@ -654,7 +663,7 @@ def create_app(
     # FIX(S3): реестр circuit breaker'ов процесса — создаётся до сборки сервера,
     # пробрасывается в create_server (регистрация legacy/per-service/billing
     # breaker'ов) и в health-router (/ready → 503 при любом open-breaker).
-    cb_registry = CircuitBreakerRegistry()
+    cb_registry = CircuitBreakerRegistry(count_500=settings.cb_count_500)
     # FIX(3.3): redis-бэкенды процесса (RedisTokenCache/RedisRateLimiter) —
     # /ready пингует уже открытое соединение бэкенда вместо нового RespClient
     # на каждую проверку; заполняется внутри _build_default_server.
