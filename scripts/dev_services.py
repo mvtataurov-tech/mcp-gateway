@@ -176,7 +176,7 @@ def create_app(name: str, port: int) -> FastAPI:
                     "amount": 500.0 * i,
                     "currency": "RUB",
                     "status": status or ("paid" if i % 2 == 0 else "issued"),
-                    "issued_at": f"2026-12-{08 + i:02d}T08:00:00Z",
+                    "issued_at": f"2026-12-{8 + i:02d}T08:00:00Z",
                     "internal_note": "служебное поле для проекции",
                 }
                 for i in range(1, 9)
