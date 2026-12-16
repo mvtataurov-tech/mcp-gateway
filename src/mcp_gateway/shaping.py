@@ -16,6 +16,8 @@ from datetime import UTC
 from email.utils import parsedate_to_datetime
 from typing import Any
 
+import httpx
+
 DEFAULT_LIST_LIMIT = 20
 # ~4000 токенов при грубой оценке «1 токен ≈ 4 символа».
 DEFAULT_MAX_CHARS = 16000
@@ -23,14 +25,52 @@ DEFAULT_MAX_CHARS = 16000
 MAX_BODY_BYTES = 1_000_000  # 1 МБ
 
 
+_WRAPPER_KEYS = ("items", "data", "results")
+
+
 def project_fields(obj: Any, fields: Sequence[str]) -> Any:
-    """Оставляет только указанные ключи (рекурсивно для элементов списков)."""
+    """Оставляет только указанные ключи (рекурсивно для элементов списков).
+
+    FIX(B7): поддержаны точечные пути (``customer.email``) и типовые обёртки
+    списков (``{"items": [...]}``, ``data``, ``results``): если ни одно из
+    запрошенных полей не найдено на верхнем уровне, проекция применяется внутри
+    единственной обёртки со списком.
+    """
     wanted = set(fields)
     if isinstance(obj, Mapping):
-        return {key: value for key, value in obj.items() if key in wanted}
+        dotted = [f for f in wanted if "." in f]
+        flat = wanted - set(dotted)
+        projected = {key: value for key, value in obj.items() if key in flat}
+        for path in dotted:
+            head, _, rest = path.partition(".")
+            if head in obj and head not in projected:
+                inner = project_fields(obj[head], [rest])
+                projected[head] = inner
+            elif head in projected and isinstance(projected[head], (Mapping, list)):
+                continue
+            elif head in obj:
+                projected[head] = _merge_projection(
+                    projected.get(head), project_fields(obj[head], [rest])
+                )
+        if projected:
+            return projected
+        wrappers = [k for k in _WRAPPER_KEYS if isinstance(obj.get(k), list)]
+        if len(wrappers) == 1:
+            key = wrappers[0]
+            return {
+                **{k: v for k, v in obj.items() if k != key},
+                key: project_fields(obj[key], fields),
+            }
+        return projected
     if isinstance(obj, list):
         return [project_fields(item, fields) for item in obj]
     return obj
+
+
+def _merge_projection(current: Any, extra: Any) -> Any:
+    if isinstance(current, Mapping) and isinstance(extra, Mapping):
+        return {**current, **extra}
+    return extra
 
 
 def shape_payload(
@@ -52,6 +92,16 @@ def shape_payload(
         data = project_fields(data, fields)
 
     hint: str | None = None
+    wrapper_hint: str | None = None
+    if isinstance(data, Mapping) and isinstance(data.get("items"), list):
+        # FIX(B7): лимит применяется и к обёртке {"items": [...]}.
+        wrapped = data["items"]
+        if len(wrapped) > limit:
+            data = {**data, "items": wrapped[:limit], "truncated": True}
+            wrapper_hint = (
+                f"Показаны первые {limit} из {len(wrapped)} элементов списка. "
+                "Сузьте фильтр или используйте пагинацию."
+            )
     if isinstance(data, list):
         total = len(data)
         truncated = total > limit
@@ -71,8 +121,8 @@ def shape_payload(
 
     # FIX(N18): hint добавляем ДО проверки капа — иначе при переполнении капа
     # подсказка о truncation списка терялась (возвращался только char-cap hint).
-    if hint:
-        result["hint"] = hint
+    if hint or wrapper_hint:
+        result["hint"] = hint or wrapper_hint
 
     serialized = json.dumps(result, ensure_ascii=False)
     if len(serialized) > max_chars:
@@ -178,7 +228,7 @@ def format_http_error(
             "status_code": 404,
             "message": (
                 "Ресурс не найден. Проверьте идентификатор (регистр, формат) или "
-                "найдите сущность поисковым инструментом (find_customer_by_identifier)."
+                "найдите сущность через поисковый инструмент."
             ),
             "server_detail": detail,
         }
@@ -197,6 +247,9 @@ def format_http_error(
             "message": f"Ошибка HTTP {status_code}.",
             "server_detail": detail,
         }
+        if status_code == 429:
+            # FIX(B7): Retry-After для 429 раньше терялся (только для 5xx).
+            error["retry_after_seconds"] = _parse_retry_after(hdrs.get("retry-after"))
 
     if detail_truncated:
         error["truncated"] = True
@@ -254,3 +307,46 @@ def shape_response(
     except ValueError:
         payload = getattr(response, "text", None)
     return shape_payload(payload, limit=limit, max_chars=max_chars, fields=fields)
+
+
+async def request_limited(
+    client: Any,
+    method: str,
+    url: str,
+    *,
+    max_bytes: int = MAX_BODY_BYTES,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Запрос с потоковым чтением тела и обрывом по лимиту (FIX(S9)).
+
+    ``client.request`` читает ответ целиком в память ещё до проверки
+    ``MAX_BODY_BYTES``: огромный ответ downstream давал memory DoS. Здесь тело
+    читается кусками и обрывается на ``max_bytes + 1`` байте, после чего
+    ``read_limited_body`` корректно помечает его как обрезанный. Возвращается
+    обычный ``httpx.Response`` с уже прочитанным (декодированным) телом.
+    """
+    import httpx
+
+    request = client.build_request(method, url, **kwargs)
+    response = await client.send(request, stream=True)
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.aiter_bytes():
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                break
+    finally:
+        await response.aclose()
+    headers = [
+        (k, v)
+        for k, v in response.headers.multi_items()
+        if k.lower() not in {"content-encoding", "content-length", "transfer-encoding"}
+    ]
+    return httpx.Response(
+        response.status_code,
+        headers=headers,
+        content=b"".join(chunks)[: max_bytes + 1],
+        request=request,
+    )

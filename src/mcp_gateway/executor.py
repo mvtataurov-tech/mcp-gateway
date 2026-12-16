@@ -38,12 +38,14 @@ import httpx
 from .downstream import (
     InsufficientScopesError,
     RateLimitedError,
+    UnauthenticatedError,
     UnidentifiableCallerError,
     resolve_caller_key,
 )
 from .metrics import MetricsRegistry
 from .resilience import CircuitBreaker, CircuitBreakerRegistry, retry_async
 from .service_policy import ServicePolicy
+from .shaping import request_limited
 from .token_exchange import RetryableTokenExchangeError, ServiceToken, TokenExchangeClient
 
 logger = logging.getLogger(__name__)
@@ -106,7 +108,9 @@ class DownstreamExecutor:
         required_scopes: Sequence[str] = (),
         metrics: MetricsRegistry | None = None,
         client: httpx.AsyncClient | None = None,
+        require_auth: bool = False,
     ) -> None:
+        self._require_auth = require_auth  # FIX(S5): fail closed без токена
         self._policy = policy
         self._exchange = token_exchange
         self._rate_limiter = rate_limiter
@@ -209,6 +213,9 @@ class DownstreamExecutor:
             headers.update(extra_headers)
 
         context = current_executor_context()
+        if context is None and self._require_auth:
+            self._observe(started, error=True)
+            raise UnauthenticatedError(policy.name)
         tenant: str | None = None
         if context is not None:
             # 1. Scopes gateway'а: хотя бы один из required_scopes.
@@ -256,8 +263,13 @@ class DownstreamExecutor:
         idempotent = method.upper() in _IDEMPOTENT_METHODS
 
         async def _send() -> httpx.Response:
-            return await self._client.request(
-                method, path, params=params or None, json=json_body, headers=headers
+            return await request_limited(
+                self._client,
+                method,
+                path,
+                params=params or None,
+                json=json_body,
+                headers=headers,
             )
 
         try:

@@ -33,6 +33,7 @@ FIX(4.1): условные запросы JWKS (ETag / If-None-Match). Дефо�
 определяет поддержку ETag по маркеру ``supports_etag``.
 """
 
+import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -101,25 +102,36 @@ class _DefaultJwksFetcher:
 
     supports_etag = True
 
-    def __init__(
-        self, jwks_url: str, *, transport: httpx.AsyncBaseTransport | None = None
-    ) -> None:
+    def __init__(self, jwks_url: str, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._jwks_url = jwks_url
         self._transport = transport
+        # FIX(P1): один долгоживущий клиент вместо нового AsyncClient на каждый fetch
+        # (экономит TLS-handshake и аллокации); создаётся лениво в рабочем loop.
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            kwargs: dict[str, Any] = {"timeout": 10.0}
+            if self._transport is not None:
+                kwargs["transport"] = self._transport
+            self._client = httpx.AsyncClient(**kwargs)
+        return self._client
+
+    async def aclose(self) -> None:
+        """Закрыть общий HTTP-клиент (вызывается при остановке приложения)."""
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     async def __call__(self, etag: str | None = None) -> JwksFetchResult:
         headers = {"If-None-Match": etag} if etag else {}
-        kwargs: dict[str, Any] = {"timeout": 10.0}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        async with httpx.AsyncClient(**kwargs) as client:
-            response = await client.get(self._jwks_url, headers=headers)
-            if response.status_code == 304:
-                # Ключи не изменились — кэш обслуживает их; продлеваем только TTL.
-                return JwksFetchResult(data=None, etag=etag)
-            response.raise_for_status()
-            data: dict[str, Any] = response.json()
-            return JwksFetchResult(data=data, etag=response.headers.get("ETag"))
+        response = await self._get_client().get(self._jwks_url, headers=headers)
+        if response.status_code == 304:
+            # Ключи не изменились — кэш обслуживает их; продлеваем только TTL.
+            return JwksFetchResult(data=None, etag=etag)
+        response.raise_for_status()
+        data: dict[str, Any] = response.json()
+        return JwksFetchResult(data=data, etag=response.headers.get("ETag"))
 
 
 def _default_jwks_fetcher(
@@ -213,6 +225,18 @@ class JwksCache:
         # FIX(4.1): ETag последнего полного ответа JWKS (None — legacy-fetcher /
         # первый load; If-None-Match шлётся только когда он известен).
         self._etag: str | None = None
+        # FIX(P1): single-flight — один параллельный fetch на процесс; остальные
+        # либо ждут результат (холодный кэш), либо отдают устаревшие ключи.
+        self._lock = asyncio.Lock()
+
+    @property
+    def has_keys(self) -> bool:
+        """В кэше есть хотя бы один JWK (даже устаревший)."""
+        return bool(self._entries)
+
+    def age_info(self) -> tuple[bool, float]:
+        """(есть ключи, секунд до истечения TTL; отрицательное — устарел)."""
+        return self.has_keys, self._expires_at - time.monotonic()
 
     def _store(self, data: Any) -> int:
         """JWKS-документ → сконвертированные записи в кэш; вернуть число ключей."""
@@ -258,12 +282,21 @@ class JwksCache:
 
     async def _ensure_fresh(self) -> None:
         """Fetch по TTL-истечении; сбой fetch'а → короткий backoff (без storm)."""
-        now = time.monotonic()
-        # FIX: disjunct `_entries is None` обходил backoff при пустом кэше —
-        # холодный старт с недоступным IdP давал storm на каждом вызове.
-        # Начальный _expires_at=0.0 сам гарантирует первый fetch; после сбоя
-        # уважаем короткий backoff независимо от наличия закэшированных ключей.
-        if now >= self._expires_at:
+        if time.monotonic() < self._expires_at:
+            return
+        # FIX(P1): single-flight. Пока кто-то уже обновляет JWKS, запросы с
+        # непустым (устаревшим) кэшем не ждут IdP, а используют старые ключи.
+        if self._lock.locked() and self._entries:
+            return
+        async with self._lock:
+            now = time.monotonic()
+            # Double-check: пока ждали лок, fetch мог завершить другой запрос.
+            # FIX: disjunct `_entries is None` обходил backoff при пустом кэше —
+            # холодный старт с недоступным IdP давал storm на каждом вызове.
+            # Начальный _expires_at=0.0 сам гарантирует первый fetch; после сбоя
+            # уважаем короткий backoff независимо от наличия закэшированных ключей.
+            if now < self._expires_at:
+                return
             try:
                 result = await self._fetch()
             except Exception as exc:  # noqa: BLE001 — любой сбой fetch'а → backoff
@@ -308,17 +341,18 @@ class JwksCache:
         if now - self._last_force_at < _JWKS_FORCE_REFRESH_MIN_INTERVAL:
             return False
         self._last_force_at = now
-        try:
-            result = await self._fetch()
-        except Exception as exc:  # noqa: BLE001 — любой сбой fetch'а → backoff
-            logger.warning(
-                "JWKS force_refresh failed (%s); повтор не раньше чем через %.0fs",
-                exc,
-                _JWKS_ERROR_BACKOFF_SECONDS,
-            )
-            self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
-            return False
-        count = self._apply(result, now)
+        async with self._lock:  # FIX(P1): не параллелим с плановым обновлением
+            try:
+                result = await self._fetch()
+            except Exception as exc:  # noqa: BLE001 — любой сбой fetch'а → backoff
+                logger.warning(
+                    "JWKS force_refresh failed (%s); повтор не раньше чем через %.0fs",
+                    exc,
+                    _JWKS_ERROR_BACKOFF_SECONDS,
+                )
+                self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
+                return False
+            count = self._apply(result, now)
         if count is not None:
             logger.debug("JWKS принудительно обновлён: %d ключей", count)
         return count is not None
@@ -363,10 +397,8 @@ class GatewayAuthProvider(AuthProvider):
         super().__init__()
         if jwks_fetcher is None and not jwks_url:
             raise ValueError("Нужен jwks_fetcher или jwks_url")
-        self._jwks = JwksCache(
-            jwks_fetcher or _default_jwks_fetcher(str(jwks_url)),
-            ttl_seconds=jwks_cache_ttl,
-        )
+        self._jwks_fetcher = jwks_fetcher or _default_jwks_fetcher(str(jwks_url))
+        self._jwks = JwksCache(self._jwks_fetcher, ttl_seconds=jwks_cache_ttl)
         self._issuer_url = issuer_url
         self._audience = audience
         self._algorithm = algorithm
@@ -387,7 +419,9 @@ class GatewayAuthProvider(AuthProvider):
         kid = header.get("kid")
         kid_str = str(kid) if kid else None
         entries = await self._jwks.entries()
-        candidates = [entry for entry in entries if entry.kid == kid_str] if kid_str else list(entries)
+        candidates = (
+            [entry for entry in entries if entry.kid == kid_str] if kid_str else list(entries)
+        )
         # FIX(N9): kid не найден в кэше → один принудительный refresh → повторный
         # поиск (ротация ключа подхватывается сразу). Всё ещё нет — текущее
         # поведение (fallback на все ключи). force_refresh rate-limited от абьюза.
@@ -462,10 +496,32 @@ class GatewayAuthProvider(AuthProvider):
             return None
         return claims
 
+    async def jwks_probe(self) -> None:
+        """Readiness-проба (FIX(P1)): достаточно непустого кэша ключей.
+
+        Без отдельного сетевого запроса: при недоступном IdP, но уже
+        загруженных ключах под остаётся готовым (проверка токенов работает).
+        Пустой кэш (холодный старт без IdP) → not ready.
+        """
+        await self._jwks.keys()
+        if not self._jwks.has_keys:
+            raise RuntimeError("JWKS не загружен (кэш ключей пуст)")
+
+    async def aclose(self) -> None:
+        """Закрыть общий HTTP-клиент JWKS-fetcher'а (cleanup-стек)."""
+        closer = getattr(self._jwks_fetcher, "aclose", None)
+        if callable(closer):
+            await closer()
+
     async def handle_auth_error(self, context: Any, error: Exception) -> Response:
         """401/403 JSON для агента: понятный error_description без stacktrace."""
         message = str(error) or "Неверный или просроченный access token"
         status = 403 if "scope" in message.lower() else 401
+        # FIX(B10): IdP/JWKS недоступен — это 503, а не «неверный токен» (клиент
+        # не должен выбрасывать валидный токен и перелогиниваться).
+        if isinstance(error, (httpx.HTTPError, ConnectionError, TimeoutError)):
+            status = 503
+            message = "Сервис аутентификации временно недоступен"
         return JSONResponse(
             {
                 "error": "invalid_token",

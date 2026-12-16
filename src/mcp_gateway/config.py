@@ -70,7 +70,17 @@ class Settings(BaseSettings):
     # и строка "10.0.0.1, 10.0.0.2" роняла Settings с JSONDecodeError.
     # NoDecode отдаёт сырую строку before-валидатору _split_trusted_proxies
     # (comma-split), как и предусмотрено конвенцией env-строк репозитория.
+    # FIX(S4): записи — одиночные IP или CIDR (10.0.0.0/8); при непустом списке
+    # цепочка X-Forwarded-For разбирается справа налево (клиент = первый
+    # недоверенный адрес), а не по самому левому (подделываемому) элементу.
     trusted_proxies: Annotated[list[str], NoDecode] = []
+
+    # FIX(S7): если задан, /metrics требует ``Authorization: Bearer <token>``
+    # (секрет — только env/Secret). None — открыт (закрывайте NetworkPolicy/ingress).
+    metrics_token: str | None = None
+    # FIX(B9): сколько секунд uvicorn ждёт завершения активных соединений (SSE)
+    # при SIGTERM; должно быть меньше terminationGracePeriodSeconds пода.
+    shutdown_timeout: int = 20
 
     # --- OAuth 2.1 resource server (входящий Bearer) ---
     auth_enabled: bool = True
@@ -155,9 +165,7 @@ class Settings(BaseSettings):
     #   fail_open — пропустить + warning + counter rate_limit_backend_errors_total.
     rate_limit_on_error: Literal["fail_closed", "fail_open"] = Field(
         "fail_closed",
-        validation_alias=AliasChoices(
-            "MCP_RATE_LIMIT_ON_ERROR", "RATE_LIMIT_ON_ERROR"
-        ),
+        validation_alias=AliasChoices("MCP_RATE_LIMIT_ON_ERROR", "RATE_LIMIT_ON_ERROR"),
     )
 
     # --- Circuit breaker (всегда local per-pod) ---

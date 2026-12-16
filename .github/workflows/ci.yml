@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install uv
         uses: astral-sh/setup-uv@v3
@@ -27,6 +29,17 @@ jobs:
 
       - name: Tests
         run: make test
+
+      # FIX(S10): аудит зависимостей по uv.lock и поиск секретов в истории.
+      - name: Dependency audit (pip-audit)
+        run: |
+          uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/req.txt
+          uvx pip-audit -r /tmp/req.txt --disable-pip --no-deps
+
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Docker build
         run: make docker-build

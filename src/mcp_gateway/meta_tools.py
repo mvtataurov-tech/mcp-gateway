@@ -13,7 +13,6 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 from fastmcp import FastMCP
@@ -25,9 +24,10 @@ from .shaping import (
     DEFAULT_MAX_CHARS,
     format_http_error,
     read_limited_body,
+    request_limited,
     shape_payload,
 )
-from .utils import clamp
+from .utils import InvalidPathParamError, clamp, encode_path_param
 
 # FIX(N4): незаменённый path-плейсхолдер после подстановки — ошибка, не запрос.
 _PLACEHOLDER_RE = re.compile(r"\{[^{}]*\}")
@@ -50,6 +50,7 @@ class MetaTools:
 
 
 def _find_operation(operations: list[OperationInfo], operation_id: str) -> OperationInfo | None:
+    """Первая операция с данным id (дубли логируются при построении индекса)."""
     for op in operations:
         if op.operation_id == operation_id:
             return op
@@ -247,7 +248,15 @@ def register_meta_tools(
             if location == "path":
                 # FIX(N4): кодируем значение path-параметра (quote, safe=""),
                 # чтобы ../, ?, #, пробел и т.п. не меняли путь/query/fragment.
-                url = url.replace("{" + name + "}", quote(str(arguments[name]), safe=""))
+                # FIX(S3): ещё и отклоняем "." / ".." (httpx схлопывает dot-segments).
+                try:
+                    encoded = encode_path_param(arguments[name])
+                except InvalidPathParamError as exc:
+                    return {
+                        "error": "invalid_path_param",
+                        "message": f"Параметр {name!r}: {exc}",
+                    }
+                url = url.replace("{" + name + "}", encoded)
             elif location == "query":
                 query_params[name] = arguments[name]
 
@@ -259,13 +268,47 @@ def register_meta_tools(
                 "example_request": _example_request(op),
             }
 
-        body: dict[str, Any] | None = None
+        # FIX(B2): обязательные query-параметры проверяются до похода в сеть.
+        missing_query = [
+            name
+            for name, p in param_by_name.items()
+            if p.get("in") == "query" and p.get("required") is True and name not in arguments
+        ]
+        if missing_query:
+            return {
+                "error": "missing_required_params",
+                "message": f"Не переданы обязательные query-параметры: {', '.join(missing_query)}.",
+                "example_request": _example_request(op),
+            }
+
+        body: Any = None
         leftover = {k: v for k, v in arguments.items() if k not in param_by_name}
-        if op.request_body is not None and leftover:
-            body = leftover
+        if op.request_body is None:
+            # FIX(B2): раньше неизвестные аргументы молча отбрасывались, и опечатка
+            # в имени фильтра давала вызов без фильтра.
+            if leftover:
+                return {
+                    "error": "unknown_arguments",
+                    "message": (
+                        f"Неизвестные аргументы для {op.operation_id}: "
+                        f"{', '.join(sorted(leftover))}."
+                    ),
+                    "example_request": _example_request(op),
+                }
+        else:
+            schema = _first_schema(op.request_body) or {}
+            if schema.get("type") == "array" and "body" in leftover:
+                # FIX(B2): тело-массив передаётся целиком под ключом "body".
+                body = leftover["body"]
+            elif leftover:
+                body = leftover
+            elif op.request_body.get("required") is True:
+                # FIX(B2): обязательное тело без полей — отправляем {} (а не без тела).
+                body = {}
 
         try:
-            response = await client.request(
+            response = await request_limited(
+                client,
                 op.method,
                 url,
                 params=query_params or None,

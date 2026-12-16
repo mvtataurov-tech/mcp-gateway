@@ -30,10 +30,12 @@ client_secret_post (dev); private_key_jwt/mTLS — интерфейс + загл
   * в логах — лишь префикс cache-key, audience и scopes.
 """
 
+import asyncio
 import base64
 import hashlib
 import json
 import logging
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -41,6 +43,7 @@ from typing import Any, Protocol
 from urllib.parse import quote
 
 import httpx
+import jwt
 
 from .backends import MemoryTTLCache, RedisTokenCache, TokenCache
 from .metrics import MetricsRegistry
@@ -169,6 +172,21 @@ def _cache_key(
         )
     )
     return hashlib.sha256(material.encode()).hexdigest()
+
+
+def _subject_exp(subject_token: str) -> float | None:
+    """``exp`` subject-токена без проверки подписи (токен уже верифицирован шлюзом).
+
+    FIX(S6): обменный токен не должен жить в кэше дольше исходного токена
+    пользователя: после истечения/отзыва subject-токена кэш продолжал бы
+    выдавать сервисные токены от его имени.
+    """
+    try:
+        claims = jwt.decode(subject_token, options={"verify_signature": False})
+    except Exception:  # noqa: BLE001 — не JWT / битый токен → без ограничения
+        return None
+    exp = claims.get("exp") if isinstance(claims, dict) else None
+    return float(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else None
 
 
 def _redact(body: str, limit: int = 200) -> str:
@@ -342,6 +360,10 @@ def _exchange_error(response: httpx.Response) -> TokenExchangeError:
     return TokenExchangeError(message, status_code=response.status_code)
 
 
+# FIX(B8): запас при чтении из кэша — токен с остатком в миллисекунды не отдаём.
+_READ_MARGIN_SECONDS = 2.0
+
+
 class TokenExchangeClient:
     """Обмен subject-токена на токен конкретного сервиса (RFC 8693).
 
@@ -376,6 +398,9 @@ class TokenExchangeClient:
         self._max_cache_ttl = max_cache_ttl
         # FIX(N6): метрика сбоев кэша (деградация видна в /metrics).
         self._metrics = metrics
+        # FIX(P2): single-flight — параллельные промахи кэша по одному ключу
+        # делят один запрос к IdP (защита от cache stampede).
+        self._inflight: dict[str, asyncio.Task[ServiceToken]] = {}
 
     @property
     def cache(self) -> TokenCache | None:
@@ -417,12 +442,17 @@ class TokenExchangeClient:
                 try:
                     data: dict[str, Any] = json.loads(cached)
                     expires_at = float(data["expires_at"])
-                    if expires_at > time.time():
+                    subject_exp = data.get("subject_exp")
+                    # FIX(S6/B8): запись валидна, пока жив и сам обменный токен
+                    # (с запасом на сетевую задержку), и исходный subject-токен.
+                    now = time.time()
+                    subject_alive = subject_exp is None or float(subject_exp) > now
+                    if expires_at > now + _READ_MARGIN_SECONDS and subject_alive:
                         return ServiceToken(
                             access_token=str(data["access_token"]),
                             expires_at=expires_at,
                         )
-                    stale = True  # запись протухла: expires_at <= now
+                    stale = True  # запись протухла (или subject-токен истёк)
                 except (ValueError, KeyError, TypeError):
                     logger.debug("Битая запись кэша обменного токена: key=%s…", key[:12])
                 if stale:
@@ -437,6 +467,49 @@ class TokenExchangeClient:
                     except _CACHE_ERRORS as exc:
                         self._observe_cache_error("delete", key, exc)
 
+        return await self._single_flight(key, subject_token, audience, scopes, tenant)
+
+    async def _single_flight(
+        self,
+        key: str | None,
+        subject_token: str,
+        audience: str,
+        scopes: Sequence[str],
+        tenant: str | None,
+    ) -> ServiceToken:
+        """Один обмен на ключ кэша: параллельные вызовы ждут общий результат (FIX(P2)).
+
+        Отмена ждущего вызывающего не отменяет общий обмен (shield) — остальные
+        получают токен; исключение обмена доставляется всем ждущим, а при
+        отсутствии ждущих «изымается» callback'ом (нет Task exception never
+        retrieved).
+        """
+        if key is None:
+            return await self._exchange_and_store(key, subject_token, audience, scopes)
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.ensure_future(
+                self._exchange_and_store(key, subject_token, audience, scopes)
+            )
+            self._inflight[key] = task
+
+            def _done(finished: asyncio.Task[ServiceToken], _key: str = key) -> None:
+                if self._inflight.get(_key) is finished:
+                    del self._inflight[_key]
+                if not finished.cancelled():
+                    finished.exception()  # изъять: ждущих могло не остаться
+
+            task.add_done_callback(_done)
+        return await asyncio.shield(task)
+
+    async def _exchange_and_store(
+        self,
+        key: str | None,
+        subject_token: str,
+        audience: str,
+        scopes: Sequence[str],
+    ) -> ServiceToken:
+        """Реальный обмен у IdP + запись в кэш."""
         form = {
             "grant_type": GRANT_TYPE_TOKEN_EXCHANGE,
             "subject_token": subject_token,
@@ -472,9 +545,18 @@ class TokenExchangeClient:
             expires_in = 300
         else:
             try:
-                expires_in = int(expires_raw)
+                # FIX(B8): float-строки ("3600.0") допустимы, bool/NaN/inf — нет.
+                if isinstance(expires_raw, bool):
+                    raise TypeError
+                expires_float = float(expires_raw)
+                if not math.isfinite(expires_float):
+                    raise ValueError
+                expires_in = int(expires_float)
             except (TypeError, ValueError):
                 raise TokenExchangeError("IdP вернул некорректный ответ") from None
+            if expires_in <= 0:
+                # FIX(B8): токен с нулевым/отрицательным сроком уже недействителен.
+                raise TokenExchangeError("IdP вернул токен с некорректным сроком действия")
 
         token = ServiceToken(access_token=access_token, expires_at=time.time() + expires_in)
         if self._cache is not None and key is not None:
@@ -487,13 +569,24 @@ class TokenExchangeClient:
             ttl = max(1, int(expires_in - self._leeway))
             if self._max_cache_ttl is not None:
                 ttl = min(ttl, self._max_cache_ttl)
+            # FIX(S6): не дольше жизни subject-токена; уже истёкший — не кэшируем.
+            subject_exp = _subject_exp(subject_token)
+            if subject_exp is not None:
+                subject_left = int(subject_exp - time.time())
+                if subject_left <= 0:
+                    ttl = 0
+                else:
+                    ttl = min(ttl, subject_left)
             # FIX(N6): сбой записи в кэш не валит обмен — токен уже получен.
             try:
-                await self._cache.set(
-                    key,
-                    json.dumps({"access_token": access_token, "expires_at": token.expires_at}),
-                    ttl_seconds=ttl,
-                )
+                if ttl > 0:
+                    entry: dict[str, Any] = {
+                        "access_token": access_token,
+                        "expires_at": token.expires_at,
+                    }
+                    if subject_exp is not None:
+                        entry["subject_exp"] = subject_exp
+                    await self._cache.set(key, json.dumps(entry), ttl_seconds=ttl)
             except _CACHE_ERRORS as exc:
                 self._observe_cache_error("set", key, exc)
         logger.info(

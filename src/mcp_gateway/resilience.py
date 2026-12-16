@@ -34,6 +34,25 @@ class CircuitOpenError(RuntimeError):
         self.retry_after = retry_after
 
 
+def counts_as_downstream_failure(exc: BaseException) -> bool:
+    """Считать ли исключение отказом downstream/IdP (FIX(S1)).
+
+    Клиентские ошибки (HTTP 4xx, кроме 429 и 408) — это проблема конкретного
+    запроса или токена пользователя (например, ``invalid_grant`` для просроченного
+    subject-токена), а не недоступность сервиса. Если их учитывать, пять плохих
+    токенов открывают breaker для ВСЕХ пользователей. Определение duck-typing'ом
+    (атрибут ``status_code`` или ``response.status_code``), чтобы не импортировать
+    token_exchange и не получить циклическую зависимость.
+    """
+    if isinstance(exc, CircuitOpenError):
+        return False
+    status = getattr(exc, "status_code", None)
+    if not isinstance(status, int):
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    return not (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
+
+
 class CircuitBreaker:
     """Три состояния: closed → open (порог ошибок) → half_open (probe).
 
@@ -54,7 +73,11 @@ class CircuitBreaker:
         failure_threshold: int = 5,
         recovery_timeout: float = 30.0,
         name: str = "service",
+        is_failure: Callable[[BaseException], bool] = counts_as_downstream_failure,
     ) -> None:
+        # FIX(S1): предикат «исключение = отказ downstream»; по умолчанию 4xx
+        # (кроме 408/429) не считаются. Можно передать ``lambda _: True``.
+        self._is_failure = is_failure
         self._failure_threshold = max(1, failure_threshold)
         self._recovery_timeout = recovery_timeout
         self.name = name
@@ -114,6 +137,13 @@ class CircuitBreaker:
                     logger.debug(
                         "Circuit breaker '%s': probe отменён вызывающим — не отказ", self.name
                     )
+                elif isinstance(exc, Exception) and not self._is_failure(exc):
+                    # FIX(S1): клиентская ошибка (4xx) — не отказ downstream; для
+                    # probe это означает, что сервис ответил, значит он жив.
+                    if self._state == "half_open":
+                        self._state = "closed"
+                        self._failures = 0
+                        logger.info("Circuit breaker '%s' → closed (client error)", self.name)
                 elif isinstance(exc, Exception):
                     self._failures += 1
                     if self._state == "half_open" or self._failures >= self._failure_threshold:

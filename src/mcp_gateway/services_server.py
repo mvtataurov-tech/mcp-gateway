@@ -21,13 +21,17 @@ from fastmcp import FastMCP
 
 from .downstream import make_service_client
 from .preprocess import preprocess_spec
-from .resilience import CircuitBreaker, CircuitBreakerRegistry
+from .resilience import CircuitBreaker, CircuitBreakerRegistry, retry_async
 from .route_maps import build_service_route_maps
 from .service_policy import ServicePolicy
-from .spec_loader import parse_spec
+from .spec_loader import _reject_oversized, parse_spec
 from .token_exchange import TokenExchangeClient
 
 logger = logging.getLogger(__name__)
+
+# FIX(B5): повторы загрузки спеки по URL при транспортных ошибках.
+_SPEC_FETCH_RETRIES = 2
+_SPEC_FETCH_BASE_DELAY = 0.2
 
 
 async def load_policy_spec(policy: ServicePolicy) -> dict[str, Any] | None:
@@ -41,13 +45,25 @@ async def load_policy_spec(policy: ServicePolicy) -> dict[str, Any] | None:
     """
     try:
         if policy.spec_path:
+            # FIX(S8): лимит размера и для спеки сервиса (был только у legacy-спеки).
+            _reject_oversized(Path(policy.spec_path).stat().st_size, policy.spec_path)
             raw = Path(policy.spec_path).read_text(encoding="utf-8")
             source = policy.spec_path
         elif policy.spec_url:
             # FIX(async-spec): async-загрузка спеки по URL (AsyncClient вместо httpx.get).
-            async with httpx.AsyncClient(timeout=policy.timeout) as client:
-                response = await client.get(policy.spec_url)
+            spec_url = policy.spec_url
+
+            async def _fetch() -> httpx.Response:
+                async with httpx.AsyncClient(timeout=policy.timeout) as client:
+                    return await client.get(spec_url)
+
+            # FIX(B5): кратковременный сбой сети при старте не должен навсегда
+            # выбрасывать сервис — повторяем транспортные ошибки с backoff.
+            response = await retry_async(
+                _fetch, attempts=_SPEC_FETCH_RETRIES, base_delay=_SPEC_FETCH_BASE_DELAY
+            )
             response.raise_for_status()
+            _reject_oversized(len(response.content), spec_url)
             raw = response.text
             source = policy.spec_url
         else:
@@ -70,6 +86,7 @@ def create_service_server(
     required_scopes: Sequence[str] = (),
     cleanup: list[Callable[[], Awaitable[None]]] | None = None,
     breaker_registry: CircuitBreakerRegistry | None = None,
+    require_auth: bool = False,
 ) -> FastMCP:
     """FastMCP-сервер одного сервиса: from_openapi + per-service auth-hook.
 
@@ -92,6 +109,7 @@ def create_service_server(
         rate_limiter=rate_limiter,
         breaker=breaker,
         required_scopes=required_scopes,
+        require_auth=require_auth,
     )
     # FIX(N7): per-service httpx-клиент — в cleanup-стек приложения.
     if cleanup is not None:
@@ -115,6 +133,7 @@ async def mount_services(
     required_scopes: Sequence[str] = (),
     cleanup: list[Callable[[], Awaitable[None]]] | None = None,
     breaker_registry: CircuitBreakerRegistry | None = None,
+    require_auth: bool = False,
 ) -> list[FastMCP]:
     """Строит per-service серверы и монтирует их в root по ``/<name>``.
 
@@ -147,6 +166,7 @@ async def mount_services(
             required_scopes=required_scopes,
             cleanup=cleanup,
             breaker_registry=breaker_registry,
+            require_auth=require_auth,
         )
         # FIX: fastmcp 2.14+ сменил сигнатуру mount(prefix, server) на
         # mount(server, prefix=...) — старый порядок аргументов передавал

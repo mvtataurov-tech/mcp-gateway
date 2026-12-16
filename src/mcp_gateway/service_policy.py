@@ -68,10 +68,53 @@ class ServicePolicy:
         return self.scopes_write
 
 
-def _as_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
-    if isinstance(value, list) and value:
+def _as_tuple(value: Any, default: tuple[str, ...], *, field: str = "scopes") -> tuple[str, ...]:
+    """Список scopes из YAML (FIX(B6)).
+
+    * список непустых значений → кортеж;
+    * строка → OAuth-формат (scopes через пробел/запятую): ``"billing.read"``
+      раньше молча заменялась дефолтом ``("read",)``;
+    * пустой список/None → дефолт (с предупреждением для пустого списка);
+    * любой другой тип → ValueError, а не тихий дефолт.
+    """
+    if value is None:
+        return default
+    if isinstance(value, str):
+        parts = tuple(p for p in re.split(r"[\s,]+", value) if p)
+        return parts or default
+    if isinstance(value, list):
+        if not value:
+            logger.warning("Политика: пустой список %s — используется дефолт %s", field, default)
+            return default
         return tuple(str(item) for item in value)
-    return default
+    raise ValueError(f"Поле {field}: ожидается список или строка, получено {type(value).__name__}")
+
+
+def _as_bool(value: Any, *, field: str, default: bool = False) -> bool:
+    """Строгий bool (FIX(B6)): ``bool("false")`` давал True и включал опасный флаг."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in {"true", "yes", "1", "on"}:
+        return True
+    if isinstance(value, str) and value.strip().lower() in {"false", "no", "0", "off", ""}:
+        return False
+    raise ValueError(f"Поле {field}: ожидается true/false, получено {value!r}")
+
+
+def _as_number(value: Any, cast: Any, *, field: str, name: str, default: Any) -> Any:
+    """Число из YAML с понятной ошибкой (имя сервиса и поле)."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise TypeError(f"Политика сервиса {name!r}: {field} должен быть числом.")
+    try:
+        return cast(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Политика сервиса {name!r}: {field} должен быть числом (получено {value!r})."
+        ) from exc
 
 
 def _validate_policy(policy: ServicePolicy) -> None:
@@ -137,27 +180,48 @@ def load_service_policies(path: str | None) -> list[ServicePolicy]:
             raise ValueError(f"Дублирующееся имя сервиса в политиках: {name!r}")
         seen.add(name)
 
-        timeout_raw = entry.get("timeout")
-        retries_raw = entry.get("max_retries")
-        cb_threshold_raw = entry.get("cb_failure_threshold")
-        cb_recovery_raw = entry.get("cb_recovery_seconds")
-        rate_limit_raw = entry.get("rate_limit_per_minute")
-        expose_raw = entry.get("expose_destructive")
+        try:
+            scopes_read = _as_tuple(entry.get("scopes_read"), ("read",), field="scopes_read")
+            scopes_write = _as_tuple(entry.get("scopes_write"), ("write",), field="scopes_write")
+            expose_destructive = _as_bool(
+                entry.get("expose_destructive"), field="expose_destructive"
+            )
+        except ValueError as exc:
+            raise ValueError(f"Политика сервиса {name!r}: {exc}") from exc
         api_version_raw = entry.get("api_version")
+        rate_limit_raw = entry.get("rate_limit_per_minute")
         policy = ServicePolicy(
             name=name,
             base_url=base_url_raw.rstrip("/"),
             audience=audience,
             spec_path=(str(entry["spec_path"]) if entry.get("spec_path") else None),
             spec_url=(str(entry["spec_url"]) if entry.get("spec_url") else None),
-            scopes_read=_as_tuple(entry.get("scopes_read"), ("read",)),
-            scopes_write=_as_tuple(entry.get("scopes_write"), ("write",)),
-            timeout=float(timeout_raw) if timeout_raw is not None else 30.0,
-            max_retries=int(retries_raw) if retries_raw is not None else 2,
-            cb_failure_threshold=(int(cb_threshold_raw) if cb_threshold_raw is not None else 5),
-            cb_recovery_seconds=(float(cb_recovery_raw) if cb_recovery_raw is not None else 30.0),
-            expose_destructive=bool(expose_raw) if expose_raw is not None else False,
-            rate_limit_per_minute=(int(rate_limit_raw) if rate_limit_raw is not None else None),
+            scopes_read=scopes_read,
+            scopes_write=scopes_write,
+            timeout=_as_number(
+                entry.get("timeout"), float, field="timeout", name=name, default=30.0
+            ),
+            max_retries=_as_number(
+                entry.get("max_retries"), int, field="max_retries", name=name, default=2
+            ),
+            cb_failure_threshold=_as_number(
+                entry.get("cb_failure_threshold"),
+                int,
+                field="cb_failure_threshold",
+                name=name,
+                default=5,
+            ),
+            cb_recovery_seconds=_as_number(
+                entry.get("cb_recovery_seconds"),
+                float,
+                field="cb_recovery_seconds",
+                name=name,
+                default=30.0,
+            ),
+            expose_destructive=expose_destructive,
+            rate_limit_per_minute=_as_number(
+                rate_limit_raw, int, field="rate_limit_per_minute", name=name, default=None
+            ),
             api_version=(str(api_version_raw) if api_version_raw is not None else None),
         )
         # FIX(N12): fail-fast валидация до того, как политика попадёт в runtime.
