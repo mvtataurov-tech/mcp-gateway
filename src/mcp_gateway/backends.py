@@ -81,11 +81,21 @@ class MemoryTTLCache:
     * Sharded asyncio.Lock'и (см. _MEMORY_CACHE_LOCK_SHARDS) — безопасность
       при конкурентных tool-вызовах одного loop'а без глобального contention;
     * очищается при рестарте: это per-pod кэш, а не общее состояние.
+
+    FIX(4.2): запись — тройка ``(key_hash, value, expires_at)``. Хэш ключа
+    вычисляется один раз на операцию (при записи — и сохраняется в запись):
+    выбор shard'а использует тот же предвычисленный хэш, поэтому каждый
+    get/set/delete вызывает ``hash(key)`` ровно один раз вместо повторного
+    пересчёта внутри ``_lock_for``. Для str CPython кэширует собственный хэш,
+    но это убирает дублирующие вычисления на горячем пути и делает запись
+    самодокументируемой (хэш источника === хэш ключа — инвариант, который
+    проверяют тесты).
     """
 
     def __init__(self, max_entries: int = 5000) -> None:
         self._max_entries = max(1, max_entries)
-        self._data: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        # FIX(4.2): (key_hash, value, expires_at) — см. докстринг класса.
+        self._data: OrderedDict[str, tuple[int, str, float]] = OrderedDict()
         # FIX(sharded-lock): один глобальный asyncio.Lock сериализовал ВСЕ
         # операции кэша (get/set/delete по всем ключам) — точка contention на
         # каждом tool-вызове при высокой конкурентности. Ширдим по хэшу ключа:
@@ -101,16 +111,21 @@ class MemoryTTLCache:
             asyncio.Lock() for _ in range(_MEMORY_CACHE_LOCK_SHARDS)
         )
 
+    def _shard_index(self, key_hash: int) -> int:
+        """Номер shard'а для предвычисленного хэша (детерминирован в процессе)."""
+        return key_hash % len(self._locks)
+
     def _lock_for(self, key: str) -> asyncio.Lock:
-        """Shard-лок по хэшу ключа (детерминирован внутри процесса)."""
-        return self._locks[hash(key) % len(self._locks)]
+        """Shard-лок по хэшу ключа (оставлен для внешних вызывающих/тестов)."""
+        return self._locks[self._shard_index(hash(key))]
 
     async def get(self, key: str) -> str | None:
-        async with self._lock_for(key):
+        key_hash = hash(key)  # FIX(4.2): единственное вычисление на доступ
+        async with self._locks[self._shard_index(key_hash)]:
             entry = self._data.get(key)
             if entry is None:
                 return None
-            value, expires_at = entry
+            _stored_hash, value, expires_at = entry
             if time.monotonic() >= expires_at:
                 del self._data[key]
                 return None
@@ -119,14 +134,16 @@ class MemoryTTLCache:
 
     async def set(self, key: str, value: str, ttl_seconds: int) -> None:
         ttl = max(1.0, float(ttl_seconds))
-        async with self._lock_for(key):
+        key_hash = hash(key)  # FIX(4.2): одно вычисление — и на shard, и в запись
+        async with self._locks[self._shard_index(key_hash)]:
             self._data.pop(key, None)
-            self._data[key] = (value, time.monotonic() + ttl)
+            self._data[key] = (key_hash, value, time.monotonic() + ttl)
             while len(self._data) > self._max_entries:
                 self._data.popitem(last=False)  # самая старая / LRU
 
     async def delete(self, key: str) -> None:
-        async with self._lock_for(key):
+        key_hash = hash(key)  # FIX(4.2): единственное вычисление на доступ
+        async with self._locks[self._shard_index(key_hash)]:
             self._data.pop(key, None)
 
     def __len__(self) -> int:

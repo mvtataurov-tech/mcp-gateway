@@ -23,13 +23,21 @@ RSAAlgorithm.from_jwk → RSAPublicKey объекты — hot path verify_token 
 иначе при атаках со случайными токенами или ротациях это N записей в I/O на
 каждый запрос; финальный результат («ни один ключ не подошёл») логируется один
 раз в verify_token.
+
+FIX(4.1): условные запросы JWKS (ETag / If-None-Match). Дефолтный fetcher
+(``_DefaultJwksFetcher``) запоминает ETag последнего полного ответа и шлёт его
+как ``If-None-Match`` на последующих GET; 304 Not Modified не перепарсивает
+документ, а только продлевает TTL кэша — меньше трафика при ротациях ключей
+и периодических пробах. Legacy-контракт ``Callable[[], Awaitable[dict]]``
+(инъектируемые fetcher'ы в тестах) поддерживается как прежде: JwksCache
+определяет поддержку ETag по маркеру ``supports_etag``.
 """
 
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, cast
 
 import httpx
 import jwt as pyjwt
@@ -52,17 +60,78 @@ _JWKS_ERROR_BACKOFF_SECONDS = 10.0
 _JWKS_FORCE_REFRESH_MIN_INTERVAL = _JWKS_ERROR_BACKOFF_SECONDS
 
 
-def _default_jwks_fetcher(jwks_url: str) -> JwksFetcher:
-    """Fetcher по умолчанию: GET JWKS-документа IdP свежим AsyncClient."""
+@dataclass(frozen=True)
+class JwksFetchResult:
+    """Результат fetch'а JWKS с поддержкой ETag (FIX 4.1).
 
-    async def fetch() -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(jwks_url)
+    ``data is None`` — IdP подтвердил наш ETag (HTTP 304 Not Modified): ключи
+    не изменились, достаточно продлить TTL кэша. ``etag`` — значение заголовка
+    ETag ответа; на последующих запросах уходит как If-None-Match.
+    """
+
+    data: dict[str, Any] | None
+    etag: str | None = None
+
+
+class EtagAwareJwksFetcher(Protocol):
+    """Fetcher с поддержкой условных запросов (ETag / If-None-Match).
+
+    Маркерный атрибут ``supports_etag`` отличает такие fetcher'ы от legacy-контракта
+    ``Callable[[], Awaitable[dict]]`` (инъектируемые в тестах/внешнем коде):
+    JwksCache шлёт ETag только fetcher'ам, явно заявившим о поддержке.
+    """
+
+    supports_etag: bool
+
+    async def __call__(self, etag: str | None) -> JwksFetchResult: ...
+
+
+# Fetcher'ы, которые принимает JwksCache/GatewayAuthProvider: legacy-контракт
+# без аргументов либо ETag-aware (FIX 4.1). Union — обратная совместимость.
+JwksFetcherLike = JwksFetcher | EtagAwareJwksFetcher
+
+
+class _DefaultJwksFetcher:
+    """GET JWKS-документа IdP с поддержкой ETag/If-None-Match (FIX 4.1).
+
+    Вызываем и без аргументов (legacy-совместимость ``await fetch()``), и с etag.
+    ``transport`` — точка инъекции для тестов (httpx.MockTransport); None —
+    дефолтный транспорт httpx.
+    """
+
+    supports_etag = True
+
+    def __init__(
+        self, jwks_url: str, *, transport: httpx.AsyncBaseTransport | None = None
+    ) -> None:
+        self._jwks_url = jwks_url
+        self._transport = transport
+
+    async def __call__(self, etag: str | None = None) -> JwksFetchResult:
+        headers = {"If-None-Match": etag} if etag else {}
+        kwargs: dict[str, Any] = {"timeout": 10.0}
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        async with httpx.AsyncClient(**kwargs) as client:
+            response = await client.get(self._jwks_url, headers=headers)
+            if response.status_code == 304:
+                # Ключи не изменились — кэш обслуживает их; продлеваем только TTL.
+                return JwksFetchResult(data=None, etag=etag)
             response.raise_for_status()
             data: dict[str, Any] = response.json()
-            return data
+            return JwksFetchResult(data=data, etag=response.headers.get("ETag"))
 
-    return fetch
+
+def _default_jwks_fetcher(
+    jwks_url: str, *, transport: httpx.AsyncBaseTransport | None = None
+) -> JwksFetcherLike:
+    """Fetcher по умолчанию: GET JWKS-документа IdP (ETag/If-None-Match — FIX 4.1).
+
+    Возвращает объект, вызываемый и с нулём аргументов (прежний контракт), и с
+    etag; JwksCache определяет поддержку условных запросов по маркеру
+    ``supports_etag``.
+    """
+    return _DefaultJwksFetcher(jwks_url, transport=transport)
 
 
 @dataclass(frozen=True)
@@ -128,15 +197,22 @@ class JwksCache:
     FIX(perf): хранит ``JwkEntry`` (сырой словарь + сконвертированный
     RSAPublicKey); ``keys()`` сохранён для совместимости, hot path верификации
     использует ``entries()``.
+
+    FIX(4.1): условные запросы — ETag-aware fetcher'ы получают If-None-Match из
+    последнего полного ответа; 304 Not Modified не перепарсивает документ, а
+    только продлевает TTL (меньше трафика при ротациях ключей).
     """
 
-    def __init__(self, fetcher: JwksFetcher, ttl_seconds: float = 300.0) -> None:
+    def __init__(self, fetcher: JwksFetcherLike, ttl_seconds: float = 300.0) -> None:
         self._fetcher = fetcher
         self._ttl = ttl_seconds
         self._entries: list[JwkEntry] | None = None
         self._expires_at: float = 0.0
         # FIX(N9): время последнего принудительного refresh (rate-limit от абьюза).
         self._last_force_at: float = 0.0
+        # FIX(4.1): ETag последнего полного ответа JWKS (None — legacy-fetcher /
+        # первый load; If-None-Match шлётся только когда он известен).
+        self._etag: str | None = None
 
     def _store(self, data: Any) -> int:
         """JWKS-документ → сконвертированные записи в кэш; вернуть число ключей."""
@@ -150,6 +226,36 @@ class JwksCache:
         self._entries = entries
         return len(entries)
 
+    async def _fetch(self) -> JwksFetchResult:
+        """Один fetch → нормализованный результат (данные + etag); 304 → data=None.
+
+        FIX(4.1): ETag-aware fetcher'ы (маркер ``supports_etag``) получают наш
+        ETag как If-None-Match; legacy-контракт вызывается без аргументов, и его
+        dict-результат нормализуется в JwksFetchResult.
+        """
+        fetcher = self._fetcher
+        if getattr(fetcher, "supports_etag", False):
+            # ETag шлём только когда в кэше есть что подтверждать: на холодном
+            # старте (entries=None) If-None-Match не к чему приложить.
+            etag = self._etag if self._entries else None
+            return await cast(EtagAwareJwksFetcher, fetcher)(etag)
+        raw = await cast(JwksFetcher, fetcher)()
+        if isinstance(raw, JwksFetchResult):
+            return raw
+        return JwksFetchResult(data=raw)
+
+    def _apply(self, result: JwksFetchResult, now: float) -> int | None:
+        """Применить результат fetch'а к кэшу; None — 304 (ключи не изменились)."""
+        if result.data is None:
+            # FIX(4.1): 304 Not Modified — ключи те же, продлеваем только TTL.
+            self._expires_at = now + self._ttl
+            logger.debug("JWKS 304 Not Modified — ключи не изменились, TTL продлён")
+            return None
+        count = self._store(result.data)
+        self._etag = result.etag
+        self._expires_at = now + self._ttl
+        return count
+
     async def _ensure_fresh(self) -> None:
         """Fetch по TTL-истечении; сбой fetch'а → короткий backoff (без storm)."""
         now = time.monotonic()
@@ -159,7 +265,7 @@ class JwksCache:
         # уважаем короткий backoff независимо от наличия закэшированных ключей.
         if now >= self._expires_at:
             try:
-                data = await self._fetcher()
+                result = await self._fetch()
             except Exception as exc:  # noqa: BLE001 — любой сбой fetch'а → backoff
                 # FIX: JWKS storm — при ошибке _fetcher (таймаут IdP) _expires_at
                 # не обновлялся, и каждый новый вызов keys() лавинообразно шёл
@@ -172,9 +278,9 @@ class JwksCache:
                 )
                 self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
             else:
-                count = self._store(data)
-                self._expires_at = now + self._ttl
-                logger.debug("JWKS обновлён: %d ключей", count)
+                count = self._apply(result, now)
+                if count is not None:
+                    logger.debug("JWKS обновлён: %d ключей", count)
 
     async def keys(self) -> list[dict[str, Any]]:
         """Сырые JWK-словари (совместимость контракта; hot path — entries())."""
@@ -191,14 +297,19 @@ class JwksCache:
 
         Не чаще ``_JWKS_FORCE_REFRESH_MIN_INTERVAL`` — шторм случайных kid не
         дёргает IdP чаще интервала. При сбое fetch'а уважаем backoff (как keys()).
-        Возвращает True, если кэш реально обновлён.
+
+        FIX(4.1): запрос условный (If-None-Match) для ETag-aware fetcher'ов;
+        304 Not Modified означает, что ключи не изменились — кэш продлён, но
+        перепарсен не был.
+        Возвращает True, если кэш реально обновлён (304 → False: повторный поиск
+        kid в тех же ключах бессмысленен).
         """
         now = time.monotonic()
         if now - self._last_force_at < _JWKS_FORCE_REFRESH_MIN_INTERVAL:
             return False
         self._last_force_at = now
         try:
-            data = await self._fetcher()
+            result = await self._fetch()
         except Exception as exc:  # noqa: BLE001 — любой сбой fetch'а → backoff
             logger.warning(
                 "JWKS force_refresh failed (%s); повтор не раньше чем через %.0fs",
@@ -207,10 +318,10 @@ class JwksCache:
             )
             self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
             return False
-        count = self._store(data)
-        self._expires_at = now + self._ttl
-        logger.debug("JWKS принудительно обновлён: %d ключей", count)
-        return True
+        count = self._apply(result, now)
+        if count is not None:
+            logger.debug("JWKS принудительно обновлён: %d ключей", count)
+        return count is not None
 
 
 def _extract_scopes(claims: dict[str, Any]) -> list[str]:
@@ -234,7 +345,7 @@ class GatewayAuthProvider(AuthProvider):
     def __init__(
         self,
         *,
-        jwks_fetcher: JwksFetcher | None = None,
+        jwks_fetcher: JwksFetcherLike | None = None,
         jwks_url: str | None = None,
         issuer_url: str | None = None,
         audience: str | None = None,
