@@ -73,7 +73,7 @@ class _GatedAsyncClient:
         self._started = started
         self._release = release
 
-    async def __aenter__(self) -> "_GatedAsyncClient":
+    async def __aenter__(self) -> "_GatedAsyncClient":  # noqa: PYI034
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -190,7 +190,7 @@ async def test_probe_cancelled_during_lock_wait_releases_flag() -> None:
 
     # Lock свободен (probe отпустил его до входа в fn) — захватываем его тестом:
     # после отказа fn() except-обработчик заблокируется на `async with self._lock`.
-    await breaker._lock.acquire()  # noqa: SLF001 — детерминированное воспроизведение зазора
+    await breaker._lock.acquire()
     proceed.set()
     await asyncio.sleep(0.01)  # обработчик дошёл до блокирующего захвата лока
 

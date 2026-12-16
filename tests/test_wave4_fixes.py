@@ -126,7 +126,7 @@ async def test_force_refresh_304_keeps_keys_and_returns_false(
     # → возвращает False (докстринг 4.1), а не True.
     assert await cache.force_refresh() is False  # 304: ключи те же, ETag '"v1"'
 
-    cache._last_force_at = 0.0  # noqa: SLF001 — обход min-interval'а (N9)
+    cache._last_force_at = 0.0
     assert await cache.force_refresh() is False  # 304: ключи не изменились
     assert fetcher.seen_etags[-1] == '"v1"'  # If-None-Match отправлен
     assert len(await cache.keys()) == 1  # ключи остались в кэше
@@ -149,7 +149,7 @@ async def test_force_refresh_rotation_picks_new_keys(
     cache = JwksCache(fetcher, ttl_seconds=300.0)
     await cache.keys()
 
-    cache._last_force_at = 0.0  # noqa: SLF001 — обход min-interval'а (N9)
+    cache._last_force_at = 0.0
     fetcher.rotate_to = {"keys": [*jwks["keys"], rotated_jwk]}
     assert await cache.force_refresh() is True  # полный ответ с новым ETag
     kids = {entry.kid for entry in await cache.entries()}
@@ -162,7 +162,7 @@ async def test_ensure_fresh_uses_conditional_request(jwks: dict[str, Any]) -> No
     cache = JwksCache(fetcher, ttl_seconds=300.0)
     await cache.keys()
 
-    cache._expires_at = 0.0  # noqa: SLF001 — принудительное истечение TTL
+    cache._expires_at = 0.0
     entries = await cache.entries()
     assert len(entries) == 1  # ключи те же (304 не перепарсил документ)
     assert fetcher.seen_etags[-1] == '"v1"'
@@ -179,7 +179,7 @@ async def test_legacy_dict_fetcher_backward_compatible(jwks: dict[str, Any]) -> 
     cache = JwksCache(fetch, ttl_seconds=300.0)
     assert len(await cache.keys()) == 1
     assert await cache.force_refresh() is True
-    assert cache._etag is None  # noqa: SLF001 — legacy-fetcher не даёт ETag
+    assert cache._etag is None
     assert calls["n"] == 2
 
 
@@ -190,7 +190,7 @@ async def test_memory_cache_entry_stores_key_hash() -> None:
     """FIX(4.2): запись — тройка (key_hash, value, expires_at); хэш === hash(key)."""
     cache = MemoryTTLCache()
     await cache.set("agent-1", "v", ttl_seconds=60)
-    entry = cache._data["agent-1"]  # noqa: SLF001 — структура записи
+    entry = cache._data["agent-1"]
     key_hash, value, expires_at = entry
     assert key_hash == hash("agent-1")
     assert value == "v"
@@ -211,11 +211,11 @@ async def test_memory_cache_stored_hash_matches_shard() -> None:
 
     await asyncio.gather(*(op(i) for i in range(96)))
 
-    for key, entry in cache._data.items():  # noqa: SLF001 — структура записи
+    for key, entry in cache._data.items():
         key_hash, _value, _expires_at = entry
         assert key_hash == hash(key)
         # Shard из сохранённого хэша === shard из свежего вычисления.
-        assert cache._locks[cache._shard_index(key_hash)] is cache._lock_for(key)  # noqa: SLF001
+        assert cache._locks[cache._shard_index(key_hash)] is cache._lock_for(key)
 
 
 # --- 4.3 executor: именованный метод _do_exchange() ---------------------------------
@@ -271,7 +271,7 @@ async def test_do_exchange_named_method_delegates() -> None:
     """FIX(4.3): _do_exchange — именованный метод; делегирует exchange'у."""
     exchange = _StubExchange()
     executor = DownstreamExecutor(_policy(), exchange)  # type: ignore[arg-type]
-    token = await executor._do_exchange("subj", ("orders.read",), tenant="t1")  # noqa: SLF001
+    token = await executor._do_exchange("subj", ("orders.read",), tenant="t1")
     assert token.access_token == "svc-token"
     subject, audience, scopes, tenant = exchange.calls[0]
     assert (subject, audience, scopes, tenant) == ("subj", "orders-api", ("orders.read",), "t1")
@@ -282,7 +282,7 @@ async def test_service_token_retries_via_named_exchange() -> None:
     """FIX(4.3): retry через functools.partial(_do_exchange) сохранён."""
     exchange = _FlakyExchange()
     executor = DownstreamExecutor(_policy(max_retries=1), exchange)  # type: ignore[arg-type]
-    token = await executor._service_token("subj", ("orders.read",))  # noqa: SLF001
+    token = await executor._service_token("subj", ("orders.read",))
     assert token.access_token == "svc-token"
     assert exchange.calls == 2  # транспортная ошибка повторена именованным методом
     await executor.aclose()
@@ -309,14 +309,12 @@ class _FakeEvalClient:
 
 def test_rate_limit_redis_backend_wiring() -> None:
     """build → RedisRateLimiter с .redis_client (без AttributeError в /ready)."""
-    settings = _settings(
-        rate_limit_backend="redis", redis_url="redis://cache.internal:6379/0"
-    )
+    settings = _settings(rate_limit_backend="redis", redis_url="redis://cache.internal:6379/0")
     backend = build_rate_limiter_backend(settings)
     assert isinstance(backend, RedisRateLimiter)
     # health._provide_redis_client делает ровно этот getattr — регрессия на
     # AttributeError при миграции redis-py → RespClient.
-    client = getattr(backend, "redis_client")
+    client = backend.redis_client
     assert client is not None
 
 

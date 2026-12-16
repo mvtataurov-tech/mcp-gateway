@@ -24,7 +24,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from mcp_gateway import downstream, server as gateway_server
+from mcp_gateway import downstream
+from mcp_gateway import server as gateway_server
 from mcp_gateway.auth import GatewayAuthProvider
 from mcp_gateway.backends import RedisRateLimiter
 from mcp_gateway.config import get_settings
@@ -200,7 +201,7 @@ async def test_ready_200_when_breaker_half_open(monkeypatch: pytest.MonkeyPatch)
         registry.register(breaker)
         # Прямой перевод в half_open: probe ещё не подтвердил восстановление —
         # readiness не должен ронять pod на весь recovery_timeout.
-        breaker._state = "half_open"  # noqa: SLF001 — состояние без сетевого probe'а
+        breaker._state = "half_open"
 
         app = FastAPI()
         app.include_router(get_health_router(spec_ready=lambda: True, breaker_registry=registry))

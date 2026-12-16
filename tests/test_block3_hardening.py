@@ -271,9 +271,7 @@ def test_known_error_code_drops_description() -> None:
 
 def test_unknown_error_code_truncates_description_to_50() -> None:
     """Неизвестный код → описание как диагностика, но не длиннее 50 символов."""
-    response = httpx.Response(
-        400, json={"error": "weird_idp_code", "error_description": "X" * 300}
-    )
+    response = httpx.Response(400, json={"error": "weird_idp_code", "error_description": "X" * 300})
     message = str(_exchange_error(response))
     assert "weird_idp_code" in message
     assert "X" * 50 in message
