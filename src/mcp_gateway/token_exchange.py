@@ -147,6 +147,33 @@ def _identity_from_subject(subject_token: str) -> str | None:
     return None
 
 
+def _subject_context(subject_token: str) -> str:
+    """FIX(audit5-5): azp/client_id и scope исходного токена для ключа кэша.
+
+    Токены одного ``sub`` с разными клиентом или правами не должны делить
+    обменный токен. Значение самого токена в ключ не входит.
+    """
+    parts = subject_token.split(".")
+    if len(parts) != 3:
+        return ""
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload: Any = json.loads(base64.urlsafe_b64decode(padded))
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    client = payload.get("azp") or payload.get("client_id") or ""
+    raw_scope = payload.get("scope") or payload.get("scp") or ""
+    if isinstance(raw_scope, str):
+        scope_items = raw_scope.split()
+    elif isinstance(raw_scope, list):
+        scope_items = [str(x) for x in raw_scope]
+    else:
+        scope_items = []
+    return f"{client}|{' '.join(sorted(scope_items))}"
+
+
 def _cache_key(
     subject_token: str, audience: str, scopes: Sequence[str], *, tenant: str | None = None
 ) -> str | None:
@@ -166,6 +193,7 @@ def _cache_key(
     material = "|".join(
         (
             identity,
+            _subject_context(subject_token),
             audience,
             " ".join(sorted(scopes)),
             tenant or "",
