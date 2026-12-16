@@ -15,4 +15,3 @@ Dockerfile
 Makefile
 .pre-commit-config.yaml
 .secrets.baseline
-uv.lock
