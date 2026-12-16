@@ -88,8 +88,7 @@ POLICIES = [
 async def test_create_service_server_builds_tools() -> None:
     policy = POLICIES[0]
     server = create_service_server(policy, spec=ORDERS_SPEC)
-    tools = await server.get_tools()
-    names = {tool.name for tool in tools.values()}
+    names = {tool.name for tool in await server.list_tools()}
     # get_order — тег agent → прямой инструмент; delete отсечён route map'ом.
     assert any("get_order" in name for name in names)
     assert not any("delete_order" in name for name in names)
@@ -105,8 +104,7 @@ async def test_mount_services_exposes_tools_in_root() -> None:
     )
     assert len(mounted) == 2
 
-    tools = await root.get_tools()
-    names = {tool.name for tool in tools.values()}
+    names = {tool.name for tool in await root.list_tools()}
     # Инструменты обоих сервисов видны в корне (префиксует fastmcp).
     assert any("get_order" in name for name in names)
     assert any("get_customer" in name for name in names)

@@ -11,8 +11,8 @@ requires-python = ">=3.11"
 dependencies = [
     # OpenAPI-интеграция (from_openapi / RouteMap / MCPType) живёт в standalone-
     # пакете fastmcp, а НЕ в официальном SDK mcp.server.fastmcp (там её нет ни
-    # в 1.x, ни в 2.x). Пинним 2.x до миграции на новый API.
-    "fastmcp>=2.12,<3",
+    # в 1.x, ни в 2.x). Пин 3.x: в 2.x открытые CVE (fastmcp, diskcache); см. README.
+    "fastmcp>=3.2,<4",
     # mcp 2.x переименовал FastMCP -> MCPServer (mcp.server.mcpserver) и
     # сломал старый импорт; пинним v1 до плановой миграции на новый API.
     "mcp>=1.0,<2",

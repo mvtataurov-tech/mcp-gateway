@@ -15,7 +15,7 @@
 
 import re
 
-from fastmcp.server.openapi import MCPType, RouteMap
+from fastmcp.server.providers.openapi import MCPType, RouteMap
 from fastmcp.utilities.openapi.models import HttpMethod
 
 from .service_policy import ServicePolicy

@@ -55,7 +55,7 @@ from fastapi import FastAPI
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
 from fastmcp.server.http import StarletteWithLifespan, create_streamable_http_app
-from fastmcp.server.openapi import RouteMap
+from fastmcp.server.providers.openapi import RouteMap
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 

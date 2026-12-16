@@ -247,7 +247,7 @@ async def test_tools_registered_on_fastmcp(monkeypatch: pytest.MonkeyPatch) -> N
         return httpx.Response(200, json=[])
 
     stand = _setup(monkeypatch, handler)
-    registered = await stand.mcp.get_tools()
+    registered = {tool.name for tool in await stand.mcp.list_tools()}
     assert {
         "find_customer_by_identifier",
         "get_customer_recent_payments",
