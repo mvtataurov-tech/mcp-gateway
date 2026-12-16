@@ -26,6 +26,7 @@ X-API-Version (из политики) и X-Request-ID (генерится на �
 что и у hook-пути.
 """
 
+import functools
 import logging
 import time
 import uuid
@@ -136,6 +137,27 @@ class DownstreamExecutor:
     def breaker(self) -> CircuitBreaker:
         return self._breaker
 
+    async def _do_exchange(
+        self, subject_token: str, scopes: Sequence[str], *, tenant: str | None = None
+    ) -> ServiceToken:
+        """Одна попытка обмена токена (именованная корутина вместо lambda — FIX 4.3).
+
+        Раньше ``retry_async`` получала ``lambda: exchange.get_service_token(...)``:
+        в stacktrace при сбое кадр назывался ``<lambda>``, а сужение/assert
+        ``self._exchange is not None`` приходил дублировать в замыкании. Теперь
+        это отдельный метод со своей сигнатурой; retry_async получает
+        ``functools.partial`` на него (обратная совместимость контракта не
+        меняется — тот же exchange с audience политики сервиса).
+        """
+        exchange = self._exchange
+        assert exchange is not None  # гарантировано вызывающим
+        return await exchange.get_service_token(
+            subject_token=subject_token,
+            audience=self._policy.audience,
+            scopes=scopes,
+            tenant=tenant,
+        )
+
     async def _service_token(
         self, subject_token: str, scopes: Sequence[str], *, tenant: str | None = None
     ) -> ServiceToken:
@@ -143,21 +165,16 @@ class DownstreamExecutor:
 
         token_exchange_total инкрементится на КАЖДЫЙ вызов — при
         TOKEN_CACHE_BACKEND=none это число и есть число реальных обменом.
+
+        FIX(4.3): lambda внутри retry_async заменена именованным методом
+        ``_do_exchange`` (через functools.partial) — читаемый stacktrace и
+        единственная точка сужения ``self._exchange``.
         """
-        # FIX: сужение self._exchange не распространяется внутрь lambda —
-        # фиксируем в локальной переменной, чтобы mypy видел not None.
-        exchange = self._exchange
-        assert exchange is not None  # гарантировано вызывающим
         if self._metrics is not None:
             self._metrics.incr("token_exchange_total", service=self._policy.name)
         try:
             return await retry_async(
-                lambda: exchange.get_service_token(
-                    subject_token=subject_token,
-                    audience=self._policy.audience,
-                    scopes=scopes,
-                    tenant=tenant,
-                ),
+                functools.partial(self._do_exchange, subject_token, scopes, tenant=tenant),
                 attempts=self._policy.max_retries,
                 retry_on=(httpx.TransportError, RetryableTokenExchangeError),
             )
