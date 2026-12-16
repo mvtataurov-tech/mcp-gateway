@@ -10,7 +10,7 @@ from mcp_gateway.ratelimit import RateLimiter
 
 
 class FakeRedis:
-    """Мини-заглушка redis.asyncio: set/incr/expire/ttl."""
+    """Мини-заглушка redis.asyncio: set/incr/expire/ttl + eval (Lua-лимитер)."""
 
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
@@ -35,6 +35,18 @@ class FakeRedis:
 
     async def ttl(self, key: str) -> int:
         return self.ttls.get(key, -1)
+
+    async def eval(self, script: str, numkeys: int, *args: object) -> int:
+        # FIX(N5): семантика Lua-скрипта RedisRateLimiter — INCR + условный
+        # EXPIRE (только при первом инкременте) единым атомарным сообщением.
+        assert numkeys == 1
+        key = str(args[0])
+        ttl = int(args[1])
+        count = self.counters.get(key, 0) + 1
+        self.counters[key] = count
+        if count == 1:
+            self.ttls[key] = ttl
+        return count
 
 
 async def test_local_limit_blocks_after_threshold() -> None:

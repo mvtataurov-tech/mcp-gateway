@@ -302,12 +302,7 @@ async def test_n4_unresolved_placeholder_rejected() -> None:
                     "operationId": "twoParams",
                     "parameters": [
                         {"name": "x", "in": "path", "required": True, "schema": {"type": "string"}},
-                        {
-                            "name": "y",
-                            "in": "path",
-                            "required": False,
-                            "schema": {"type": "string"},
-                        },
+                        {"name": "y", "in": "path", "required": False, "schema": {"type": "string"}},
                     ],
                     "responses": {"200": {"description": "ok"}},
                 }
@@ -328,32 +323,50 @@ async def test_n4_unresolved_placeholder_rejected() -> None:
     assert captured == []
 
 
-# --- N5: атомарный TTL + no-retry записи --------------------------------------
+# --- N5: атомарный TTL (Lua EVAL) + no-retry записи ------------------------------
 
 
-class _TtlFake:
+class _LuaFake:
+    """Заглушка RespClient.eval: семантика Lua-скрипта rate limiter'а.
+
+    FIX(N5): лимитер исполняет INCR + условный EXPIRE единым EVAL — заглушка
+    воспроизводит скрипт: инкремент счётчика, TTL только при первом INCR
+    (count == 1), поэтому ключ не остаётся «вечным» даже при обрыве соединения
+    посреди операции.
+    """
+
     def __init__(self) -> None:
+        self.counters: dict[str, int] = {}
         self.ttls: dict[str, int] = {}
-        self.set_calls: list[tuple[str, int | None, bool]] = []
+        self.eval_calls: list[tuple[int, str, int]] = []
 
-    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
-        self.set_calls.append((key, ex, nx))
-        if ex is not None:
-            self.ttls[key] = ex
-        return True
+    async def eval(self, script: str, numkeys: int, *args: object) -> int:
+        assert numkeys == 1
+        key = str(args[0])
+        ttl = int(args[1])
+        self.eval_calls.append((numkeys, key, ttl))
+        count = self.counters.get(key, 0) + 1
+        self.counters[key] = count
+        if count == 1:
+            self.ttls[key] = ttl  # EXPIRE только при первом INCR — TTL с создания
+        return count
 
-    async def incr(self, key: str) -> int:
-        raise ConnectionError("обрыв между созданием ключа и INCR")
 
+async def test_n5_lua_script_sets_ttl_at_key_creation() -> None:
+    """INCR+EXPIRE одним EVAL: между командами нет точки обрыва соединения.
 
-async def test_n5_drop_between_set_and_incr_keeps_ttl() -> None:
-    fake = _TtlFake()
+    Прежняя схема (SET NX + INCR) оставляла ключ без TTL при обрыве между двумя
+    командами; теперь скрипт создаёт ключ и ставит EXPIRE единым сообщением —
+    TTL гарантирован с момента создания независимо от состояния соединения.
+    """
+    fake = _LuaFake()
     limiter = RedisRateLimiter(client=fake)
-    with pytest.raises(ConnectionError):
-        await limiter.allow("k", limit=5, window_seconds=60.0)
-    key, ex, nx = fake.set_calls[0]
-    assert nx is True  # SET … NX
-    assert ex == 61  # TTL = окно + 1, гарантирован с момента создания
+    decision = await limiter.allow("k", limit=5, window_seconds=60.0)
+    assert decision.allowed is True
+    numkeys, key, ttl = fake.eval_calls[0]
+    assert numkeys == 1
+    assert key.startswith("mcp-gw:rl:k:")  # префикс + subject + номер окна
+    assert ttl == 61  # ceil(60) + 1 — запас на задержки/дрейф между репликами
     assert fake.ttls[key] == 61  # ключ не остался без TTL
 
 
@@ -384,6 +397,43 @@ async def test_n5_incr_lost_response_not_retried() -> None:
             await client.incr("counter")
         assert len(commands) == 1  # повторной отправки не было
         assert commands[0][0] == b"INCR"
+    finally:
+        await client.aclose()
+        srv.close()
+        await srv.wait_closed()
+
+
+async def test_n5_eval_lost_response_not_retried() -> None:
+    """EVAL, ушедший в сокет, не повторяется при обрыве соединения.
+
+    INCR внутри скрипта не идемпотентен: слепой повтор удвоил бы счётчик окна
+    (та же политика, что у INCR — EVAL вне _IDEMPOTENT_READ_COMMANDS).
+    """
+    commands: list[list[bytes]] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        line = await reader.readline()
+        if not line:
+            return
+        count = int(line[1:].strip())
+        args: list[bytes] = []
+        for _ in range(count):
+            header = await reader.readline()
+            length = int(header[1:-2])
+            payload = await reader.readexactly(length + 2)
+            args.append(payload[:length])
+        commands.append(args)
+        writer.close()  # обрыв без ответа
+
+    srv = await asyncio.start_server(handle, "127.0.0.1", 0)
+    assert srv.sockets
+    port = srv.sockets[0].getsockname()[1]
+    client = RespClient.from_url(f"redis://127.0.0.1:{port}/0")
+    try:
+        with pytest.raises(ConnectionError):
+            await client.eval("return redis.call('INCR', KEYS[1])", 1, "counter")
+        assert len(commands) == 1  # повторной отправки не было
+        assert commands[0][0] == b"EVAL"
     finally:
         await client.aclose()
         srv.close()
@@ -707,7 +757,10 @@ def test_n12_invalid_numeric_values_rejected(tmp_path: Path, field_line: str, ma
 def test_n12_invalid_base_url_rejected(tmp_path: Path, bad_url: str) -> None:
     path = tmp_path / "services.yaml"
     path.write_text(
-        f"services:\n  - name: orders\n    base_url: {bad_url}\n    audience: orders-api\n",
+        "services:\n"
+        "  - name: orders\n"
+        f"    base_url: {bad_url}\n"
+        "    audience: orders-api\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="base_url"):
@@ -718,7 +771,10 @@ def test_n12_invalid_base_url_rejected(tmp_path: Path, bad_url: str) -> None:
 def test_n12_invalid_name_rejected(tmp_path: Path, bad_name: str) -> None:
     path = tmp_path / "services.yaml"
     path.write_text(
-        f"services:\n  - name: '{bad_name}'\n    base_url: http://x.test\n    audience: a\n",
+        "services:\n"
+        f"  - name: '{bad_name}'\n"
+        "    base_url: http://x.test\n"
+        "    audience: a\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="имя"):
