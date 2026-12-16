@@ -19,6 +19,12 @@ from mcp_gateway.token_exchange import (
     make_client_authenticator,
 )
 
+# FIX(cache-thrashing): ключ кэша строится по идентичности (sub/client_id из JWT
+# payload); «слепые» строковые заглушки ("user-token", "subj") дают _cache_key →
+# None и полный cache bypass (чтение И запись) — тесты кэширования не видели ни
+# set, ни hit. Единый mock-JWT с claim'ом sub для всех subject-токенов.
+MOCK_VALID_JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LXVzZXIifQ.fake_signature"
+
 
 class StubCache:
     """In-memory кэш со счётчиками — проверяем hit/miss и TTL."""
@@ -98,13 +104,14 @@ async def test_exchange_request_fields(
 ) -> None:
     state, handler = idp_handler
     client = _client(handler, cache=StubCache())
-    token = await client.get_service_token("user-token", "orders-api", ["orders.read"])
+    # FIX: JWT вместо строковой заглушки — иначе cache bypass (см. MOCK_VALID_JWT).
+    token = await client.get_service_token(MOCK_VALID_JWT, "orders-api", ["orders.read"])
 
     assert token.access_token == "svc-token-1"
     request = state["requests"][0]
     form = _form_of(request)
     assert form["grant_type"] == GRANT_TYPE_TOKEN_EXCHANGE
-    assert form["subject_token"] == "user-token"
+    assert form["subject_token"] == MOCK_VALID_JWT
     assert form["audience"] == "orders-api"
     assert form["scope"] == "orders.read"
     # Basic-авторизация клиента к IdP.
@@ -117,7 +124,7 @@ async def test_requested_token_type_sent(
     """RFC 8693: requested_token_type обязателен в форме обмена."""
     state, handler = idp_handler
     client = _client(handler)
-    await client.get_service_token("user-token", "orders-api", ["orders.read"])
+    await client.get_service_token(MOCK_VALID_JWT, "orders-api", ["orders.read"])
 
     form = _form_of(state["requests"][0])
     assert form["subject_token_type"] == "urn:ietf:params:oauth:token-type:access_token"
@@ -130,8 +137,8 @@ async def test_cache_hit_skips_idp(
     state, handler = idp_handler
     cache = StubCache()
     client = _client(handler, cache=cache)
-    first = await client.get_service_token("user-token", "orders-api", ["orders.read"])
-    second = await client.get_service_token("user-token", "orders-api", ["orders.read"])
+    first = await client.get_service_token(MOCK_VALID_JWT, "orders-api", ["orders.read"])
+    second = await client.get_service_token(MOCK_VALID_JWT, "orders-api", ["orders.read"])
 
     assert state["calls"] == 1
     assert second.access_token == first.access_token
@@ -144,7 +151,7 @@ async def test_ttl_floor_and_leeway(
     _, handler = idp_handler
     cache = StubCache()
     client = _client(handler, cache=cache, leeway=30)
-    await client.get_service_token("user-token", "orders-api", ["orders.read"])
+    await client.get_service_token(MOCK_VALID_JWT, "orders-api", ["orders.read"])
     # expires_in=300, leeway=30 → TTL 270.
     assert cache.last_ttl == 270
 
@@ -158,7 +165,7 @@ async def test_max_cache_ttl_caps_long_lived_tokens() -> None:
 
     cache = StubCache()
     client = _client(handler, cache=cache, leeway=30, max_cache_ttl=300)
-    await client.get_service_token("subj", "aud", ["read"])
+    await client.get_service_token(MOCK_VALID_JWT, "aud", ["read"])
     assert cache.last_ttl == 300  # min(3570, 300), а не 3570
 
 
@@ -168,9 +175,10 @@ async def test_idp_error_raises_without_token_leak() -> None:
 
     client = _client(handler)
     with pytest.raises(TokenExchangeError) as exc_info:
-        await client.get_service_token("user-token", "orders-api", ["orders.read"])
+        await client.get_service_token(MOCK_VALID_JWT, "orders-api", ["orders.read"])
     assert exc_info.value.status_code == 400
-    assert "user-token" not in str(exc_info.value)  # subject не утекает в ошибку
+    # FIX: проверяем утечку именно subject-токена (JWT), а не строковой заглушки.
+    assert MOCK_VALID_JWT not in str(exc_info.value)  # subject не утекает в ошибку
 
 
 async def test_error_mapping_invalid_scope_is_actionable() -> None:
@@ -181,11 +189,11 @@ async def test_error_mapping_invalid_scope_is_actionable() -> None:
 
     client = _client(handler)
     with pytest.raises(TokenExchangeError) as exc_info:
-        await client.get_service_token("user-token", "billing-api", ["billing.write"])
+        await client.get_service_token(MOCK_VALID_JWT, "billing-api", ["billing.write"])
     message = str(exc_info.value)
     assert "invalid_scope" in message
     assert "scopes" in message.lower()
-    assert "user-token" not in message
+    assert MOCK_VALID_JWT not in message
 
 
 async def test_5xx_is_retryable_but_4xx_not() -> None:
@@ -198,21 +206,24 @@ async def test_5xx_is_retryable_but_4xx_not() -> None:
         return httpx.Response(400, json={"error": "invalid_grant"})
 
     with pytest.raises(RetryableTokenExchangeError):
-        await _client(handler_503).get_service_token("subj", "aud", ["read"])
+        await _client(handler_503).get_service_token(MOCK_VALID_JWT, "aud", ["read"])
 
     error = TokenExchangeError("x")  # sanity: базовый класс — не retryable-подкласс
     assert not isinstance(error, RetryableTokenExchangeError)
     with pytest.raises(TokenExchangeError) as exc_info:
-        await _client(handler_400).get_service_token("subj", "aud", ["read"])
+        await _client(handler_400).get_service_token(MOCK_VALID_JWT, "aud", ["read"])
     assert not isinstance(exc_info.value, RetryableTokenExchangeError)
 
 
 def test_cache_key_hides_subject_token() -> None:
-    key = _cache_key("super-secret-subject", "orders-api", ["orders.read"])
-    assert "super-secret-subject" not in key
+    # FIX: JWT с sub — для «слепого» строкового токена _cache_key возвращает
+    # None (cache bypass), и `"..." not in key` падало на NoneType.
+    key = _cache_key(MOCK_VALID_JWT, "orders-api", ["orders.read"])
+    assert key is not None  # JWT с sub → ключ строится
+    assert MOCK_VALID_JWT not in key
     # Стабильность и учёт audience.
-    assert key == _cache_key("super-secret-subject", "orders-api", ["orders.read"])
-    other = _cache_key("super-secret-subject", "customers-api", ["orders.read"])
+    assert key == _cache_key(MOCK_VALID_JWT, "orders-api", ["orders.read"])
+    other = _cache_key(MOCK_VALID_JWT, "customers-api", ["orders.read"])
     assert other != key
 
 
@@ -222,7 +233,7 @@ async def test_cached_entry_structure() -> None:
 
     cache = StubCache()
     client = _client(handler, cache=cache)
-    await client.get_service_token("subj", "aud", ["read"])
+    await client.get_service_token(MOCK_VALID_JWT, "aud", ["read"])
     raw = next(iter(cache.data.values()))[0]
     data: dict[str, Any] = json.loads(raw)
     assert data["access_token"] == "tok"
@@ -240,7 +251,7 @@ async def test_client_secret_post_puts_credentials_in_body() -> None:
         return httpx.Response(200, json={"access_token": "tok", "expires_in": 300})
 
     client = _client(handler, client_auth=PostClientAuth("gw-client", "s3cret"))
-    await client.get_service_token("subj", "aud", ["read"])
+    await client.get_service_token(MOCK_VALID_JWT, "aud", ["read"])
 
     request = captured[0]
     form = _form_of(request)

@@ -30,7 +30,10 @@ META_TOOL_NAMES = {"search_operations", "describe_operation", "invoke_operation"
 
 
 async def _tool_names(fixture_spec: dict[str, Any]) -> set[str]:
-    mcp = create_server(spec=fixture_spec)
+    # FIX(async-spec): create_server — корутина (волна 2); без await получали
+    # coroutine вместо FastMCP → AttributeError: 'coroutine' object has no
+    # attribute 'get_tools'.
+    mcp = await create_server(spec=fixture_spec)
     tools = await mcp.get_tools()
     return set(tools)
 
@@ -46,7 +49,8 @@ async def test_openapi_tools_are_fastmcp_openapi_tools(
     fixture_spec: dict[str, Any],
 ) -> None:
     """Инструменты созданы fastmcp (OpenAPITool), а не нашим кодом."""
-    mcp = create_server(spec=fixture_spec)
+    # FIX(async-spec): create_server — корутина; без await падал этот же тест.
+    mcp = await create_server(spec=fixture_spec)
     tools = await mcp.get_tools()
     for name in EXPECTED_OPENAPI_TOOLS:
         assert isinstance(tools[name], OpenAPITool)
