@@ -74,12 +74,12 @@ async def test_default_jwks_fetcher_sends_if_none_match() -> None:
     fetcher = _default_jwks_fetcher(
         "https://idp.test/.well-known/jwks.json", transport=httpx.MockTransport(handler)
     )
-    first = await fetcher()
+    first = await fetcher()  # type: ignore[call-arg]
     assert isinstance(first, JwksFetchResult)
     assert first.data is not None and first.etag == '"v1"'
 
-    second = await fetcher('"v1"')
-    assert second.data is None  # 304 — ключи не изменились
+    second = await fetcher('"v1"')  # type: ignore[call-arg]
+    assert second.data is None  # type: ignore[union-attr]  # 304 — ключи не изменились
     assert seen == [None, '"v1"']  # заголовок уходит только при известном etag
 
 
@@ -90,9 +90,9 @@ async def test_default_jwks_fetcher_zero_arg_call_compatible() -> None:
         return httpx.Response(200, json={"keys": []}, headers={"ETag": '"v9"'})
 
     fetcher = _default_jwks_fetcher("https://idp.test/jwks", transport=httpx.MockTransport(handler))
-    result = await fetcher()  # type: ignore[call-arg] — legacy-вызов без etag
-    assert result.data == {"keys": []}
-    assert result.etag == '"v9"'
+    result = await fetcher()  # type: ignore[call-arg]
+    assert result.data == {"keys": []}  # type: ignore[union-attr]
+    assert result.etag == '"v9"'  # type: ignore[union-attr]
 
 
 class _EtagStubFetcher:

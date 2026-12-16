@@ -54,7 +54,7 @@ def _make_request(headers: dict[str, str], client_host: str | None = "203.0.113.
     scope: dict[str, Any] = {"type": "http", "headers": raw_headers}
     if client_host is not None:
         scope["client"] = (client_host, 54321)
-    return Request(scope)  # type: ignore[arg-type]
+    return Request(scope)
 
 
 def test_extract_client_ip_xff_first_left_is_original_client() -> None:
@@ -126,7 +126,7 @@ def make_gateway_client(
     """
     monkeypatch.setenv("MCP_DEV_MODE", "true")
     recorded: list[str | None] = []
-    real_setter = gateway_server.set_current_client_ip
+    real_setter = gateway_server.set_current_client_ip  # type: ignore[attr-defined]
 
     def spy(ip: str | None) -> Any:
         recorded.append(ip)
@@ -325,7 +325,7 @@ async def test_rate_limiter_subject_special_chars_key_intact() -> None:
             return RateLimitResult(allowed=True, remaining=limit, retry_after=0.0)
 
     backend = _CapturingBackend()
-    limiter = RateLimiter(limit=5, window_seconds=60.0, backend=backend)
+    limiter = RateLimiter(limit=5, window_seconds=60.0, backend=backend)  # type: ignore[arg-type]
     result = await limiter.check("agent:x\r\ninj:ect")
     assert result.allowed is True
     assert backend.key == "agent:x\r\ninj:ect"  # ни обрезки, ни подмены неймспейса

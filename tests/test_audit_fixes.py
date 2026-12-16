@@ -350,7 +350,7 @@ class _LuaFake:
     async def eval(self, script: str, numkeys: int, *args: object) -> int:
         assert numkeys == 1
         key = str(args[0])
-        ttl = int(args[1])
+        ttl = int(args[1])  # type: ignore[call-overload]
         self.eval_calls.append((numkeys, key, ttl))
         count = self.counters.get(key, 0) + 1
         self.counters[key] = count

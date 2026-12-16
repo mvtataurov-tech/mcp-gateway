@@ -93,7 +93,9 @@ async def test_load_spec_url_does_not_block_event_loop(monkeypatch: pytest.Monke
     started = asyncio.Event()
     release = asyncio.Event()
     monkeypatch.setattr(
-        spec_loader.httpx, "AsyncClient", lambda **kwargs: _GatedAsyncClient(started, release)
+        spec_loader.httpx,  # type: ignore[attr-defined]
+        "AsyncClient",
+        lambda **kwargs: _GatedAsyncClient(started, release),
     )
     settings = _settings(openapi_spec_url="http://spec.test/openapi.json")
 
@@ -121,7 +123,9 @@ async def test_load_policy_spec_url_does_not_block_event_loop(
     started = asyncio.Event()
     release = asyncio.Event()
     monkeypatch.setattr(
-        services_server.httpx, "AsyncClient", lambda **kwargs: _GatedAsyncClient(started, release)
+        services_server.httpx,  # type: ignore[attr-defined]
+        "AsyncClient",
+        lambda **kwargs: _GatedAsyncClient(started, release),
     )
     policy = ServicePolicy(
         name="orders",

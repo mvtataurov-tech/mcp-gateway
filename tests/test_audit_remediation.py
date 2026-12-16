@@ -42,7 +42,7 @@ def _req(headers: dict[str, str], host: str | None = "203.0.113.9") -> Request:
     }
     if host:
         scope["client"] = (host, 1234)
-    return Request(scope)  # type: ignore[arg-type]
+    return Request(scope)
 
 
 def _status_error(code: int) -> httpx.HTTPStatusError:
@@ -248,7 +248,7 @@ async def test_s5_require_auth_without_token_fails_closed() -> None:
 def test_s5_unauthenticated_error_dict() -> None:
     d = gateway_server and gateway_error_to_dict(UnauthenticatedError("no token"))
     assert d is not None
-    assert d["error"]
+    assert d["error"]  # type: ignore[index]
 
 
 # --- S2: client_id ----------------------------------------------------------------

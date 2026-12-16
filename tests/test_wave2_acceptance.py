@@ -63,7 +63,7 @@ def test_middleware_uses_socket_ip_not_x_forwarded_for(
     get_settings.cache_clear()
 
     seen: list[str | None] = []
-    real_set = gateway_server.set_current_client_ip
+    real_set = gateway_server.set_current_client_ip  # type: ignore[attr-defined]
 
     def spy(ip: str | None) -> Any:
         seen.append(ip)
