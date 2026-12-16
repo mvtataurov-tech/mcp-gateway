@@ -45,6 +45,10 @@ data:
   {{- end }}
 
   # --- Лимиты шейпера ---
+  MCP_READY_VERBOSE_ERRORS: {{ .Values.ready.verboseErrors | quote }}
+  {{- if .Values.ready.requiredServices }}
+  MCP_READY_REQUIRED_SERVICES: {{ .Values.ready.requiredServices | quote }}
+  {{- end }}
   MCP_MAX_RESPONSE_CHARS: {{ .Values.shaping.maxResponseChars | quote }}
   MCP_DEFAULT_LIST_LIMIT: {{ .Values.shaping.defaultListLimit | quote }}
   MCP_REQUEST_TIMEOUT: {{ .Values.shaping.requestTimeout | quote }}

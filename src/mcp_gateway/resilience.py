@@ -183,6 +183,103 @@ class CircuitBreaker:
         self._failures += 1
 
 
+class _ServerErrorResponse(Exception):
+    """Внутренний сигнал: downstream ответил 5xx (учитывается breaker'ом как отказ)."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        super().__init__(f"downstream HTTP {response.status_code}")
+        self.response = response
+        self.status_code = response.status_code
+
+
+async def guarded_response(
+    breaker: "CircuitBreaker", fn: Callable[[], Awaitable[httpx.Response]]
+) -> httpx.Response:
+    """Выполнить HTTP-вызов под breaker'ом сервиса (FIX(audit2-3)).
+
+    Отказом считаются исключения транспорта/таймауты и ответы 5xx; ответ 4xx
+    (включая 429) — признак живого сервиса. Ответ 5xx возвращается вызывающему
+    как обычный ``httpx.Response`` (контракт вызова не меняется), но breaker
+    его учитывает; при открытом breaker выбрасывается CircuitOpenError.
+    """
+
+    async def _inner() -> httpx.Response:
+        response = await fn()
+        if response.status_code >= 500:
+            raise _ServerErrorResponse(response)
+        return response
+
+    try:
+        return await breaker.call(_inner)
+    except _ServerErrorResponse as exc:
+        return exc.response
+
+
+class BreakerAsyncClient(httpx.AsyncClient):
+    """httpx.AsyncClient, чей ``send`` идёт через breaker сервиса (FIX(audit2-3)).
+
+    Покрывает и fastmcp-инструменты (from_openapi), и invoke_operation, так как
+    оба используют один клиент. ``breaker=None`` — поведение обычного клиента.
+    """
+
+    def __init__(
+        self,
+        *args: object,
+        breaker: "CircuitBreaker | None" = None,
+        max_response_bytes: int | None = None,
+        **kwargs: object,
+    ):
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self._service_breaker = breaker
+        # FIX(audit2-7): потолок размера тела для нестримовых запросов (fastmcp
+        # from_openapi читает ответ целиком): больше лимита → 413 с JSON-ошибкой.
+        self._max_response_bytes = max_response_bytes
+
+    async def _send_limited(self, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        limit = self._max_response_bytes
+        if limit is None or kwargs.get("stream"):
+            return await super().send(request, **kwargs)  # type: ignore[arg-type]
+        kwargs["stream"] = True
+        response = await super().send(request, **kwargs)  # type: ignore[arg-type]
+        try:
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > limit:
+                    break
+        finally:
+            await response.aclose()
+        if total > limit:
+            return httpx.Response(
+                413,
+                json={
+                    "error": "response_too_large",
+                    "message": f"Ответ сервиса больше {limit} байт; уточните запрос.",
+                },
+                request=request,
+            )
+        headers = [
+            (k, v)
+            for k, v in response.headers.multi_items()
+            if k.lower() not in {"content-encoding", "content-length", "transfer-encoding"}
+        ]
+        return httpx.Response(
+            response.status_code, headers=headers, content=b"".join(chunks), request=request
+        )
+
+    async def send(self, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        breaker = self._service_breaker
+        if breaker is None:
+            return await self._send_limited(request, **kwargs)
+
+        async def _do() -> httpx.Response:
+            return await self._send_limited(request, **kwargs)
+
+        return await guarded_response(breaker, _do)
+
+
 class CircuitBreakerRegistry:
     """Реестр breaker'ов процесса для агрегации состояния в /ready.
 
@@ -272,5 +369,6 @@ async def retry_async(
                     "retry_async: попытка %d/%d, sleep %.1fs", attempt + 1, attempts, delay
                 )
                 await asyncio.sleep(delay)
-    assert last is not None  # недостижимо при attempts >= 0
+    if last is None:  # недостижимо при attempts >= 0
+        raise RuntimeError("retry: нет результата")
     raise last

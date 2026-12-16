@@ -34,7 +34,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mcp-gateway
-          image: ghcr.io/mvtataurov-tech/mcp-gateway:latest  # set image в deploy.sh
+          image: ghcr.io/mvtataurov-tech/mcp-gateway:0.4.0  # плейсхолдер; deploy.sh подставляет тег
           ports:
             - name: http
               containerPort: 8080

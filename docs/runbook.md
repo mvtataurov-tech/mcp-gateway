@@ -208,3 +208,13 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/mcp \
 | Сервис пропущен при старте | «Сервис … пропущен: спека недоступна» — spec_path/spec_url; см. `reports/smoke-gateway.log` |
 | Smoke падает на проверке 5 | мок получил токен, но не тот aud/scope → политики в `examples/services.local.yaml`; смотреть `downstream_auth` в ответе и лог dev-idp (`POST /token grant=… aud=…`) |
 | Порт занят | `GATEWAY_PORT/ORDERS_PORT/CUSTOMERS_PORT/IDP_PORT` — env для smoke.sh |
+
+## /ready: degraded и открытые breaker'ы
+
+- Открытый breaker сервиса из `MCP_READY_REQUIRED_SERVICES` → 503; для прочих сервисов
+  ответ 200 с `"degraded": [...]`. Если список пуст, любой открытый breaker даёт 503.
+- Два breaker'а на сервис: IdP-обмен и HTTP-вызов (метрика `circuit_breaker`).
+- Сервисы с недоступной спекой перемонтируются в фоне; смотрите логи `retry_mount`.
+- Ошибка 503 `Retry-After` на /mcp означает недоступный JWKS; 429 — сработал лимит неудачных попыток auth.
+- `token_exchange_not_configured`: задайте `MCP_TOKEN_EXCHANGE_URL` и клиентские данные.
+- NetworkPolicy `05-networkpolicy.yaml` разрешает egress 443 и приватные сети; при нестандартных портах правьте.

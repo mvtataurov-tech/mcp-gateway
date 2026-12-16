@@ -194,3 +194,11 @@ exclude (доступен через `invoke_operation`).
   одновременные обмены одной пары subject/audience/scopes объединяются.
 - Клиентские 4xx от IdP (`invalid_grant` и т.п.) не открывают circuit breaker.
 - Проверка готовности JWKS (`/ready`) опирается на кэш ключей провайдера.
+
+## Дополнительные меры (аудит-2)
+
+- Неудачные проверки токена лимитируются по IP (`MCP_AUTH_FAIL_LIMIT`/`MCP_AUTH_FAIL_WINDOW`) → 429.
+- Недоступный JWKS при пустом кэше → 503 с `Retry-After` (не 401).
+- Неизвестный `kid` отклоняется без перебора ключей; без `kid` пробуется не более 5 ключей.
+- `MCP_JWT_REQUIRED_TYP` и `MCP_JWT_REQUIRE_SUB` ужесточают проверку claims/заголовка.
+- URL IdP, JWKS, issuer и token exchange должны быть https (кроме localhost) без `MCP_ALLOW_INSECURE_URLS`.

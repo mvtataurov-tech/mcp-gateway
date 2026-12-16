@@ -45,6 +45,12 @@ data:
   # (backend=redis без URL — fail fast на старте, silent fallback нет):
   # MCP_REDIS_URL: "redis://redis.mcp-gateway.svc.cluster.local:6379/0"
 
+  # --- Readiness (FIX(audit2-5)) ---
+  # Не раскрывать тексты исключений в /ready; open-breaker только перечисленных
+  # сервисов выводит под из балансировки (пусто = любой сервис, как раньше).
+  MCP_READY_VERBOSE_ERRORS: "false"
+  # MCP_READY_REQUIRED_SERVICES: "billing,legacy"
+
   # --- Лимиты шейпера ---
   MCP_MAX_RESPONSE_CHARS: "16000"
   MCP_DEFAULT_LIST_LIMIT: "20"

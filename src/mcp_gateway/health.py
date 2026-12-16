@@ -30,7 +30,7 @@ Redis-проба (FIX(3.3)): при переданном ``redis_client_provider
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from typing import Any, Protocol
 
 from fastapi import APIRouter
@@ -97,6 +97,8 @@ def get_health_router(
     breaker_registry: CircuitBreakerRegistry | None = None,
     checks_cache_ttl: float = 10.0,
     redis_client_provider: Callable[[], _RedisPinger | None] | None = None,
+    required_services: Collection[str] | None = None,
+    verbose_errors: bool = True,
 ) -> APIRouter:
     """Роутер /health + /ready без глобального состояния.
 
@@ -114,6 +116,12 @@ def get_health_router(
     None из провайдера или отсутствие провайдера — legacy-путь с отдельным
     RespClient, закрываемым в finally.
     """
+    # FIX(audit2-5): required_services — имена breaker'ов, чей open делает под
+    # not ready (None — все, как раньше). Остальные open-breaker'ы дают 200 со
+    # status="ready" и списком degraded: падение одного некритичного сервиса не
+    # выводит из балансировки все реплики сразу. verbose_errors=False — в теле
+    # ответа только код проверки, текст исключения остаётся в логах.
+    required = None if required_services is None else frozenset(required_services)
     router = APIRouter()
     cache = _CheckCache(checks_cache_ttl)
 
@@ -144,6 +152,11 @@ def get_health_router(
         finally:
             await client.aclose()
 
+    def degraded_names(registry: CircuitBreakerRegistry) -> list[str]:
+        if required is None:
+            return []
+        return [n for n in registry.open_breakers() if n not in required]
+
     async def _run_checks() -> dict[str, Any]:
         if spec_ready is not None and not spec_ready():
             return {"status": "not_ready", "error": "OpenAPI-спека не загружена"}
@@ -152,7 +165,11 @@ def get_health_router(
         # который не восстанавливается, выводит pod из балансировки K8s до
         # успешного half_open probe'а. Свежесть — общий кэш checks_cache_ttl.
         if breaker_registry is not None:
-            open_names = breaker_registry.open_breakers()
+            all_open = breaker_registry.open_breakers()
+            open_names = all_open if required is None else [n for n in all_open if n in required]
+            degraded = [n for n in all_open if n not in open_names]
+            if degraded:
+                logger.warning("Readiness: degraded (необязательные сервисы): %s", degraded)
             if open_names:
                 logger.warning(
                     "Readiness: circuit breaker(ы) в состоянии open: %s", ", ".join(open_names)
@@ -169,7 +186,10 @@ def get_health_router(
                 await check()
             except Exception as exc:  # noqa: BLE001 — любая ошибка = not ready
                 logger.error("Readiness check '%s' failed: %s", name, exc)
-                return {"status": "not_ready", "error": f"{name}: {exc}"}
+                detail = f"{name}: {exc}" if verbose_errors else f"{name}_unavailable"
+                return {"status": "not_ready", "error": detail}
+        if breaker_registry is not None and degraded_names(breaker_registry):
+            return {"status": "ready", "degraded": degraded_names(breaker_registry)}
         return {"status": "ready"}
 
     @router.get("/health")
@@ -187,14 +207,16 @@ def get_health_router(
     async def readiness_check() -> JSONResponse:
         if cache.fresh():
             cached = cache.result
-            assert cached is not None  # fresh ⇒ result задан
+            if cached is None:  # fresh ⇒ result задан
+                raise RuntimeError("readiness cache пуст")
             return JSONResponse(cached, status_code=cache.status_code)
         # FIX(N17): lock + double-check после захвата — параллельные /ready не
         # запускают пробы одновременно; дождавшиеся берут свежий кэш.
         async with cache.lock:
             if cache.fresh():
                 cached = cache.result
-                assert cached is not None
+                if cached is None:
+                    raise RuntimeError("readiness cache пуст")
                 return JSONResponse(cached, status_code=cache.status_code)
             result = await _run_checks()
             response = _response(result)

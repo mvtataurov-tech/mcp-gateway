@@ -6,8 +6,16 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/mvtataurov-tech/mcp-gateway
-  tag: latest
+  # FIX(audit2-11): пусто → .Chart.AppVersion (без плавающего :latest);
+  # для production закрепляйте tag или digest явно.
+  tag: ""
   pullPolicy: IfNotPresent
+
+# Readiness (FIX(audit2-5)): verboseErrors=false не раскрывает тексты ошибок в /ready;
+# requiredServices — сервисы (через запятую), чей open-breaker выводит под из балансировки.
+ready:
+  verboseErrors: false
+  requiredServices: ""
 
 # --- State backends (Redis опционален) ---
 backends:

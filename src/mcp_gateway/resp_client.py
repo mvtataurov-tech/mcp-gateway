@@ -125,6 +125,11 @@ def encode_command(*args: object) -> bytes:
     return b"".join(parts)
 
 
+MAX_BULK_BYTES = 8 * 1024 * 1024
+MAX_ARRAY_ITEMS = 10_000
+MAX_REPLY_DEPTH = 8
+
+
 class RespReader:
     """Чтение RESP-ответов поверх ``asyncio.StreamReader``.
 
@@ -147,8 +152,15 @@ class RespReader:
             return line[:-1]
         raise ConnectionError("RESP: обрезанный фрейм (нет CRLF перед EOF)")
 
-    async def read_reply(self) -> Any:
-        """Один ответ → str | int | float | bytes | None | list."""
+    async def read_reply(self, _depth: int = 0) -> Any:
+        """Один ответ → str | int | float | bytes | None | list.
+
+        FIX(audit2-12): длина bulk и глубина вложенности ограничены —
+        недоверенный/скомпрометированный Redis не должен вызывать раздувание
+        памяти или переполнение рекурсии.
+        """
+        if _depth > MAX_REPLY_DEPTH:
+            raise ConnectionError("RESP: слишком глубокая вложенность ответа")
         line = await self._read_line()
         kind, rest = line[:1], line[1:]
         if kind == b"+":
@@ -161,13 +173,17 @@ class RespReader:
             length = int(rest)
             if length < 0:
                 return None
+            if length > MAX_BULK_BYTES:
+                raise ConnectionError(f"RESP: bulk-ответ {length} байт превышает лимит")
             data = await self._stream.readexactly(length + len(_CRLF))
             return data[:length]
         if kind in (b"*", b"~", b">"):
             count = int(rest)
             if count < 0:
                 return None
-            return [await self.read_reply() for _ in range(count)]
+            if count > MAX_ARRAY_ITEMS:
+                raise ConnectionError(f"RESP: массив из {count} элементов превышает лимит")
+            return [await self.read_reply(_depth + 1) for _ in range(count)]
         if kind == b"_":
             return None
         if kind == b",":
@@ -192,6 +208,8 @@ class RespClient:
         self._endpoint = endpoint
         self._timeout = max(0.01, timeout)
         self._lock = asyncio.Lock()
+        # FIX(audit2-12): потолок ожидания лока — несколько таймаутов команды.
+        self._lock_timeout = self._timeout * 3
         self._reader: RespReader | None = None
         self._writer: asyncio.StreamWriter | None = None
 
@@ -242,7 +260,8 @@ class RespClient:
     async def _roundtrip(self, name: str, args: tuple[object, ...]) -> Any:
         """Одна команда поверх открытого соединения (без лока/ретрая)."""
         reader, writer = self._reader, self._writer
-        assert reader is not None and writer is not None  # инвариант _execute
+        if reader is None or writer is None:  # инвариант _execute
+            raise RuntimeError("RESP: соединение не открыто")
         writer.write(encode_command(*args))
         await writer.drain()
         return await reader.read_reply()
@@ -263,40 +282,63 @@ class RespClient:
         """
         logger.debug("RESP %s key=%s", name, args[0] if args else "-")
         idempotent_read = name in _IDEMPOTENT_READ_COMMANDS
-        async with self._lock:
-            for attempt in (1, 2):
-                # FIX(N5): «ушедшей в сокет» команда считается только после
-                # успешных write+drain (перед чтением ответа). Сбой connect/write/
-                # drain означает, что команда не доставлена целиком → повтор
-                # допустим и для записи (обрыв idle-соединения переподключается).
-                awaiting_reply = False
-                try:
-                    async with asyncio.timeout(self._timeout):
-                        if not self._is_open():
-                            await self._connect()
-                        reader, writer = self._reader, self._writer
-                        assert reader is not None and writer is not None  # инвариант
-                        # FIX: имя команды — первый элемент RESP-массива
-                        # (так же формируются AUTH/SELECT в _connect).
-                        writer.write(encode_command(name, *args))
-                        await writer.drain()
-                        awaiting_reply = True
-                        return await reader.read_reply()
-                except TimeoutError:
-                    # Таймаут connect/I/O — сбрасываем соединение и пробрасываем
-                    # без повтора: команда могла уже исполниться на сервере.
-                    await self._drop()
-                    raise
-                except (OSError, EOFError) as exc:
-                    await self._drop()
-                    # FIX(N5): повторяем только идемпотентное чтение или если
-                    # команда ещё не ушла в сокет (сбой connect/write/drain).
-                    # Запись, по которой ждали ответ (команда могла исполниться),
-                    # не повторяем — иначе INCR удвоил бы счётчик окна.
-                    if attempt == 1 and (idempotent_read or not awaiting_reply):
-                        logger.debug("RESP %s: переподключение после обрыва", name)
-                        continue
-                    raise ConnectionError(f"RESP {name}: соединение потеряно") from exc
+        # FIX(audit2-12): ожидание лока ограничено — медленная команда не должна
+        # подвешивать все остальные (в том числе /ready) бессрочно.
+        try:
+            async with asyncio.timeout(self._lock_timeout):
+                await self._lock.acquire()
+        except TimeoutError as exc:
+            raise TimeoutError(f"RESP {name}: ожидание соединения превысило таймаут") from exc
+        try:
+            return await self._execute_locked(name, idempotent_read, args)
+        finally:
+            self._lock.release()
+
+    async def _execute_locked(
+        self, name: str, idempotent_read: bool, args: tuple[object, ...]
+    ) -> Any:
+        """Тело команды; вызывать только под self._lock."""
+        for attempt in (1, 2):
+            # FIX(N5): «ушедшей в сокет» команда считается только после
+            # успешных write+drain (перед чтением ответа). Сбой connect/write/
+            # drain означает, что команда не доставлена целиком → повтор
+            # допустим и для записи (обрыв idle-соединения переподключается).
+            awaiting_reply = False
+            try:
+                async with asyncio.timeout(self._timeout):
+                    if not self._is_open():
+                        await self._connect()
+                    reader, writer = self._reader, self._writer
+                    if reader is None or writer is None:  # инвариант
+                        raise RuntimeError("RESP: соединение не открыто")
+                    # FIX: имя команды — первый элемент RESP-массива
+                    # (так же формируются AUTH/SELECT в _connect).
+                    writer.write(encode_command(name, *args))
+                    await writer.drain()
+                    awaiting_reply = True
+                    return await reader.read_reply()
+            except asyncio.CancelledError:
+                # FIX(audit2-1): отмена посреди ожидания ответа оставляла бы
+                # ответ в сокете, и следующая команда прочитала бы чужой ответ
+                # (утечка значений между ключами/пользователями). Соединение
+                # сбрасываем всегда, затем пробрасываем отмену дальше.
+                await self._drop()
+                raise
+            except TimeoutError:
+                # Таймаут connect/I/O — сбрасываем соединение и пробрасываем
+                # без повтора: команда могла уже исполниться на сервере.
+                await self._drop()
+                raise
+            except (OSError, EOFError) as exc:
+                await self._drop()
+                # FIX(N5): повторяем только идемпотентное чтение или если
+                # команда ещё не ушла в сокет (сбой connect/write/drain).
+                # Запись, по которой ждали ответ (команда могла исполниться),
+                # не повторяем — иначе INCR удвоил бы счётчик окна.
+                if attempt == 1 and (idempotent_read or not awaiting_reply):
+                    logger.debug("RESP %s: переподключение после обрыва", name)
+                    continue
+                raise ConnectionError(f"RESP {name}: соединение потеряно") from exc
         raise AssertionError("недостижимо: цикл всегда возвращает или бросает")
 
     # --- Публичные методы (ровно набор gateway'а) -----------------------------------

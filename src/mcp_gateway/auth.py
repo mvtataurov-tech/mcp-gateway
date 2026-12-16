@@ -44,6 +44,10 @@ import httpx
 import jwt as pyjwt
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from fastmcp.server.auth import AccessToken, AuthProvider
+from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend
+from starlette.authentication import AuthenticationError
+from starlette.middleware import Middleware
+from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.responses import JSONResponse, Response
 
 from .config import Settings
@@ -51,6 +55,63 @@ from .config import Settings
 logger = logging.getLogger(__name__)
 
 JwksFetcher = Callable[[], Awaitable[dict[str, Any]]]
+
+# FIX(audit2-6): токен без kid проверяется не более чем N ключами JWKS —
+# верификация RSA дорогая, перебор всех ключей даёт CPU-амплификацию.
+_MAX_KEY_ATTEMPTS = 5
+_AUTH_LIMITER_MAX_KEYS = 10_000
+
+
+class AuthUnavailableError(AuthenticationError):
+    """IdP/JWKS недоступен, проверить токен нельзя (FIX(audit2-4)) → HTTP 503."""
+
+
+class AuthRateLimitedError(AuthenticationError):
+    """Слишком много неуспешных попыток аутентификации с одного IP → HTTP 429."""
+
+    def __init__(self, retry_after: float) -> None:
+        super().__init__("Слишком много неуспешных попыток аутентификации")
+        self.retry_after = retry_after
+
+
+class AuthFailureLimiter:
+    """Окно неуспешных попыток аутентификации по IP (FIX(audit2-6)).
+
+    Считаются только отказы; успешные токены лимит не расходуют. Память
+    ограничена (LRU по ключам), ``limit <= 0`` — выключено.
+    """
+
+    def __init__(self, limit: int, window_seconds: float) -> None:
+        self._limit = limit
+        self._window = max(1.0, float(window_seconds))
+        self._state: dict[str, tuple[float, int]] = {}
+
+    def blocked_for(self, key: str) -> float:
+        """Секунд до конца блокировки (0 — разрешено)."""
+        if self._limit <= 0:
+            return 0.0
+        entry = self._state.get(key)
+        if entry is None:
+            return 0.0
+        started, count = entry
+        now = time.monotonic()
+        if now - started >= self._window:
+            self._state.pop(key, None)
+            return 0.0
+        return (self._window - (now - started)) if count >= self._limit else 0.0
+
+    def record_failure(self, key: str) -> None:
+        if self._limit <= 0:
+            return
+        now = time.monotonic()
+        entry = self._state.get(key)
+        if entry is None or now - entry[0] >= self._window:
+            if len(self._state) >= _AUTH_LIMITER_MAX_KEYS:
+                self._state.pop(next(iter(self._state)))  # самый старый
+            self._state[key] = (now, 1)
+        else:
+            self._state[key] = (entry[0], entry[1] + 1)
+
 
 # FIX: короткий backoff при сбое fetch'а JWKS (защита от JWKS storm): пока IdP
 # недоступен, кэш не дёргает его на каждом входящем запросе.
@@ -228,6 +289,8 @@ class JwksCache:
         # FIX(P1): single-flight — один параллельный fetch на процесс; остальные
         # либо ждут результат (холодный кэш), либо отдают устаревшие ключи.
         self._lock = asyncio.Lock()
+        # FIX(audit2-4): последний fetch завершился ошибкой (IdP недоступен).
+        self.last_fetch_failed = False
 
     @property
     def has_keys(self) -> bool:
@@ -310,7 +373,9 @@ class JwksCache:
                     _JWKS_ERROR_BACKOFF_SECONDS,
                 )
                 self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
+                self.last_fetch_failed = True
             else:
+                self.last_fetch_failed = False
                 count = self._apply(result, now)
                 if count is not None:
                     logger.debug("JWKS обновлён: %d ключей", count)
@@ -351,7 +416,9 @@ class JwksCache:
                     _JWKS_ERROR_BACKOFF_SECONDS,
                 )
                 self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
+                self.last_fetch_failed = True
                 return False
+            self.last_fetch_failed = False
             count = self._apply(result, now)
         if count is not None:
             logger.debug("JWKS принудительно обновлён: %d ключей", count)
@@ -390,6 +457,10 @@ class GatewayAuthProvider(AuthProvider):
         # дефолт конструктора выровнен по нему.
         leeway: int = 10,
         jwks_cache_ttl: float = 300.0,
+        required_typ: str | None = None,
+        require_sub: bool = False,
+        fail_limit: int = 0,
+        fail_window: float = 60.0,
     ) -> None:
         # FIX: fastmcp 2.14+ AuthProvider.__init__ задаёт base_url/required_scopes
         # и служебные поля (_mcp_path/_resource_url) — без вызова super() они
@@ -403,8 +474,27 @@ class GatewayAuthProvider(AuthProvider):
         self._audience = audience
         self._algorithm = algorithm
         self._leeway = leeway
+        self._required_typ = required_typ.lower() if required_typ else None
+        self._require_sub = require_sub
+        self._fail_limiter = AuthFailureLimiter(fail_limit, fail_window)
+
+    def _client_key(self) -> str:
+        from .downstream import get_current_client_ip  # локально: нет цикла импортов
+
+        return f"ip:{get_current_client_ip() or 'unknown'}"
 
     async def verify_token(self, access_token: str) -> AccessToken | None:
+        """Обёртка: лимит неуспешных попыток по IP (FIX(audit2-6)) + проверка токена."""
+        key = self._client_key()
+        retry_after = self._fail_limiter.blocked_for(key)
+        if retry_after > 0:
+            raise AuthRateLimitedError(retry_after)
+        result = await self._verify(access_token)
+        if result is None:
+            self._fail_limiter.record_failure(key)
+        return result
+
+    async def _verify(self, access_token: str) -> AccessToken | None:
         """Подтверждает JWT и возвращает AccessToken либо None (→ 401).
 
         FIX: fastmcp 2.14+ переименовал VerifiedToken → AccessToken
@@ -414,6 +504,11 @@ class GatewayAuthProvider(AuthProvider):
         try:
             header = pyjwt.get_unverified_header(access_token)
         except pyjwt.PyJWTError:
+            return None
+        if self._required_typ is not None and str(header.get("typ", "")).lower() not in (
+            self._required_typ,
+            f"application/{self._required_typ}",
+        ):
             return None
 
         kid = header.get("kid")
@@ -428,9 +523,19 @@ class GatewayAuthProvider(AuthProvider):
         if kid_str and not candidates and await self._jwks.force_refresh():
             entries = await self._jwks.entries()
             candidates = [entry for entry in entries if entry.kid == kid_str]
+        if not entries and self._jwks.last_fetch_failed:
+            # FIX(audit2-4): ключей нет из-за сбоя IdP — это не «невалидный токен».
+            raise AuthUnavailableError("JWKS недоступен")
+        if kid_str and not candidates:
+            # FIX(audit2-6): kid указан, но после принудительного refresh ключа
+            # нет — токен подписан неизвестным ключом; перебор всех ключей
+            # лишь тратил бы CPU (амплификация).
+            logger.debug("JWT с неизвестным kid=%s отклонён", kid_str)
+            return None
         if not candidates:
-            # Ротация: kid ещё не в кэше — пробуем все известные ключи.
+            # Токен без kid: пробуем ограниченное число ключей.
             candidates = list(entries)
+        candidates = candidates[:_MAX_KEY_ATTEMPTS]
 
         for entry in candidates:
             claims = self._try_decode(access_token, entry)
@@ -490,11 +595,52 @@ class GatewayAuthProvider(AuthProvider):
             return None
         if not isinstance(claims, dict):
             return None
+        if self._require_sub and not claims.get("sub"):
+            return None
         # FIX(3.2): nbf в будущем (дальше leeway) — токен ещё не активен.
         nbf = claims.get("nbf")
         if isinstance(nbf, (int, float)) and nbf > time.time() + self._leeway:
             return None
         return claims
+
+    def get_middleware(self) -> list[Middleware]:
+        """FIX(audit2-4/6): auth-middleware с on_error — 503 при недоступном IdP, 429 при брутфорсе.
+
+        Базовый fastmcp.AuthProvider не вызывает handle_auth_error для
+        исключений verify_token; без собственного on_error Starlette отдал бы 400.
+        """
+        base = super().get_middleware()
+        return [
+            Middleware(
+                AuthenticationMiddleware,
+                backend=BearerAuthBackend(self),
+                on_error=self._on_auth_error,
+            ),
+            *base[1:],
+        ]
+
+    @staticmethod
+    def _on_auth_error(conn: Any, exc: Exception) -> Response:
+        if isinstance(exc, AuthUnavailableError):
+            return JSONResponse(
+                {
+                    "error": "temporarily_unavailable",
+                    "error_description": "Сервис аутентификации временно недоступен",
+                },
+                status_code=503,
+                headers={"Retry-After": "10"},
+            )
+        if isinstance(exc, AuthRateLimitedError):
+            return JSONResponse(
+                {"error": "too_many_requests", "error_description": str(exc)},
+                status_code=429,
+                headers={"Retry-After": str(max(1, int(exc.retry_after)))},
+            )
+        return JSONResponse(
+            {"error": "invalid_token", "error_description": "Неверный access token"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     async def jwks_probe(self) -> None:
         """Readiness-проба (FIX(P1)): достаточно непустого кэша ключей.
@@ -555,4 +701,8 @@ def build_auth_provider(settings: Settings) -> AuthProvider | None:
         algorithm=settings.jwt_algorithm,
         leeway=settings.jwt_leeway,
         jwks_cache_ttl=float(settings.jwks_cache_ttl),
+        required_typ=settings.jwt_required_typ,
+        require_sub=settings.jwt_require_sub,
+        fail_limit=settings.auth_fail_limit,
+        fail_window=float(settings.auth_fail_window),
     )
