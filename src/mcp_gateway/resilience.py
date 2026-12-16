@@ -91,6 +91,8 @@ class CircuitBreaker:
         # downstream.
         self._lock = asyncio.Lock()
         self._probe_in_flight = False
+        # FIX(audit4-6): статусы HTTP-ответа, считающиеся отказом (для guarded_response).
+        self.failure_statuses: frozenset[int] = DEFAULT_FAILURE_STATUSES
 
     @property
     def state(self) -> str:
@@ -192,19 +194,11 @@ class _ServerErrorResponse(Exception):
         self.status_code = response.status_code
 
 
-# FIX(audit3-2): какие ответы считаются отказом downstream. По умолчанию — 502/503/504
-# (недоступность); 500 — чаще ошибка конкретного запроса, и один пользователь мог бы
-# открыть breaker сервиса для всех. MCP_CB_COUNT_500=true возвращает прежнее поведение.
-_FAILURE_STATUSES: frozenset[int] = frozenset({502, 503, 504})
-
-
-def configure_failure_statuses(*, count_500: bool) -> None:
-    """Задать набор статусов-отказов (вызывается при сборке приложения)."""
-    global _FAILURE_STATUSES
-    if count_500:
-        _FAILURE_STATUSES = frozenset(range(500, 600))
-    else:
-        _FAILURE_STATUSES = frozenset({502, 503, 504})
+# FIX(audit3-2/audit4-6): какие ответы считаются отказом downstream. По умолчанию —
+# 502/503/504; 500 — чаще ошибка конкретного запроса. Набор хранится на breaker'е
+# (его выставляет реестр при register), а не в глобальной переменной модуля.
+DEFAULT_FAILURE_STATUSES: frozenset[int] = frozenset({502, 503, 504})
+ALL_5XX_FAILURE_STATUSES: frozenset[int] = frozenset(range(500, 600))
 
 
 async def guarded_response(
@@ -220,7 +214,7 @@ async def guarded_response(
 
     async def _inner() -> httpx.Response:
         response = await fn()
-        if response.status_code in _FAILURE_STATUSES:
+        if response.status_code in breaker.failure_statuses:
             raise _ServerErrorResponse(response)
         return response
 
@@ -320,8 +314,10 @@ class CircuitBreakerRegistry:
     же DownstreamExecutor'а) — ``open_breakers`` дедуплицирует имена.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, count_500: bool = False) -> None:
         self._breakers: list[CircuitBreaker] = []
+        # FIX(audit4-6): политика статусов-отказов для всех HTTP-breaker'ов реестра.
+        self.failure_statuses = ALL_5XX_FAILURE_STATUSES if count_500 else DEFAULT_FAILURE_STATUSES
 
     def register(self, breaker: CircuitBreaker) -> None:
         """Добавить breaker под наблюдение readiness-пробы.
@@ -330,6 +326,7 @@ class CircuitBreakerRegistry:
             breaker: Экземпляр ``CircuitBreaker``, созданный при сборке
                 приложения (per-service / legacy / executor).
         """
+        breaker.failure_statuses = self.failure_statuses
         self._breakers.append(breaker)
 
     def states(self) -> dict[str, str]:

@@ -226,3 +226,9 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/mcp \
 - При нескольких сервисах задайте `MCP_READY_REQUIRED_SERVICES`, иначе открытый breaker любого сервиса даёт `/ready` 503 на всех подах (на старте предупреждение).
 - `MCP_ALLOWED_HOSTS` проверяет также `MCP_TOKEN_EXCHANGE_URL` и `MCP_OIDC_JWKS_URL`.
 - В production задавайте `MCP_READY_VERBOSE_ERRORS=false` (в манифестах так и есть; при true на старте предупреждение).
+
+## Аудит-4: эксплуатация
+
+- Спека с YAML-алиасами, раздувающимися свыше 1 000 000 узлов, циклом или глубиной > 64 отклоняется при загрузке (в логе «YAML-бомба»); сервис пропускается и перемонтируется фоном.
+- `MCP_OPENAPI_SPEC_URL` и `spec_url` сервисов: только https (кроме `MCP_ALLOW_INSECURE_URLS=true`), хост должен входить в `MCP_ALLOWED_HOSTS`.
+- Header-параметры спеки вроде `X-Forwarded-For` или `X-User-Id` шлюз не передаёт (ошибка `invalid_header_param`); свой список — `MCP_FORBIDDEN_HEADERS`.

@@ -527,12 +527,46 @@ class GatewayAuthProvider(AuthProvider):
         """
         key = self._client_key()
         retry_after = self._fail_limiter.blocked_for(key) if key else 0.0
+        if retry_after > 0 and not self._cheap_precheck(access_token):
+            # FIX(audit4-5): IP в блокировке — заведомо негодные токены отсекаем дёшево,
+            # без проверки подписи и обновления JWKS (нет CPU-амплификации).
+            self._fail_limiter.record_failure(key or "")
+            raise AuthRateLimitedError(retry_after)
         result = await self._verify(access_token)
         if result is None and key is not None:
             self._fail_limiter.record_failure(key)
             if retry_after > 0:
                 raise AuthRateLimitedError(retry_after)
         return result
+
+    def _cheap_precheck(self, token: str) -> bool:
+        """Дешёвая проверка без подписи: формат, kid, typ, наличие и срок exp, aud/iss.
+
+        False — токен заведомо невалиден (можно отказать сразу). True — выглядит
+        правдоподобно, нужна полная проверка.
+        """
+        try:
+            header = pyjwt.get_unverified_header(token)
+            claims = pyjwt.decode(
+                token,
+                options={"verify_signature": False, "verify_exp": False, "verify_aud": False},
+            )
+        except pyjwt.PyJWTError:
+            return False
+        kid = header.get("kid")
+        if kid is not None and not _KID_RE.match(str(kid)):
+            return False
+        exp = claims.get("exp")
+        if not isinstance(exp, (int, float)) or exp < time.time() - self._leeway:
+            return False
+        if self._issuer_url and claims.get("iss") != self._issuer_url:
+            return False
+        if self._audience:
+            aud = claims.get("aud")
+            audiences = aud if isinstance(aud, list) else [aud]
+            if self._audience not in audiences:
+                return False
+        return True
 
     async def _verify(self, access_token: str) -> AccessToken | None:
         """Подтверждает JWT и возвращает AccessToken либо None (→ 401).

@@ -11,12 +11,13 @@ FIX(async-spec): load_policy_spec/mount_services — корутины (httpx.Asy
 event loop gateway'а на время загрузки спеки сервиса.
 """
 
+import functools
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx  # noqa: F401 — тесты патчат services_server.httpx.AsyncClient
 from fastmcp import FastMCP
 
 from .downstream import make_service_client
@@ -24,7 +25,7 @@ from .preprocess import preprocess_spec
 from .resilience import CircuitBreaker, CircuitBreakerRegistry, retry_async
 from .route_maps import build_service_route_maps
 from .service_policy import ServicePolicy
-from .spec_loader import _reject_oversized, parse_spec
+from .spec_loader import _reject_oversized, fetch_spec_text, parse_spec
 from .token_exchange import TokenExchangeClient
 
 logger = logging.getLogger(__name__)
@@ -53,18 +54,14 @@ async def load_policy_spec(policy: ServicePolicy) -> dict[str, Any] | None:
             # FIX(async-spec): async-загрузка спеки по URL (AsyncClient вместо httpx.get).
             spec_url = policy.spec_url
 
-            async def _fetch() -> httpx.Response:
-                async with httpx.AsyncClient(timeout=policy.timeout) as client:
-                    return await client.get(spec_url)
-
             # FIX(B5): кратковременный сбой сети при старте не должен навсегда
             # выбрасывать сервис — повторяем транспортные ошибки с backoff.
-            response = await retry_async(
-                _fetch, attempts=_SPEC_FETCH_RETRIES, base_delay=_SPEC_FETCH_BASE_DELAY
+            # FIX(audit4-2): стрим с лимитом размера.
+            raw = await retry_async(
+                functools.partial(fetch_spec_text, spec_url, policy.timeout),
+                attempts=_SPEC_FETCH_RETRIES,
+                base_delay=_SPEC_FETCH_BASE_DELAY,
             )
-            response.raise_for_status()
-            _reject_oversized(len(response.content), spec_url)
-            raw = response.text
             source = policy.spec_url
         else:
             logger.warning("Сервис %r: не задан ни spec_path, ни spec_url", policy.name)

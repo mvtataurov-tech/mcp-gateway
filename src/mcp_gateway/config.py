@@ -140,6 +140,8 @@ class Settings(BaseSettings):
     # и allowlist хостов (пусто — без ограничений).
     legacy_base_url: str | None = None
     allowed_hosts: Annotated[list[str], NoDecode] = []
+    # FIX(audit4-4): дополнительные запрещённые header-параметры meta-tools.
+    forbidden_headers: Annotated[list[str], NoDecode] = []
     # FIX: явное подтверждение dev-mode. auth_enabled=true без JWKS-URL раньше
     # тихо отключало Bearer-защиту (только warning в лог); теперь требует
     # явного MCP_DEV_MODE=true — иначе fail fast на старте (_validate_auth_jwks).
@@ -245,6 +247,14 @@ class Settings(BaseSettings):
     @classmethod
     def _split_ready_required(cls, value: object) -> object:
         """``MCP_READY_REQUIRED_SERVICES="a,b"`` → ``["a", "b"]``."""
+        if isinstance(value, str):
+            return [h.strip() for h in value.split(",") if h.strip()]
+        return value
+
+    @field_validator("forbidden_headers", mode="before")
+    @classmethod
+    def _split_forbidden_headers(cls, value: object) -> object:
+        """``MCP_FORBIDDEN_HEADERS="a,b"`` → ``["a", "b"]``."""
         if isinstance(value, str):
             return [h.strip() for h in value.split(",") if h.strip()]
         return value
