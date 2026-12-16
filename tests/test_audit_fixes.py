@@ -308,7 +308,8 @@ async def test_n4_unresolved_placeholder_rejected() -> None:
                     "operationId": "twoParams",
                     "parameters": [
                         {"name": "x", "in": "path", "required": True, "schema": {"type": "string"}},
-                        {"name": "y", "in": "path", "required": True, "schema": {"type": "string"}},
+                        # y намеренно не объявлен в parameters: плейсхолдер {y} остаётся
+                        # неразрешённым (объявленный, но не переданный — missing_path_params).
                     ],
                     "responses": {"200": {"description": "ok"}},
                 }
@@ -769,8 +770,8 @@ def test_n12_invalid_base_url_rejected(tmp_path: Path, bad_url: str) -> None:
     path.write_text(
         "services:\n"
         "  - name: orders\n"
-        "    base_url: http://x.test\n"
-        f"    {bad_url}\n",
+        f"    base_url: {bad_url}\n"
+        "    audience: orders-api\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="base_url"):

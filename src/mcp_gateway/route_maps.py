@@ -25,12 +25,15 @@ from .service_policy import ServicePolicy
 # invoke не видели служебные пути и деструктивные/служебные методы.
 # Покрывает и голый префикс (/health), и вложенные пути (/health/...): служебные
 # эндпоинты не должны быть доступны ни прямым инструментом, ни через meta-tools.
-_EXCLUDED_PATH_RE = re.compile(r"^/(internal|admin|health)(/.*)?$")
+# FIX(S2): сегмент служебного имени ловится на ЛЮБОЙ глубине и без учёта регистра
+# (/v1/admin/users, /api/internal/jobs, /Admin/x): раньше регулярное выражение
+# проверяло только верхний уровень и оставляло такие пути в инструментах/индексе.
+_EXCLUDED_PATH_RE = re.compile(r"(?i)^/(?:[^/]+/)*(?:internal|admin|health)(?:/.*)?$")
 _ALWAYS_EXCLUDED_METHODS = frozenset({"TRACE", "OPTIONS"})
 
 
 def is_excluded_path(path: str) -> bool:
-    """Служебный путь ``^/(internal|admin|health)(/.*)?$`` — никогда не инструмент."""
+    """Служебный путь (сегмент internal/admin/health на любой глубине) — не инструмент."""
     return bool(_EXCLUDED_PATH_RE.match(path))
 
 

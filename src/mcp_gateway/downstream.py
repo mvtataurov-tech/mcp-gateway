@@ -28,6 +28,7 @@ Request Starlette (``get_http_request``), чтобы переезд символ
 fastmcp не превращал gateway в silent passthrough без Bearer.
 """
 
+import hashlib
 import importlib
 import logging
 from collections.abc import Callable, Sequence
@@ -125,6 +126,21 @@ class UnidentifiableCallerError(RuntimeError):
             "в токене нет client_id/sub, и IP запроса неизвестен — ключ "
             "rate-limiter'а не строится; вызов отклонён (защита от общего "
             "anonymous-бакета)."
+        )
+        self.service = service
+
+
+class UnauthenticatedError(RuntimeError):
+    """Auth включён, но токена вызывающего в контексте нет (FIX(S5): fail closed).
+
+    Раньше любая неудача получения токена превращалась в passthrough: запрос
+    уходил без Bearer, без проверки scopes и без rate limit.
+    """
+
+    def __init__(self, service: str) -> None:
+        super().__init__(
+            f"Для сервиса '{service}' требуется аутентификация: access token "
+            "вызывающего недоступен в контексте запроса — вызов отклонён."
         )
         self.service = service
 
@@ -238,6 +254,24 @@ def _current_access_token() -> Any | None:
     return _token_from_starlette_request()
 
 
+_RESERVED_KEY_PREFIXES = ("sub:", "ip:", "cid:")
+
+
+def _safe_client_key(client_id: str) -> str:
+    """client_id → ключ лимитера (FIX(B8)).
+
+    Обычные идентификаторы (включая спецсимволы — ключ бинарно-безопасен для
+    backend'ов) возвращаются как есть. Значение, начинающееся с зарезервированного
+    префикса пространства имён (``sub:``/``ip:``), хэшируется в ``cid:<sha256>``:
+    иначе client_id="ip:1.2.3.4" совпал бы с бакетом анонимного клиента с этим
+    IP, а "sub:x" — с бакетом субъекта x.
+    """
+    if client_id.lower().startswith(_RESERVED_KEY_PREFIXES):
+        digest = hashlib.sha256(client_id.encode("utf-8", "replace")).hexdigest()[:32]
+        return f"cid:{digest}"
+    return client_id
+
+
 def resolve_caller_key(access: Any) -> str | None:
     """Ключ rate-limiter'а вызывающего: client_id → sub claim → IP запроса.
 
@@ -256,7 +290,7 @@ def resolve_caller_key(access: Any) -> str | None:
     claims = getattr(access, "claims", None) or {}
     client_id = str(getattr(access, "client_id", None) or "")
     if client_id and client_id not in _PLACEHOLDER_CLIENT_IDS:
-        return client_id
+        return _safe_client_key(client_id)
     sub = claims.get("sub") if hasattr(claims, "get") else None
     if sub:
         return f"sub:{sub}"
@@ -273,12 +307,19 @@ def make_service_client(
     rate_limiter: Any | None = None,
     breaker: CircuitBreaker | None = None,
     required_scopes: Sequence[str] = (),
+    require_auth: bool = False,
 ) -> httpx.AsyncClient:
-    """AsyncClient для сервиса с auth-hook'ом (base_url из политики)."""
+    """AsyncClient для сервиса с auth-hook'ом (base_url из политики).
+
+    FIX(S5): ``require_auth=True`` (auth включён на сервере) — отсутствие токена
+    вызывающего это отказ (UnauthenticatedError), а не passthrough без Bearer.
+    """
 
     async def _attach_auth(request: httpx.Request) -> None:
         access = _current_access_token()
         token_value = getattr(access, "token", None)
+        if (access is None or not token_value) and require_auth:
+            raise UnauthenticatedError(policy.name)
         if access is None or not token_value:
             # dev-mode / нет auth-контекста — passthrough. FIX(S2): если есть
             # limiter и известен IP вызывающего (middleware), лимитируем по

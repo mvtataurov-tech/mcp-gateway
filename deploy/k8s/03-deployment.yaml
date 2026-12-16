@@ -25,6 +25,8 @@ spec:
         app: mcp-gateway
         app.kubernetes.io/name: mcp-gateway
     spec:
+      # FIX(B9): preStop (3с) + MCP_SHUTDOWN_TIMEOUT (20с) + запас.
+      terminationGracePeriodSeconds: 40
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

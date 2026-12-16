@@ -40,6 +40,7 @@ FIX(async-spec): load_spec/mount_services/create_server — корутины (as
 """
 
 import asyncio
+import hmac
 import ipaddress
 import logging
 import signal
@@ -56,9 +57,9 @@ from fastmcp.server.auth import AuthProvider
 from fastmcp.server.http import StarletteWithLifespan, create_streamable_http_app
 from fastmcp.server.openapi import RouteMap
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
-from .auth import build_auth_provider
+from .auth import GatewayAuthProvider, build_auth_provider
 from .backends import (
     build_rate_limiter_backend,
     build_token_cache,
@@ -163,48 +164,108 @@ def _valid_ip(candidate: str) -> bool:
     return True
 
 
-def _extract_client_ip(request: Request, settings: Settings) -> str | None:
-    """IP клиента с учётом заголовков доверенного прокси (FIX 2.1).
+def _parse_networks(
+    entries: Sequence[str],
+) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """trusted_proxies → сети (одиночный IP = /32 или /128; CIDR поддержан, FIX(S4)).
 
-    За балансировщиком (Nginx/ALB) ``request.client.host`` — адрес самого
-    прокси: все клиенты попадают в один бакет ``ip:<proxy_ip>`` rate-limiter'а.
-    При ``trust_proxy_headers=true`` IP берётся из X-Forwarded-For / X-Real-IP,
-    но только если запрос пришёл с доверенного прокси (peer входит в
-    ``trusted_proxies``, либо список пуст — доверяем любому peer при явном
-    флаге). Значение заголовка валидируется как IP: мусорная подделка не
-    попадает в ключ лимитера и откатывается на client.host.
+    Некорректные записи пропускаются с предупреждением (не роняют запрос).
+    """
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in entries:
+        try:
+            networks.append(ipaddress.ip_network(entry.strip(), strict=False))
+        except ValueError:
+            logger.warning("trusted_proxies: некорректная запись %r пропущена", entry)
+    return networks
+
+
+def _ip_in(
+    candidate: str, networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network]
+) -> bool:
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    return any(addr in net for net in networks if net.version == addr.version)
+
+
+def _extract_client_ip(request: Request, settings: Settings) -> str | None:
+    """IP клиента с учётом заголовков доверенного прокси (FIX 2.1, FIX(S4)).
+
+    За балансировщиком ``request.client.host`` — адрес самого прокси. При
+    ``trust_proxy_headers=true`` IP берётся из X-Forwarded-For / X-Real-IP,
+    но только если peer — доверенный прокси.
+
+    FIX(S4): при непустом ``trusted_proxies`` (одиночные IP и CIDR) цепочка XFF
+    разбирается справа налево: доверенные прокси пропускаются, первый
+    недоверенный адрес и есть клиент. Левый элемент XFF задаёт сам клиент, и
+    брать его вслепую нельзя (подделка ключа rate limiter'а). Пустой
+    ``trusted_proxies`` сохраняет прежнее поведение «доверять любому peer, брать
+    левый адрес» — оно небезопасно, при старте логируется предупреждение.
 
     Returns:
         IP клиента либо None, если неизвестен (нет client и нет заголовков).
     """
     peer = request.client.host if request.client else None
-    trusted_peer = (
-        not settings.trusted_proxies
-        or (peer is not None and peer in settings.trusted_proxies)
-    )
-    if settings.trust_proxy_headers and trusted_peer:
-        forwarded_for = request.headers.get("X-Forwarded-For")
-        if forwarded_for:
-            # Берём первый (самый левый) адрес — это оригинальный клиент.
-            candidate = forwarded_for.split(",")[0].strip()
-            if _valid_ip(candidate):
-                return candidate
-            logger.warning(
-                "X-Forwarded-For: некорректный IP %r (peer=%s) — откат на client.host",
-                candidate,
-                peer,
-            )
-        real_ip = request.headers.get("X-Real-IP")
-        if real_ip:
-            candidate = real_ip.strip()
-            if _valid_ip(candidate):
-                return candidate
-            logger.warning(
-                "X-Real-IP: некорректный IP %r (peer=%s) — откат на client.host",
-                candidate,
-                peer,
-            )
+    if not settings.trust_proxy_headers:
+        return peer
+    networks = _parse_networks(settings.trusted_proxies)
+    restricted = bool(settings.trusted_proxies)
+    if restricted and not (peer is not None and _ip_in(peer, networks)):
+        return peer
+    forwarded_for = request.headers.get("X-Forwarded-For")
+    if forwarded_for:
+        hops = [hop.strip() for hop in forwarded_for.split(",") if hop.strip()]
+        if restricted:
+            for hop in reversed(hops):
+                if not _valid_ip(hop):
+                    logger.warning(
+                        "X-Forwarded-For: некорректный IP %r (peer=%s) — откат на client.host",
+                        hop,
+                        peer,
+                    )
+                    return peer
+                if not _ip_in(hop, networks):
+                    return hop
+            return peer
+        candidate = hops[0] if hops else ""
+        if _valid_ip(candidate):
+            return candidate
+        logger.warning(
+            "X-Forwarded-For: некорректный IP %r (peer=%s) — откат на client.host",
+            candidate,
+            peer,
+        )
+    real_ip = request.headers.get("X-Real-IP")
+    if real_ip:
+        candidate = real_ip.strip()
+        if _valid_ip(candidate):
+            return candidate
+        logger.warning(
+            "X-Real-IP: некорректный IP %r (peer=%s) — откат на client.host", candidate, peer
+        )
     return peer
+
+
+class _ClientIPMiddleware:
+    """Ставит IP клиента в contextvar на время запроса (чистый ASGI, FIX(P4))."""
+
+    def __init__(self, app: Any, settings: Settings) -> None:
+        self.app = app
+        self._settings = settings
+
+    async def __call__(
+        self, scope: dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]
+    ) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        token = set_current_client_ip(_extract_client_ip(Request(scope), self._settings))
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_current_client_ip(token)
 
 
 def _register_backend_cleanup(cleanup: list[Callable[[], Awaitable[None]]], *backends: Any) -> None:
@@ -304,6 +365,9 @@ async def create_server(
     settings = settings or get_settings()
     registry = metrics if metrics is not None else MetricsRegistry()
     operations = build_index(spec) if spec is not None else []
+    # FIX(S5): auth включён (передан провайдер) → отсутствие токена вызывающего
+    # в downstream-хуках — отказ, а не passthrough без Bearer.
+    require_auth = auth_provider is not None
 
     # FIX(N2): legacy-спека → auth-пайплайн вместо «голого» http_client.
     legacy_audience_missing = False
@@ -344,6 +408,7 @@ async def create_server(
                         rate_limiter=legacy_limiter,
                         breaker=legacy_breaker,
                         required_scopes=settings.required_scopes,
+                        require_auth=require_auth,
                     )
             else:
                 http_client = _make_http_client(base_url, settings.request_timeout)
@@ -388,6 +453,7 @@ async def create_server(
         max_chars=settings.max_response_chars,
         cleanup=cleanup,
         breaker_registry=breaker_registry,
+        require_auth=require_auth,
     )
 
     mounted: list[FastMCP] = []
@@ -403,6 +469,7 @@ async def create_server(
             required_scopes=settings.required_scopes,
             cleanup=cleanup,
             breaker_registry=breaker_registry,
+            require_auth=require_auth,
         )
     # FIX(N8): фактическое число смонтированных сервисов (не просто наличие
     # политик в YAML) — create_app считает по нему services_ready. Динамический
@@ -545,7 +612,12 @@ def create_app(
             )
 
             auth_provider = build_auth_provider(settings)
-            if settings.oidc_jwks_url:
+            if isinstance(auth_provider, GatewayAuthProvider):
+                # FIX(P1): readiness по состоянию кэша JWKS провайдера (без
+                # отдельного GET к IdP с каждого пода); fetcher закрывается в cleanup.
+                jwks_probe = auth_provider.jwks_probe
+                cleanup.append(auth_provider.aclose)
+            elif settings.oidc_jwks_url:
                 # Шаг 7: readiness проверяет доступность JWKS IdP; результат
                 # кэшируется на checks_cache_ttl секунд внутри роутера.
                 jwks_probe = _make_jwks_probe(settings.oidc_jwks_url)
@@ -608,16 +680,17 @@ def create_app(
     # извлекается через _extract_client_ip (X-Forwarded-For / X-Real-IP при
     # trust_proxy_headers и доверенном peer), иначе все клиенты делили бы
     # один бакет ip:<proxy_ip>.
-    @app.middleware("http")
-    async def _client_ip_middleware(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        """Ставит IP клиента в contextvar для rate-limiter'а downstream."""
-        token = set_current_client_ip(_extract_client_ip(request, settings))
-        try:
-            return await call_next(request)
-        finally:
-            reset_current_client_ip(token)
+    if settings.trust_proxy_headers and not settings.trusted_proxies:
+        logger.warning(
+            "MCP_TRUST_PROXY_HEADERS=true без MCP_TRUSTED_PROXIES: заголовок "
+            "X-Forwarded-For принимается от любого peer и подделывается клиентом "
+            "(ключ rate limit). Задайте trusted_proxies (IP/CIDR ваших прокси)."
+        )
+
+    # FIX(P4): чистый ASGI-middleware вместо @app.middleware("http")
+    # (BaseHTTPMiddleware запускает приложение в отдельной задаче, буферизует
+    # стримы и добавляет накладные расходы на каждый запрос, в т.ч. SSE).
+    app.add_middleware(_ClientIPMiddleware, settings=settings)
 
     # FIX(N8): services_ready по факту монтирования, а не наличия YAML-политик.
     # Политики есть, но все спеки битые → mounted=0 → not_ready. Для внешнего
@@ -640,9 +713,25 @@ def create_app(
         )
     )
 
-    @app.get("/metrics")
-    async def metrics_snapshot() -> dict[str, Any]:
-        """JSON-снимок метрик (шаг 6): counters/latency/gauges per process."""
+    @app.get("/metrics", response_model=None)
+    async def metrics_snapshot(request: Request) -> Response | dict[str, Any]:
+        """JSON-снимок метрик (шаг 6): counters/latency/gauges per process.
+
+        FIX(S7): при заданном MCP_METRICS_TOKEN требуется Bearer-токен
+        (сравнение за постоянное время).
+        """
+        expected = settings.metrics_token
+        if expected:
+            header = request.headers.get("authorization", "")
+            scheme, _, supplied = header.partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(
+                supplied.strip().encode(), expected.encode()
+            ):
+                return JSONResponse(
+                    {"error": "unauthorized"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
         return registry.snapshot()
 
     app.mount("/", mcp_app)
@@ -672,6 +761,8 @@ def main() -> None:
         host=settings.host,
         port=settings.port,
         log_level=settings.log_level.lower(),
+        # FIX(B9): без таймаута долгие SSE-потоки подвешивали остановку до SIGKILL.
+        timeout_graceful_shutdown=settings.shutdown_timeout,
     )
     server = _GracefulUvicornServer(config)
 

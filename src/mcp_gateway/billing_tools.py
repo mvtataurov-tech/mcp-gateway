@@ -19,24 +19,18 @@ request_failed) — тоже dict'и с retry_after, а не stacktrace.
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 from fastmcp import FastMCP
 
-from .downstream import (
-    InsufficientScopesError,
-    RateLimitedError,
-    UnidentifiableCallerError,
-)
+from .errors import gateway_error_to_dict
 from .executor import DownstreamExecutor
 from .metrics import MetricsRegistry
-from .ratelimit import RateLimitBackendError
-from .resilience import CircuitBreakerRegistry, CircuitOpenError
+from .resilience import CircuitBreakerRegistry
 from .service_policy import ServicePolicy
 from .shaping import DEFAULT_LIST_LIMIT, DEFAULT_MAX_CHARS, shape_response
 from .token_exchange import TokenExchangeClient
-from .utils import clamp
+from .utils import InvalidPathParamError, clamp, encode_path_param
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +62,7 @@ def register_billing_tools(
     client: httpx.AsyncClient | None = None,
     cleanup: list[Callable[[], Awaitable[None]]] | None = None,
     breaker_registry: CircuitBreakerRegistry | None = None,
+    require_auth: bool = False,
 ) -> dict[str, Callable[..., Awaitable[dict[str, Any]]]] | None:
     """Регистрирует 4 billing-tools; None — если политики billing нет.
 
@@ -93,6 +88,7 @@ def register_billing_tools(
         required_scopes=required_scopes,
         client=client,
         breaker_registry=breaker_registry,
+        require_auth=require_auth,
     )
     # FIX(N7): клиент executor'а — в cleanup-стек приложения.
     if cleanup is not None:
@@ -109,32 +105,11 @@ def register_billing_tools(
         """Вызов + шейп; ошибки устойчивости → dict для LLM (не исключение)."""
         try:
             response = await executor.call(method, path, params=params)
-        except RateLimitedError as exc:
-            return {
-                "error": "rate_limited",
-                "message": str(exc),
-                "retry_after_seconds": round(exc.retry_after, 1),
-            }
-        except RateLimitBackendError as exc:
-            # FIX(N6): backend лимитера недоступен (fail_closed) — actionable-dict.
-            return {"error": "rate_limit_backend_unavailable", "message": str(exc)}
-        except InsufficientScopesError as exc:
-            return {"error": "insufficient_scopes", "message": str(exc)}
-        except UnidentifiableCallerError as exc:
-            # FIX(S2): валидный JWT без identity (client_id/sub) и без IP —
-            # ключ rate-limiter'а не строится; actionable-dict, не stacktrace.
-            return {"error": "unidentified_caller", "message": str(exc)}
-        except CircuitOpenError as exc:
-            return {
-                "error": "circuit_open",
-                "message": str(exc),
-                "retry_after_seconds": round(exc.retry_after, 1),
-            }
-        except httpx.HTTPError as exc:
-            return {
-                "error": "request_failed",
-                "message": f"Сбой запроса к сервису '{policy.name}': {exc}",
-            }
+        except Exception as exc:
+            mapped = gateway_error_to_dict(exc, service=policy.name)
+            if mapped is None:
+                raise
+            return mapped
         return shape_response(
             response, limit=page_limit or limit, max_chars=max_chars, fields=fields
         )
@@ -164,12 +139,17 @@ def register_billing_tools(
         возвращает ошибку не найденного клиента без второго вызова.
         """
         # FIX(N4): кодируем path-параметр, чтобы спецсимволы не меняли путь.
-        cid = quote(str(customer_id), safe="")
+        try:
+            cid = encode_path_param(customer_id)
+        except InvalidPathParamError as exc:
+            return {"error": "invalid_argument", "message": str(exc)}
         customer = await _call_and_shape("GET", f"/customers/{cid}")
         if isinstance(customer, dict) and "error" in customer:
             return customer
         payments = await _call_and_shape(
-            "GET", f"/customers/{cid}/payments", params={"limit": clamp(limit, high=50)},
+            "GET",
+            f"/customers/{cid}/payments",
+            params={"limit": clamp(limit, high=50)},
             fields=_PAYMENT_FIELDS,
         )
         # Ошибки платежей не «съедаются»: возвращаются вместе с карточкой —
@@ -184,7 +164,10 @@ def register_billing_tools(
         Если события недоступны — показан только статус.
         """
         # FIX(N4): кодируем path-параметр, чтобы спецсимволы не меняли путь.
-        oid = quote(str(order_id), safe="")
+        try:
+            oid = encode_path_param(order_id)
+        except InvalidPathParamError as exc:
+            return {"error": "invalid_argument", "message": str(exc)}
         order = await _call_and_shape("GET", f"/orders/{oid}")
         if isinstance(order, dict) and "error" in order:
             return order
@@ -198,12 +181,16 @@ def register_billing_tools(
             result["recent_events"] = events
         return result
 
-    async def search_invoices(query: str, status: str | None = None, limit: int = 20) -> dict[str, Any]:
+    async def search_invoices(
+        query: str, status: str | None = None, limit: int = 20
+    ) -> dict[str, Any]:
         """Поиск счетов (invoices) по тексту с фильтрами."""
         params: dict[str, Any] = {"q": query, "limit": clamp(limit, high=100)}
         if status:
             params["status"] = status
-        return await _call_and_shape("GET", "/invoices/search", params=params, fields=_INVOICE_FIELDS)
+        return await _call_and_shape(
+            "GET", "/invoices/search", params=params, fields=_INVOICE_FIELDS
+        )
 
     tools: dict[str, Callable[..., Awaitable[dict[str, Any]]]] = {
         "find_customer_by_identifier": find_customer_by_identifier,

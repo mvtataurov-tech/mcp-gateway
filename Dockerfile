@@ -3,11 +3,14 @@ FROM ghcr.io/astral-sh/uv:python3.11-bookworm-slim AS builder
 WORKDIR /app
 
 # Сначала манифест + исходники — без src/ сборка wheel не соберётся.
-COPY pyproject.toml README.md ./
+COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 
-# В runtime-образе dev-зависимости не нужны, поэтому ставим только проект.
-RUN uv pip install --system --no-cache-dir .
+# FIX(S10): зависимости ставятся строго по uv.lock (с хешами) — воспроизводимая
+# сборка без «плавающих» версий; dev-зависимости в образ не попадают.
+RUN uv export --frozen --no-dev --no-emit-project -o /tmp/requirements.txt \
+    && uv pip install --system --no-cache-dir --require-hashes -r /tmp/requirements.txt \
+    && uv pip install --system --no-cache-dir --no-deps .
 
 # ---------- Stage 2: Runtime ----------
 # Чистый python:3.11-slim: ни apt-get, ни curl — в production-образе не

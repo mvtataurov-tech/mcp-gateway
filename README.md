@@ -119,6 +119,20 @@ tool call (per-service hook / DownstreamExecutor):
 
 ### Идентификация вызывающего и rate limiting
 
+- **IP за прокси** (`MCP_TRUST_PROXY_HEADERS`, `MCP_TRUSTED_PROXIES`): при
+  непустом `trusted_proxies` (IP или CIDR, например `10.0.0.0/8`) цепочка
+  `X-Forwarded-For` разбирается справа налево, клиентом считается первый
+  недоверенный адрес — подделанные слева записи игнорируются; заголовки от
+  peer вне списка не читаются. Пустой `trusted_proxies` сохраняет прежнее
+  поведение (левый XFF, доверие любому peer) и пишет предупреждение при старте.
+- **client_id в ключе лимитера**: идентификаторы с зарезервированными
+  префиксами `sub:`/`ip:`/`cid:` хешируются в `cid:<sha256[:32]>` — клиент не
+  может занять чужой бакет, подставив `sub:alice`; остальные значения (в т.ч.
+  со спецсимволами) используются как есть (ключ бинарно-безопасен).
+- **Fail-closed авторизация**: если на сервере включён auth, отсутствие токена
+  вызывающего в исходящем хуке — отказ (`UnauthenticatedError`), а не запрос
+  без Bearer. Без auth (dev-mode) поведение прежнее.
+
 - **Ключ rate-limiter'а**: `client_id` → `sub:<sub>` → `ip:<addr>`. IP клиента
   ставит http-middleware из Starlette Request в contextvar. Значения-плейсхолдеры
   (`""`, `unknown`, `anonymous`) identity **не считаются** — общий бакет не
@@ -165,6 +179,11 @@ tool call (per-service hook / DownstreamExecutor):
   ровно один probe-запрос, остальные получают `CircuitOpenError` (нет thundering
   herd на упавший downstream); отмена probe (shutdown/timeout) не считается
   отказом и не «залипает» флагом.
+- **Что считается отказом downstream**: транспортные ошибки, 5xx, 408 и 429.
+  Клиентские 4xx (например `invalid_grant` от IdP для просроченного токена
+  одного пользователя) breaker не открывают — иначе несколько плохих токенов
+  отключали бы сервис для всех. Предикат переопределяется параметром
+  `CircuitBreaker(is_failure=...)`.
 - **Retry**: экспоненциальный backoff, повторяются только транспортные ошибки и
   5xx/429 IdP; HTTP-вызовы вниз — retry только для идемпотентных GET/HEAD.
 - **Breaker-aware readiness**: `CircuitBreakerRegistry` агрегирует состояния всех
@@ -190,6 +209,58 @@ tool call (per-service hook / DownstreamExecutor):
 - **Гигиена логов**: токены и bulk-значения не логируются (только имена команд,
   ключи, префиксы cache-key); per-key диагностика JWKS — один раз на fetch;
   финальный результат верификации JWT — одна запись на запрос.
+
+### Надёжность и производительность (по результатам аудита)
+
+- **Token exchange**: single-flight (параллельные запросы одной пары
+  subject/audience/scopes делают один обмен; отмена одного ожидающего не ломает
+  остальных); TTL кэша не превышает остаток жизни subject-токена (`exp`);
+  `expires_in` допускает float-строки, отклоняет bool/NaN/inf/≤0; запас 2 с при
+  чтении кэша.
+- **JWKS**: single-flight и stale-while-revalidate (при протухшем кэше
+  отдаются прежние ключи, пока один запрос обновляет), общий долгоживущий
+  httpx-клиент, закрываемый при остановке. Проба `/ready` смотрит на состояние
+  кэша JWKS, а не делает отдельный запрос к IdP. Сбой IdP/JWKS при проверке
+  токена → 503, а не 401.
+- **Поиск и вызов операций**: многословный запрос (все слова должны
+  совпасть, camelCase разбирается), точный фильтр `service`; path-level
+  параметры и `$ref` в параметрах/requestBody учитываются; дубликаты
+  `operation_id` логируются; `invoke_operation` возвращает
+  `unknown_arguments`, `missing_required_params`, отправляет `{}` для
+  обязательного пустого тела, принимает массив через ключ `body`.
+- **Path-параметры**: `""`, `.`, `..` и управляющие символы отклоняются
+  (`invalid_path_param`) — httpx схлопывает dot-segments, и `..` менял
+  эндпоинт. Route maps исключают `internal|admin|health` на любой глубине без
+  учёта регистра.
+- **Ответы downstream**: тело читается потоково и обрывается на лимите
+  (`MAX_BODY_BYTES`) — нет memory DoS; 429 отдаёт `retry_after_seconds`;
+  `fields` поддерживает точечные пути и обёртки `items`/`data`/`results`.
+- **services.yaml**: строгая валидация типов (`"false"` → `False`, мусор в
+  bool/числах и пустые/нестроковые scopes — ошибка с именем сервиса и поля).
+  Размер спеки сервиса ограничен так же, как legacy-спеки; загрузка спеки по
+  URL повторяется при транспортных ошибках (2 повтора, backoff).
+- **Эксплуатация**: `/metrics` можно закрыть токеном (`MCP_METRICS_TOKEN`);
+  чистый ASGI-middleware вместо BaseHTTPMiddleware; graceful shutdown
+  (`MCP_SHUTDOWN_TIMEOUT`, `terminationGracePeriodSeconds: 40` в манифестах);
+  Dockerfile ставит зависимости по `uv.lock` с хешами; в CI добавлены
+  pip-audit и gitleaks; `deploy/k8s/05-networkpolicy.yaml` ограничивает
+  ingress/egress.
+
+### Известные ограничения
+
+- Rate limit в Redis — fixed window: на границе окна возможен burst до 2x.
+- Обменные токены в Redis хранятся в открытом виде — нужны TLS (`rediss://`),
+  ACL и сетевая изоляция.
+- RESP-клиент использует одно соединение и `EVAL` (без пула и `EVALSHA`).
+- Meta-tools индексируют только legacy-спеку; операции смонтированных
+  сервисов в `search_operations` не попадают (дубликаты `operation_id`
+  только логируются).
+- `invoke_operation` пробрасывает исключения auth-хука (FastMCP превращает их
+  в ошибку инструмента); в curated billing-tools они переводятся в error-dict.
+- Локальный лимитер (`local`) per-pod и вытесняется при флуде уникальными
+  ключами; корректный `trusted_proxies` смягчает проблему.
+- Образ в манифестах использует тег `latest` как плейсхолдер — `deploy.sh`
+  подставляет конкретный тег; в production закрепляйте версию или digest.
 
 ### Секреты и Redis
 
@@ -317,6 +388,8 @@ services:
 | --- | --- | --- |
 | `MCP_HOST` / `MCP_PORT` | `0.0.0.0` / `8080` | uvicorn |
 | `MCP_LOG_LEVEL` | `INFO` | Уровень логирования |
+| `MCP_METRICS_TOKEN` | — | Если задан, `/metrics` требует `Authorization: Bearer <token>` |
+| `MCP_SHUTDOWN_TIMEOUT` | `20` | Graceful shutdown uvicorn, сек (меньше `terminationGracePeriodSeconds`) |
 | `MCP_OPENAPI_SPEC_PATH` / `_URL` | — | Legacy single-spec путь |
 | `MCP_MAX_RESPONSE_CHARS` | `16000` | Кап ответа шейпера |
 | `MCP_DEFAULT_LIST_LIMIT` | `20` | Лимит элементов списка |
@@ -388,6 +461,7 @@ make check-auth    # auth flow end-to-end в одном процессе (шаг
 │       ├── config.py          # настройки через pydantic-settings (factory, fail-fast)
 │       ├── backends.py        # TokenCache/RateLimiter: none/memory/local/redis + Lua EVAL
 │       ├── resp_client.py     # свой минимальный async RESP2-клиент (GET/SET/DEL/INCR/EVAL…)
+│       ├── errors.py          # gateway_error_to_dict: исключения → error-dict
 │       ├── spec_loader.py     # загрузка спеки из файла/URL (yaml/json, лимит размера)
 │       ├── preprocess.py      # гигиена контекста: description/enum/x-*
 │       ├── index.py           # плоский индекс эндпоинтов + поиск
@@ -416,12 +490,13 @@ make check-auth    # auth flow end-to-end в одном процессе (шаг
 │   ├── check_auth_flow.py     # auth flow end-to-end в одном процессе
 │   └── smoke.sh / smoke.py    # E2E-проверки поднятого стека
 ├── deploy/
-│   ├── k8s/                   # configmap'ы, deployment, service, secret.example
+│   ├── k8s/                   # configmap'ы, deployment, service, networkpolicy, secret.example
 │   └── helm/mcp-gateway/      # Helm-чарт (redis.enabled=false по умолчанию)
 ├── examples/
 │   └── services.local.yaml    # политики для локального smoke
 ├── tests/                     # unit-тесты: backends/auth/resilience/token exchange,
 │                              #   test_audit_fixes.py (N1–N20),
+│                              #   test_audit_remediation*.py (аудит: S/B/P, respx, гонки),
 │                              #   test_race_conditions.py (gather: probe/shards/EVAL)
 ├── docs/
 │   ├── week2-report.md        # аудит FastMCP API + архитектура + tech debt

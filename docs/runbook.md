@@ -181,6 +181,19 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/mcp \
 
 ---
 
+## Эксплуатационные заметки (аудит)
+
+- Остановка пода: preStop 3 с + `MCP_SHUTDOWN_TIMEOUT` (20 с) укладываются в
+  `terminationGracePeriodSeconds: 40`; при увеличении таймаута поднимайте оба.
+- `/metrics`: задайте `MCP_METRICS_TOKEN` или закройте порт NetworkPolicy
+  (`deploy/k8s/05-networkpolicy.yaml`, подправьте namespace'ы и egress).
+- За балансировщиком обязательно задайте `MCP_TRUSTED_PROXIES` (IP/CIDR), иначе
+  при `MCP_TRUST_PROXY_HEADERS=true` в логе будет предупреждение, а ключ rate
+  limit подделывается заголовком.
+- `/ready` отдаёт 503 при открытом breaker и при пустом кэше JWKS.
+- Проверки перед релизом: `ruff check`, `black --check`, `mypy --strict
+  src/mcp_gateway/`, `pytest`; в CI дополнительно pip-audit и gitleaks.
+
 ## Troubleshooting
 
 | Симптом | Причина / что смотреть |
