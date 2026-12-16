@@ -84,6 +84,7 @@ def create_service_server(
     cleanup: list[Callable[[], Awaitable[None]]] | None = None,
     breaker_registry: CircuitBreakerRegistry | None = None,
     require_auth: bool = False,
+    forbidden_headers: Sequence[str] = (),
 ) -> FastMCP:
     """FastMCP-сервер одного сервиса: from_openapi + per-service auth-hook.
 
@@ -121,7 +122,7 @@ def create_service_server(
     if cleanup is not None:
         cleanup.append(client.aclose)
     return FastMCP.from_openapi(
-        openapi_spec=preprocess_spec(spec),
+        openapi_spec=preprocess_spec(spec, forbidden_headers=forbidden_headers),
         client=client,
         name=f"{policy.name}-svc",
         route_maps=build_service_route_maps(policy),
@@ -141,6 +142,7 @@ async def mount_services(
     breaker_registry: CircuitBreakerRegistry | None = None,
     require_auth: bool = False,
     failed: list[ServicePolicy] | None = None,
+    forbidden_headers: Sequence[str] = (),
 ) -> list[FastMCP]:
     """Строит per-service серверы и монтирует их в root по ``/<name>``.
 
@@ -179,6 +181,7 @@ async def mount_services(
             cleanup=cleanup,
             breaker_registry=breaker_registry,
             require_auth=require_auth,
+            forbidden_headers=forbidden_headers,
         )
         # FIX: fastmcp 2.14+ сменил сигнатуру mount(prefix, server) на
         # mount(server, namespace=...) — старый порядок аргументов передавал

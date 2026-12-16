@@ -501,7 +501,7 @@ async def create_server(
     if spec is not None:
         # Весь OpenAPI-конвейер (парсер, $ref, pydantic-схемы) — заслуга fastmcp.
         mcp: FastMCP = FastMCP.from_openapi(
-            openapi_spec=preprocess_spec(spec),
+            openapi_spec=preprocess_spec(spec, forbidden_headers=settings.forbidden_headers),
             client=http_client,
             name="mcp-gateway",
             route_maps=ROUTE_MAPS,
@@ -556,6 +556,7 @@ async def create_server(
             cleanup=cleanup,
             breaker_registry=breaker_registry,
             require_auth=require_auth,
+            forbidden_headers=settings.forbidden_headers,
         )
     # FIX(N8): фактическое число смонтированных сервисов (не просто наличие
     # политик в YAML) — create_app считает по нему services_ready. Динамический
@@ -581,6 +582,7 @@ async def create_server(
                 cleanup=cleanup,
                 breaker_registry=breaker_registry,
                 require_auth=require_auth,
+                forbidden_headers=settings.forbidden_headers,
             )
             failed_policies[:] = still_failed
             mcp.gateway_mounted_count += len(newly)  # type: ignore[attr-defined]

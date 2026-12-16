@@ -140,12 +140,17 @@ def parse_spec(raw: str, *, name: str = "") -> dict[str, Any]:
     JSON — подмножество YAML, поэтому для .json используем json.loads,
     остальное (yaml/yml/без расширения) отдаём yaml.safe_load.
     """
-    if name.endswith(".json"):
-        data: Any = json.loads(raw)
-    else:
-        import yaml  # ленивый импорт: нужен только при загрузке спеки
+    # FIX(audit5-2): глубоко вложенный документ роняет парсер RecursionError'ом —
+    # приводим к ValueError, как остальные ошибки разбора спеки.
+    try:
+        if name.endswith(".json"):
+            data: Any = json.loads(raw)
+        else:
+            import yaml  # ленивый импорт: нужен только при загрузке спеки
 
-        data = yaml.safe_load(raw)
+            data = yaml.safe_load(raw)
+    except RecursionError as exc:
+        raise ValueError(f"Спека {name or '<spec>'} вложена слишком глубоко") from exc
 
     if not isinstance(data, dict):
         raise TypeError(f"Спека {name or '<spec>'} разобрана не в mapping")
