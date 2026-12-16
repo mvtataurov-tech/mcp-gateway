@@ -11,11 +11,19 @@
   * 2.3 Settings: rate_limit_window < 1 — fail fast на старте (иначе бакет
       пополняется мгновенно и лимит фактически отключён).
 
+Гоночные тесты (критерий приёмки): N параллельных CircuitBreaker.call() в
+half_open — ровно один probe, остальные получают CircuitOpenError; отмена
+probe-задачи не залипает флагом. Security-тесты: поддельные XFF-заголовки
+(unit + TestClient), токен с будущим nbf, client_id со спецсимволами в ключе
+rate-limiter'а.
+
 asyncio_mode=auto (pyproject.toml) — декораторы не нужны.
 """
 
 import asyncio
+import time
 from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -25,9 +33,11 @@ from fastmcp import FastMCP
 from pydantic import ValidationError
 from starlette.requests import Request
 
-from mcp_gateway import server as gateway_server
+from mcp_gateway import downstream, server as gateway_server
+from mcp_gateway.auth import GatewayAuthProvider
 from mcp_gateway.config import Settings, get_settings
-from mcp_gateway.resilience import CircuitBreaker
+from mcp_gateway.ratelimit import RateLimiter, RateLimitResult
+from mcp_gateway.resilience import CircuitBreaker, CircuitOpenError
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -60,13 +70,13 @@ def test_extract_client_ip_real_ip_header() -> None:
 
 
 def test_extract_client_ip_ignored_without_trust_flag() -> None:
-    """trust_proxy_headers=false → peer-адрес (прежнее поведение)."""
+    """Security: поддельный XFF без trust-флага не влияет на ключ лимитера."""
     request = _make_request({"X-Forwarded-For": "1.2.3.4, 10.0.0.1"})
     assert gateway_server._extract_client_ip(request, _settings()) == "203.0.113.9"
 
 
 def test_extract_client_ip_invalid_header_falls_back_to_peer() -> None:
-    """Подделка не-IP значением не попадает в ключ rate-limiter'а."""
+    """Security: подделка не-IP значением не попадает в ключ rate-limiter'а."""
     request = _make_request({"X-Forwarded-For": "evil.example, 10.0.0.1"})
     settings = _settings(trust_proxy_headers=True)
     assert gateway_server._extract_client_ip(request, settings) == "203.0.113.9"
@@ -147,7 +157,7 @@ def test_middleware_xff_sets_original_client_ip(
 def test_middleware_xff_ignored_without_trust(
     make_gateway_client: Callable[..., tuple[TestClient, list[str | None]]],
 ) -> None:
-    """Без trust-флага заголовок игнорируется — peer TestClient'а."""
+    """Security (TestClient): поддельный XFF без trust-флага игнорируется."""
     client, recorded = make_gateway_client(trust_proxy_headers=False)
     response = client.get("/health", headers={"X-Forwarded-For": "1.2.3.4, 10.0.0.1"})
     assert response.status_code == 200
@@ -171,7 +181,7 @@ async def test_probe_cancelled_inside_fn_not_counted_as_failure() -> None:
 
     with pytest.raises(httpx.ConnectError):
         await breaker.call(failing)
-    assert breaker.state == "open"
+    assert breaker.state == "open"  # noqa: SLF001
     failures_before = breaker._failures  # noqa: SLF001 — проверка внутреннего состояния
     await asyncio.sleep(0.06)  # recovery_timeout истёк → следующий вызов станет probe'ом
 
@@ -203,6 +213,62 @@ async def test_probe_cancelled_inside_fn_not_counted_as_failure() -> None:
     assert breaker.state == "closed"  # noqa: SLF001
 
 
+async def test_parallel_calls_single_probe_and_cancel_releases_flag() -> None:
+    """Гонка (критерий приёмки): параллельные call() в half_open + отмена probe.
+
+    N одновременных вызовов: ровно один проходит как probe, остальные получают
+    CircuitOpenError (thundering herd закрыт). Отмена probe-задачи не залипает
+    флагом _probe_in_flight — следующий вызов снова становится probe'ом и
+    штатно закрывает breaker.
+    """
+    breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=0.05, name="svc")
+
+    async def failing() -> str:
+        raise httpx.ConnectError("boom")
+
+    with pytest.raises(httpx.ConnectError):
+        await breaker.call(failing)
+    assert breaker.state == "open"  # noqa: SLF001
+    await asyncio.sleep(0.06)  # recovery_timeout истёк → следующий вызов станет probe'ом
+
+    entered = asyncio.Event()
+
+    async def hanging_probe() -> str:
+        entered.set()
+        await asyncio.Event().wait()  # висим внутри fn(), ждём отмену
+        return "ok"
+
+    tasks = [asyncio.create_task(breaker.call(hanging_probe)) for _ in range(8)]
+    await asyncio.wait_for(entered.wait(), timeout=2.0)  # probe запущен
+
+    # Остальные запросы должны завершиться CircuitOpenError, пока probe в полёте
+    # (bounded wait — детерминизм независимо от планировщика).
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 2.0
+    while sum(task.done() for task in tasks) < len(tasks) - 1 and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+
+    pending = [task for task in tasks if not task.done()]
+    assert len(pending) == 1  # ровно один probe в полёте — лавины проб нет
+
+    pending[0].cancel()  # отмена probe — флаг не должен залипнуть
+    results: list[Any] = await asyncio.gather(*tasks, return_exceptions=True)
+    cancelled = sum(isinstance(r, asyncio.CancelledError) for r in results)
+    open_errors = sum(isinstance(r, CircuitOpenError) for r in results)
+    assert cancelled == 1  # отмена проброшена вызывающему
+    assert open_errors == len(tasks) - 1
+
+    # Отмена не отказ: флаг сброшен, breaker в half_open; следующий вызов — probe.
+    assert breaker._probe_in_flight is False  # noqa: SLF001
+    assert breaker.state == "half_open"  # noqa: SLF001
+
+    async def ok() -> str:
+        return "ok"
+
+    assert await asyncio.wait_for(breaker.call(ok), timeout=2.0) == "ok"
+    assert breaker.state == "closed"  # noqa: SLF001
+
+
 # --- 2.3 Валидация минимального rate_limit_window ---------------------------------
 
 
@@ -210,9 +276,55 @@ async def test_probe_cancelled_inside_fn_not_counted_as_failure() -> None:
 def test_rate_limit_window_below_one_rejected(window: int) -> None:
     """Окно < 1s → fail fast: иначе бакет пополняется мгновенно (лимит off)."""
     with pytest.raises(ValidationError, match="RATE_LIMIT_WINDOW"):
-        Settings(_env_file=None, auth_enabled=False, rate_limit_window=window)  # type: ignore[call-arg]
+        _settings(rate_limit_window=window)
 
 
 def test_rate_limit_window_min_and_default_ok() -> None:
     assert _settings(rate_limit_window=1).rate_limit_window == 1
     assert _settings().rate_limit_window == 60
+
+
+# --- Security-регрессии приёмки (auth / ключи rate-limiter'а) ----------------------
+
+
+async def test_verify_token_rejects_future_nbf(
+    jwks: dict[str, Any], make_token: Callable[..., str]
+) -> None:
+    """Токен с nbf в будущем (дальше leeway) не подтверждается → 401.
+
+    pyjwt проверяет nbf при decode (с учётом leeway); регрессия на то, что
+    verify_token не обходит проверку опциями decode.
+    """
+
+    async def fetch() -> dict[str, Any]:
+        return jwks
+
+    provider = GatewayAuthProvider(
+        jwks_fetcher=fetch, audience="mcp-gateway", issuer_url="https://idp.test"
+    )
+    token = make_token({"nbf": int(time.time()) + 3600})
+    assert await provider.verify_token(token) is None
+
+
+def test_resolve_caller_key_client_id_special_chars() -> None:
+    """Спецсимволы в client_id не ломают ключ и не подменяют неймспейсы sub:/ip:."""
+    access = SimpleNamespace(client_id="agent:x\r\ninj:ect", claims={})
+    assert downstream.resolve_caller_key(access) == "agent:x\r\ninj:ect"
+
+
+async def test_rate_limiter_subject_special_chars_key_intact() -> None:
+    """Ключ лимитера бинарно-безопасен: subject со спецсимволами уходит в backend целиком."""
+
+    class _CapturingBackend:
+        def __init__(self) -> None:
+            self.key: str | None = None
+
+        async def allow(self, key: str, limit: int, window_seconds: float) -> RateLimitResult:
+            self.key = key
+            return RateLimitResult(allowed=True, remaining=limit, retry_after=0.0)
+
+    backend = _CapturingBackend()
+    limiter = RateLimiter(limit=5, window_seconds=60.0, backend=backend)
+    result = await limiter.check("agent:x\r\ninj:ect")
+    assert result.allowed is True
+    assert backend.key == "agent:x\r\ninj:ect"  # ни обрезки, ни подмены неймспейса
