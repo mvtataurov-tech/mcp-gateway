@@ -121,7 +121,10 @@ async def test_force_refresh_304_keeps_keys_and_returns_false(
     fetcher = _EtagStubFetcher(jwks)
     cache = JwksCache(fetcher, ttl_seconds=300.0)
     assert len(await cache.keys()) == 1
-    assert await cache.force_refresh() is True  # полный ответ с ETag '"v1"'
+    # FIX: после keys() в кэше уже лежит ETag '"v1"', поэтому первый
+    # force_refresh отправит If-None-Match и получит 304 → ключи не изменились
+    # → возвращает False (докстринг 4.1), а не True.
+    assert await cache.force_refresh() is False  # 304: ключи те же, ETag '"v1"'
 
     cache._last_force_at = 0.0  # noqa: SLF001 — обход min-interval'а (N9)
     assert await cache.force_refresh() is False  # 304: ключи не изменились
@@ -345,10 +348,15 @@ async def test_spec_url_load_does_not_block_event_loop(
 
     transport = httpx.MockTransport(slow_handler)
 
+    # FIX(recursion): оригинальный класс сохраняем ДО monkeypatch — иначе
+    # fake_client_factory, обращаясь к httpx.AsyncClient (уже заменённому на
+    # саму фабрику), вызывал бы себя рекурсивно → RecursionError.
+    original_async_client = httpx.AsyncClient
+
     def fake_client_factory(**kwargs: Any) -> httpx.AsyncClient:
         kwargs.pop("timeout", None)
         kwargs.setdefault("transport", transport)
-        return httpx.AsyncClient(timeout=5.0, **kwargs)
+        return original_async_client(timeout=5.0, **kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", fake_client_factory)
 

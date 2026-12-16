@@ -21,10 +21,10 @@ Backend=redis требует ``redis_url`` — валидатор роняет �
 """
 
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # FIX: whitelist асимметричных алгоритмов JWT для валидатора jwt_algorithm —
 # явный запрет "none" и симметричных HS* (защита от Algorithm Confusion).
@@ -65,7 +65,12 @@ class Settings(BaseSettings):
     # Whitelist peer-IP прокси, чьим заголовкам верим. Пустой список = доверять
     # любому peer при trust_proxy_headers=true; непустой — заголовок читается
     # только если request.client.host входит в список.
-    trusted_proxies: list[str] = []
+    # FIX(2.1/env): Annotated[..., NoDecode] — pydantic-settings декодирует
+    # complex-поля через json.loads НА УРОВНЕ ИСТОЧНИКА (до field_validator),
+    # и строка "10.0.0.1, 10.0.0.2" роняла Settings с JSONDecodeError.
+    # NoDecode отдаёт сырую строку before-валидатору _split_trusted_proxies
+    # (comma-split), как и предусмотрено конвенцией env-строк репозитория.
+    trusted_proxies: Annotated[list[str], NoDecode] = []
 
     # --- OAuth 2.1 resource server (входящий Bearer) ---
     auth_enabled: bool = True
@@ -187,9 +192,13 @@ class Settings(BaseSettings):
     @field_validator("trusted_proxies", mode="before")
     @classmethod
     def _split_trusted_proxies(cls, value: object) -> object:
-        """FIX(2.1): ``MCP_TRUSTED_PROXIES=\\"a,b\\"`` → ``["a", "b"]`` (как required_scopes)."""
+        """FIX(2.1): ``MCP_TRUSTED_PROXIES=\\"a,b\\"`` → ``["a", "b"]`` (как required_scopes).
+
+        Сырая строка до сюда благодаря аннотации ``NoDecode`` на поле — без неё
+        pydantic-settings падает на json.loads ещё до валидаторов.
+        """
         if isinstance(value, str):
-            return [item.strip() for item in value.split(",") if item.strip()]
+            return [ip.strip() for ip in value.split(",") if ip.strip()]
         return value
 
     @field_validator("rate_limit_window")

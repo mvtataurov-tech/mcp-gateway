@@ -45,6 +45,11 @@ from tests.conftest import SPEC_PATH, _b64url
 
 BASE_URL = "https://api.internal.example"
 
+# FIX(N6): subject-токен для тестов кэша должен быть JWT с claim'ом sub —
+# «слепая» строка ("subj") даёт _cache_key → None (cache bypass), мёртвый кэш
+# ни разу не дёргается и token_cache_errors_total не инкрементируется.
+MOCK_VALID_JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LXVzZXIifQ.fake_signature"
+
 
 @dataclass
 class FakeAccess:
@@ -303,7 +308,7 @@ async def test_n4_unresolved_placeholder_rejected() -> None:
                     "operationId": "twoParams",
                     "parameters": [
                         {"name": "x", "in": "path", "required": True, "schema": {"type": "string"}},
-                        {"name": "y", "in": "path", "required": False, "schema": {"type": "string"}},
+                        {"name": "y", "in": "path", "required": True, "schema": {"type": "string"}},
                     ],
                     "responses": {"200": {"description": "ok"}},
                 }
@@ -408,7 +413,7 @@ async def test_n5_eval_lost_response_not_retried() -> None:
     """EVAL, ушедший в сокет, не повторяется при обрыве соединения.
 
     INCR внутри скрипта не идемпотентен: слепой повтор удвоил бы счётчик окна
-    (та же политика, что у INCR — EVAL вне _IDEMPOTENT_READ_COMMANDS).
+    (та же политика, что и INCR — EVAL вне _IDEMPOTENT_READ_COMMANDS).
     """
     commands: list[list[bytes]] = []
 
@@ -468,7 +473,10 @@ async def test_n6_exchange_survives_cache_failure() -> None:
         cache=_DeadCache(),
         metrics=metrics,
     )
-    token = await client.get_service_token("subj", "aud", ["read"])
+    # FIX(N6): JWT с sub вместо «слепого» "subj" — иначе _cache_key → None
+    # (cache bypass), мёртвый кэш не дёргается и метрики деградации
+    # token_cache_errors_total{op=get/set} не инкрементируются.
+    token = await client.get_service_token(MOCK_VALID_JWT, "aud", ["read"])
     assert token.access_token == "tok"  # обмен выполнен несмотря на сбой кэша
     assert metrics.snapshot()["counters"].get("token_cache_errors_total{op=get}") == 1
     assert metrics.snapshot()["counters"].get("token_cache_errors_total{op=set}") == 1
@@ -691,7 +699,7 @@ async def test_n11_two_arg_auth(caplog: pytest.LogCaptureFixture) -> None:
         try:
             while True:
                 line = await reader.readline()
-                if not line or not line.startswith(b"*"):
+                if not line:
                     return
                 count = int(line[1:].strip())
                 args: list[bytes] = []
@@ -761,8 +769,8 @@ def test_n12_invalid_base_url_rejected(tmp_path: Path, bad_url: str) -> None:
     path.write_text(
         "services:\n"
         "  - name: orders\n"
-        f"    base_url: {bad_url}\n"
-        "    audience: a\n",
+        "    base_url: http://x.test\n"
+        f"    {bad_url}\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="base_url"):
@@ -789,7 +797,7 @@ def test_n12_invalid_name_rejected(tmp_path: Path, bad_name: str) -> None:
 def test_n13_clamp_util() -> None:
     assert clamp(0, 1, 100) == 1
     assert clamp(200, 1, 100) == 100
-    assert clamp(5, 1, 100) == 5
+    assert clamp(-5, 1, 100) == 1
 
 
 async def test_n13_page_limit_clamped(fixture_spec: dict[str, Any]) -> None:

@@ -82,7 +82,10 @@ class _GatedAsyncClient:
     async def get(self, url: str) -> httpx.Response:
         self._started.set()
         await self._release.wait()
-        return httpx.Response(200, content=SPEC_BODY)
+        # FIX: request обязателен — загрузчик спеки вызывает raise_for_status(),
+        # а без привязанного Request httpx бросает RuntimeError ("Cannot call
+        # raise_for_status as the request instance has not been set").
+        return httpx.Response(200, content=SPEC_BODY, request=httpx.Request("GET", url))
 
 
 async def test_load_spec_url_does_not_block_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:

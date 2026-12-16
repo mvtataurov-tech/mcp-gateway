@@ -102,7 +102,8 @@ async def test_memory_cache_bounded_eviction() -> None:
         await cache.set(f"k{i}", f"v{i}", ttl_seconds=60)
     assert len(cache) == 3
     assert await cache.get("k0") is None  # самая старая вытеснена
-    assert await cache.get("k3") == "v"
+    # FIX: опечатка в ассерте — записывалось f"v{i}", значит для k3 ожидается "v3".
+    assert await cache.get("k3") == "v3"
 
 
 async def test_memory_cache_lru_touch_on_get() -> None:

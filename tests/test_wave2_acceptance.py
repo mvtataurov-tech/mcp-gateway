@@ -4,7 +4,7 @@
   * Безопасность: поддельный X-Forwarded-For не подменяет IP вызывающего
     (middleware берёт request.client.host — socket peer, не заголовок);
     токен с будущим nbf (> leeway) не подтверждается; client_id со спецсимволами
-    (\r\n, :, ..) проходит через resolve_caller_key и ключи rate-limiter'а
+    (\\r\\n, :, ..) проходит через resolve_caller_key и ключи rate-limiter'а
     без искажений (RESP bulk — binary-safe);
   * Интеграция: /ready → 503 при открытом CircuitBreaker (реестр FIX(S3));
     half_open probe отказом не считается.
@@ -187,20 +187,28 @@ async def test_ready_503_when_breaker_open() -> None:
     assert "orders" in body["error"]  # имя открытого breaker'а в диагностике
 
 
-async def test_ready_200_when_breaker_half_open() -> None:
+async def test_ready_200_when_breaker_half_open(monkeypatch: pytest.MonkeyPatch) -> None:
     """half_open (идёт probe-восстановление) отказом НЕ считается → ready."""
-    registry = CircuitBreakerRegistry()
-    breaker = CircuitBreaker(name="orders", failure_threshold=1, recovery_timeout=30.0)
-    registry.register(breaker)
-    # Прямой перевод в half_open: probe ещё не подтвердил восстановление —
-    # readiness не должен ронять pod на весь recovery_timeout.
-    breaker._state = "half_open"  # noqa: SLF001 — состояние без сетевого probe'а
+    # FIX: healthy-path /ready читает get_settings() (redis-проба); без dev-mode
+    # валидатор Settings падал на «MCP_OIDC_JWKS_URL не задан» — тест падал из-за
+    # конфигурации окружения, а не из-за логики half_open.
+    monkeypatch.setenv("MCP_DEV_MODE", "true")
+    get_settings.cache_clear()
+    try:
+        registry = CircuitBreakerRegistry()
+        breaker = CircuitBreaker(name="orders", failure_threshold=1, recovery_timeout=30.0)
+        registry.register(breaker)
+        # Прямой перевод в half_open: probe ещё не подтвердил восстановление —
+        # readiness не должен ронять pod на весь recovery_timeout.
+        breaker._state = "half_open"  # noqa: SLF001 — состояние без сетевого probe'а
 
-    app = FastAPI()
-    app.include_router(get_health_router(spec_ready=lambda: True, breaker_registry=registry))
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/ready")
+        app = FastAPI()
+        app.include_router(get_health_router(spec_ready=lambda: True, breaker_registry=registry))
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/ready")
 
-    assert response.status_code == 200
-    assert response.json() == {"status": "ready"}
+        assert response.status_code == 200
+        assert response.json() == {"status": "ready"}
+    finally:
+        get_settings.cache_clear()
