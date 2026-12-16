@@ -353,15 +353,16 @@ class _MaxBodyMiddleware:
         async def _receive() -> Any:
             nonlocal received, exceeded
             if exceeded:
-                return {"type": "http.disconnect"}
+                return {"type": "http.request", "body": b"", "more_body": False}
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > self._max:
-                    # Исключение из receive приложение превращает в 400/500, поэтому
-                    # сообщаем об обрыве, а ответ 413 подставляем в _send.
+                    # Исключение из receive приложение превращает в 400/500, а disconnect
+                    # даёт трассировку в слое mcp: отдаём пустой конец тела, ответ 413
+                    # подставляем в _send.
                     exceeded = True
-                    return {"type": "http.disconnect"}
+                    return {"type": "http.request", "body": b"", "more_body": False}
             return message
 
         async def _send(message: Any) -> None:
@@ -373,7 +374,15 @@ class _MaxBodyMiddleware:
                 return
             await send(message)
 
-        await self.app(scope, _receive, _send)
+        try:
+            await self.app(scope, _receive, _send)
+        except Exception as exc:
+            if not exceeded:
+                raise
+            # FIX(audit7-3): одна строка вместо трассировки слоя fastmcp/anyio.
+            logger.warning(
+                "Тело запроса превысило лимит; приложение прервано: %s", type(exc).__name__
+            )
         if exceeded and not rejected:
             await self._reject(send)
 

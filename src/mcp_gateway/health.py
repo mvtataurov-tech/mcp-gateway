@@ -181,9 +181,14 @@ def get_health_router(
                 logger.warning(
                     "Readiness: circuit breaker(ы) в состоянии open: %s", ", ".join(open_names)
                 )
+                # FIX(audit7-4): имена сервисов — только в verbose-режиме.
                 return {
                     "status": "not_ready",
-                    "error": f"circuit_breaker: открыт(ы) — {', '.join(open_names)}",
+                    "error": (
+                        f"circuit_breaker: открыт(ы) — {', '.join(open_names)}"
+                        if verbose_errors
+                        else "circuit_breaker_open"
+                    ),
                 }
         checks: list[tuple[str, Callable[[], Awaitable[None]]]] = [("redis", _check_redis)]
         if jwks_probe is not None:
@@ -196,7 +201,11 @@ def get_health_router(
                 detail = f"{name}: {exc}" if verbose_errors else f"{name}_unavailable"
                 return {"status": "not_ready", "error": detail}
         if breaker_registry is not None and degraded_names(breaker_registry):
-            return {"status": "ready", "degraded": degraded_names(breaker_registry)}
+            degraded_list = degraded_names(breaker_registry)
+            return {
+                "status": "ready",
+                "degraded": degraded_list if verbose_errors else len(degraded_list),
+            }
         return {"status": "ready"}
 
     @router.get("/health")
