@@ -346,6 +346,39 @@ class _MaxBodyMiddleware:
         ):
             await self._reject(send)
             return
+        if declared is None:
+            # FIX(audit8-1): тело без Content-Length (chunked) читаем целиком до лимита и
+            # только потом отдаём приложению. Иначе валидный префикс, за которым идёт
+            # избыточный хвост, исполнялся бы (tool-вызов), а клиент получал 413.
+            buffered: list[bytes] = []
+            total = 0
+            while True:
+                message = await receive()
+                if message["type"] != "http.request":
+                    # disconnect до конца тела: приложению нечего исполнять.
+                    return
+                chunk = message.get("body", b"")
+                total += len(chunk)
+                if total > self._max:
+                    logger.warning(
+                        "Тело запроса превысило лимит (%d байт); запрос отклонён", self._max
+                    )
+                    await self._reject(send)
+                    return
+                buffered.append(chunk)
+                if not message.get("more_body", False):
+                    break
+            replayed = False
+
+            async def _replay() -> Any:
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": b"".join(buffered), "more_body": False}
+                return await receive()
+
+            await self.app(scope, _replay, send)
+            return
         received = 0
         exceeded = False
         rejected = False
