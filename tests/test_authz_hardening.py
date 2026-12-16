@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
-from fastmcp.server.openapi import MCPType
+from fastmcp.server.providers.openapi import MCPType
 
 from mcp_gateway import downstream
 from mcp_gateway.downstream import InsufficientScopesError, make_service_client

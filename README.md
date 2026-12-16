@@ -34,6 +34,7 @@ MCP-сервер для интеграции внутренних микросе
 ## Требования
 
 - Python 3.11+, `uv`, Docker; для деплоя — `kubectl` + доступ к кластеру.
+- `fastmcp` 3.x (`>=3.2,<4`) и `mcp` 1.x. Ветка 2.x имела открытые CVE (в т.ч. `diskcache`); при апгрейде используйте `fastmcp.server.providers.openapi` и `mount(..., namespace=...)`, `list_tools()` вместо `get_tools()`.
 
 ## Установка и запуск
 

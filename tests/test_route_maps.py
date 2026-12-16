@@ -10,7 +10,7 @@
 from typing import Any
 
 import pytest
-from fastmcp.server.openapi import OpenAPITool
+from fastmcp.server.providers.openapi import OpenAPITool
 
 from mcp_gateway.config import get_settings
 from mcp_gateway.server import create_server
@@ -32,10 +32,9 @@ META_TOOL_NAMES = {"search_operations", "describe_operation", "invoke_operation"
 async def _tool_names(fixture_spec: dict[str, Any]) -> set[str]:
     # FIX(async-spec): create_server — корутина (волна 2); без await получали
     # coroutine вместо FastMCP → AttributeError: 'coroutine' object has no
-    # attribute 'get_tools'.
+    # attribute 'list_tools'.
     mcp = await create_server(spec=fixture_spec)
-    tools = await mcp.get_tools()
-    return set(tools)
+    return {tool.name for tool in await mcp.list_tools()}
 
 
 async def test_from_openapi_creates_expected_tools(fixture_spec: dict[str, Any]) -> None:
@@ -51,7 +50,7 @@ async def test_openapi_tools_are_fastmcp_openapi_tools(
     """Инструменты созданы fastmcp (OpenAPITool), а не нашим кодом."""
     # FIX(async-spec): create_server — корутина; без await падал этот же тест.
     mcp = await create_server(spec=fixture_spec)
-    tools = await mcp.get_tools()
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
     for name in EXPECTED_OPENAPI_TOOLS:
         assert isinstance(tools[name], OpenAPITool)
 

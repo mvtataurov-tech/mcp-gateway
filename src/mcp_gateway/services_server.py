@@ -2,7 +2,7 @@
 
 Каждый сервис — отдельный ``FastMCP.from_openapi`` со своим httpx-клиентом
 (auth-hook с audience/scopes этого сервиса) и монтируется в корневой сервер:
-``root.mount(service_mcp, prefix="<name>")``. Транспорт, регистрация инструментов,
+``root.mount(service_mcp, namespace="<name>")``. Транспорт, регистрация инструментов,
 парсинг спеки и route maps — заслуга fastmcp; кастомны только политики токенов
 и route maps с учётом ``expose_destructive``.
 
@@ -169,9 +169,9 @@ async def mount_services(
             require_auth=require_auth,
         )
         # FIX: fastmcp 2.14+ сменил сигнатуру mount(prefix, server) на
-        # mount(server, prefix=...) — старый порядок аргументов передавал
+        # mount(server, namespace=...) — старый порядок аргументов передавал
         # строку вместо сервера (AttributeError: 'str' ... '_lifespan').
-        root.mount(service_mcp, prefix=policy.name)
+        root.mount(service_mcp, namespace=policy.name)
         mounted.append(service_mcp)
         logger.info("Сервис %r смонтирован с префиксом %s", policy.name, policy.name)
     return mounted

@@ -31,10 +31,7 @@ jobs:
         run: make test
 
       # FIX(S10): аудит зависимостей по uv.lock и поиск секретов в истории.
-      # Информационный: fastmcp 2.14.x имеет известные CVE с фиксом только в 3.x
-      # (мажорное обновление, отдельная задача), у diskcache фикса нет.
       - name: Dependency audit (pip-audit)
-        continue-on-error: true
         run: |
           uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/req.txt
           uvx pip-audit -r /tmp/req.txt --disable-pip --no-deps
