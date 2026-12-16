@@ -264,7 +264,7 @@ async def test_concurrent_calls_and_half_open_single_probe_with_cancellations() 
         nonlocal calls
         calls += 1
         if calls <= 2:
-            return httpx.Response(500)
+            return httpx.Response(503)
         await gate.wait()
         return httpx.Response(200)
 
@@ -292,7 +292,7 @@ async def test_cancelled_probe_does_not_wedge_breaker() -> None:
 
     async def handler(request: httpx.Request) -> httpx.Response:
         if mode["fail"]:
-            return httpx.Response(500)
+            return httpx.Response(503)
         await hang.wait()
         return httpx.Response(200)
 
@@ -330,7 +330,7 @@ async def test_executor_http_breaker_registered_and_opens() -> None:
         assert (await executor.call("GET", "/x")).status_code == 502
     with pytest.raises(CircuitOpenError):
         await executor.call("GET", "/x")
-    assert registry.open_breakers() == ["svc"]
+    assert registry.open_breakers() == ["svc:http"]
     await executor.aclose()
 
 
@@ -694,7 +694,7 @@ async def test_mount_services_collects_failed_policies() -> None:
     policy = ServicePolicy(name="svc", base_url="http://svc.test", audience="a")
     failed: list[ServicePolicy] = []
     with respx.mock:
-        respx.route().mock(return_value=httpx.Response(500))
+        respx.route().mock(return_value=httpx.Response(503))
         mounted = await mount_services(FastMCP("root"), [policy], failed=failed)
     assert mounted == [] and failed == [policy]
 

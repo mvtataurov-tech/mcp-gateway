@@ -192,12 +192,27 @@ class _ServerErrorResponse(Exception):
         self.status_code = response.status_code
 
 
+# FIX(audit3-2): какие ответы считаются отказом downstream. По умолчанию — 502/503/504
+# (недоступность); 500 — чаще ошибка конкретного запроса, и один пользователь мог бы
+# открыть breaker сервиса для всех. MCP_CB_COUNT_500=true возвращает прежнее поведение.
+_FAILURE_STATUSES: frozenset[int] = frozenset({502, 503, 504})
+
+
+def configure_failure_statuses(*, count_500: bool) -> None:
+    """Задать набор статусов-отказов (вызывается при сборке приложения)."""
+    global _FAILURE_STATUSES
+    if count_500:
+        _FAILURE_STATUSES = frozenset(range(500, 600))
+    else:
+        _FAILURE_STATUSES = frozenset({502, 503, 504})
+
+
 async def guarded_response(
     breaker: "CircuitBreaker", fn: Callable[[], Awaitable[httpx.Response]]
 ) -> httpx.Response:
     """Выполнить HTTP-вызов под breaker'ом сервиса (FIX(audit2-3)).
 
-    Отказом считаются исключения транспорта/таймауты и ответы 5xx; ответ 4xx
+    Отказом считаются исключения транспорта/таймауты и ответы 502/503/504 (все 5xx — при count_500); ответ 4xx
     (включая 429) — признак живого сервиса. Ответ 5xx возвращается вызывающему
     как обычный ``httpx.Response`` (контракт вызова не меняется), но breaker
     его учитывает; при открытом breaker выбрасывается CircuitOpenError.
@@ -205,7 +220,7 @@ async def guarded_response(
 
     async def _inner() -> httpx.Response:
         response = await fn()
-        if response.status_code >= 500:
+        if response.status_code in _FAILURE_STATUSES:
             raise _ServerErrorResponse(response)
         return response
 

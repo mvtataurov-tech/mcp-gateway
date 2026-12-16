@@ -83,7 +83,7 @@ from .meta_tools import register_meta_tools
 from .metrics import MetricsRegistry
 from .preprocess import preprocess_spec
 from .ratelimit import RateLimiter
-from .resilience import CircuitBreaker, CircuitBreakerRegistry
+from .resilience import CircuitBreaker, CircuitBreakerRegistry, configure_failure_statuses
 from .route_maps import BASE_ROUTE_MAPS
 from .service_policy import ServicePolicy, load_service_policies
 from .services_server import mount_services
@@ -171,6 +171,28 @@ def _validate_startup_config(
             logger.warning(
                 "Сервис %s: base_url по http:// — обменный токен уходит без TLS", policy.name
             )
+    # FIX(audit3-8): allowlist хостов распространяется и на URL IdP/JWKS.
+    for label, url in (
+        ("token_exchange_url", settings.token_exchange_url),
+        ("oidc_jwks_url", settings.oidc_jwks_url),
+    ):
+        if url:
+            _enforce_allowed_host(str(url), settings, label)
+    # FIX(audit3-8): опечатка в списке критичных сервисов молча отключала бы проверку.
+    known = {policy.name for policy in policies} | {"legacy"}
+    unknown = [name for name in settings.ready_required_services if name not in known]
+    if unknown:
+        logger.warning("MCP_READY_REQUIRED_SERVICES: неизвестные сервисы %s", unknown)
+    # FIX(audit3-3): без списка критичных сервисов отказ любого из них выводит под из
+    # балансировки; при нескольких сервисах это стоит задать явно.
+    if len(policies) > 1 and not settings.ready_required_services:
+        logger.warning(
+            "MCP_READY_REQUIRED_SERVICES не задан: открытый breaker любого сервиса даст /ready 503"
+        )
+    if settings.auth_enabled and settings.ready_verbose_errors:
+        logger.warning(
+            "MCP_READY_VERBOSE_ERRORS=true: /ready раскрывает тексты ошибок; в production задайте false"
+        )
     if settings.auth_enabled and not settings.metrics_token:
         logger.warning("/metrics открыт без токена: задайте MCP_METRICS_TOKEN")
 
@@ -447,7 +469,7 @@ async def create_server(
                     if breaker_registry is not None:
                         breaker_registry.register(legacy_breaker)
                     # FIX(audit2-3): breaker HTTP-вызова legacy-сервиса.
-                    legacy_http_breaker = CircuitBreaker(name="legacy")
+                    legacy_http_breaker = CircuitBreaker(name="legacy:http")
                     if breaker_registry is not None:
                         breaker_registry.register(legacy_http_breaker)
                     http_client = make_service_client(
@@ -622,6 +644,7 @@ def create_app(
     хотя сборка дефолтного сервера внутри асинхронна — исполняется через _run_build.
     """
     settings = get_settings()
+    configure_failure_statuses(count_500=settings.cb_count_500)  # FIX(audit3-2)
     cleanup: list[Callable[[], Awaitable[None]]] = []
 
     # Readiness: достаточно legacy-спеки ИЛИ смонтированных сервисов.
