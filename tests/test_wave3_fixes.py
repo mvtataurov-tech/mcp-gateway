@@ -102,13 +102,16 @@ def test_trusted_proxies_env_comma_split(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture
-def make_gateway_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., TestClient]]:
-    """Фабрика TestClient-приложения + spy на set_current_client_ip middleware.
+def make_gateway_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[..., tuple[TestClient, list[str | None]]]]:
+    """Фабрика (TestClient, recorded) + spy на set_current_client_ip middleware.
 
     create_app(server=FastMCP(...)) — минимальная сборка без спеки/IdP;
     get_settings() читает env (lru_cache), поэтому MCP_DEV_MODE/
     MCP_TRUST_PROXY_HEADERS ставятся до сборки, а кэш чистится до и после,
-    чтобы настройки не протекали в соседние тесты.
+    чтобы настройки не протекали в соседние тесты. ``recorded`` — какие IP
+    middleware фактически ставил в contextvar (аргумент сеттера).
     """
     monkeypatch.setenv("MCP_DEV_MODE", "true")
     recorded: list[str | None] = []
@@ -120,35 +123,35 @@ def make_gateway_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..
 
     monkeypatch.setattr(gateway_server, "set_current_client_ip", spy)
 
-    def _make(*, trust_proxy_headers: bool) -> TestClient:
-        monkeypatch.setenv(
-            "MCP_TRUST_PROXY_HEADERS", "true" if trust_proxy_headers else "false"
-        )
+    def _make(*, trust_proxy_headers: bool) -> tuple[TestClient, list[str | None]]:
+        monkeypatch.setenv("MCP_TRUST_PROXY_HEADERS", "true" if trust_proxy_headers else "false")
         get_settings.cache_clear()
         app = gateway_server.create_app(server=FastMCP("wave3"))
-        return TestClient(app)
+        return TestClient(app), recorded
 
     yield _make
     get_settings.cache_clear()
 
 
 def test_middleware_xff_sets_original_client_ip(
-    make_gateway_client: Callable[..., TestClient],
+    make_gateway_client: Callable[..., tuple[TestClient, list[str | None]]],
 ) -> None:
-    """Регрессия 2.1 (TestClient): XFF «1.2.3.4, 10.0.0.1» → get_current_client_ip()
-    видит 1.2.3.4, а не peer-адрес прокси."""
-    client = make_gateway_client(trust_proxy_headers=True)
+    """Регрессия 2.1 (TestClient): XFF «1.2.3.4, 10.0.0.1» → middleware ставит
+    в contextvar get_current_client_ip() именно 1.2.3.4, а не peer-адрес прокси."""
+    client, recorded = make_gateway_client(trust_proxy_headers=True)
     response = client.get("/health", headers={"X-Forwarded-For": "1.2.3.4, 10.0.0.1"})
     assert response.status_code == 200
+    assert recorded[-1] == "1.2.3.4"
 
 
 def test_middleware_xff_ignored_without_trust(
-    make_gateway_client: Callable[..., TestClient],
+    make_gateway_client: Callable[..., tuple[TestClient, list[str | None]]],
 ) -> None:
     """Без trust-флага заголовок игнорируется — peer TestClient'а."""
-    client = make_gateway_client(trust_proxy_headers=False)
+    client, recorded = make_gateway_client(trust_proxy_headers=False)
     response = client.get("/health", headers={"X-Forwarded-For": "1.2.3.4, 10.0.0.1"})
     assert response.status_code == 200
+    assert recorded[-1] == "testclient"
 
 
 # --- 2.2 CircuitBreaker: отмена probe внутри fn() не считается отказом ------------
