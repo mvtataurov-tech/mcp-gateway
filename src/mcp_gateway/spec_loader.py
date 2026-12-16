@@ -2,6 +2,11 @@
 
 Это единственное место, где мы трожаем источник спеки: дальше в конвейер
 dict уходит как есть — парсинг/резолв $ref делает fastmcp.
+
+FIX(async-spec): load_spec — корутина на httpx.AsyncClient. Синхронный
+httpx.get(...) блокировал ВЕСЬ event loop gateway'а на время загрузки спеки
+по URL: медленный или подвисший spec-сервер замораживал бы все параллельные
+запросы, /health и /ready включительно (DoS-уязвимость на старте/пересборке).
 """
 
 import json
@@ -28,8 +33,13 @@ def _reject_oversized(size: int, source: str) -> None:
         )
 
 
-def load_spec(settings: Settings) -> dict[str, Any]:
-    """Загружает спеку: файл (MCP_OPENAPI_SPEC_PATH) или URL (MCP_OPENAPI_SPEC_URL)."""
+async def load_spec(settings: Settings) -> dict[str, Any]:
+    """Загружает спеку: файл (MCP_OPENAPI_SPEC_PATH) или URL (MCP_OPENAPI_SPEC_URL).
+
+    FIX(async-spec): ``async def`` + httpx.AsyncClient вместо синхронного
+    httpx.get — сетевое ожидание уступает управление event loop'у вместо
+    блокировки всего gateway'а. Вызывающая сторона обязана await'нуть.
+    """
     if settings.openapi_spec_path:
         source = settings.openapi_spec_path
         path = Path(source)
@@ -38,7 +48,9 @@ def load_spec(settings: Settings) -> dict[str, Any]:
         raw = path.read_text(encoding="utf-8")
     elif settings.openapi_spec_url:
         source = settings.openapi_spec_url
-        response = httpx.get(source, timeout=settings.request_timeout)
+        # FIX(async-spec): async-загрузка по URL (AsyncClient вместо httpx.get).
+        async with httpx.AsyncClient(timeout=settings.request_timeout) as client:
+            response = await client.get(source)
         response.raise_for_status()
         # FIX(N20): размер тела URL проверяем до парсинга.
         _reject_oversized(len(response.content), source)

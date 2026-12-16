@@ -97,7 +97,8 @@ async def test_create_service_server_builds_tools() -> None:
 
 async def test_mount_services_exposes_tools_in_root() -> None:
     root = FastMCP("mcp-gateway")
-    mounted = mount_services(
+    # FIX(async-spec): mount_services — корутина (load_policy_spec async).
+    mounted = await mount_services(
         root,
         POLICIES,
         specs={"orders": ORDERS_SPEC, "customers": CUSTOMERS_SPEC},
@@ -117,6 +118,6 @@ async def test_mount_skips_service_without_spec() -> None:
         POLICIES[0],
         ServicePolicy(name="ghost", base_url="http://ghost.test", audience="ghost"),
     ]
-    mounted = mount_services(root, policies, specs={"orders": ORDERS_SPEC})
+    mounted = await mount_services(root, policies, specs={"orders": ORDERS_SPEC})
     # ghost без spec_path/url и без переопределения → пропущен, не упав.
     assert len(mounted) == 1
