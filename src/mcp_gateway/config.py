@@ -56,6 +56,17 @@ class Settings(BaseSettings):
     default_list_limit: int = 20
     request_timeout: float = 30.0
 
+    # --- Доверенные прокси (FIX 2.1: корректный IP клиента за балансировщиком) ---
+    # За Nginx/ALB ``request.client.host`` — адрес самого прокси, и все клиенты
+    # попадают в один бакет ``ip:<proxy_ip>`` rate-limiter'а. При
+    # trust_proxy_headers=true middleware читает IP из X-Forwarded-For /
+    # X-Real-IP (с валидацией адреса через ipaddress — защита от подделки).
+    trust_proxy_headers: bool = False
+    # Whitelist peer-IP прокси, чьим заголовкам верим. Пустой список = доверять
+    # любому peer при trust_proxy_headers=true; непустой — заголовок читается
+    # только если request.client.host входит в список.
+    trusted_proxies: list[str] = []
+
     # --- OAuth 2.1 resource server (входящий Bearer) ---
     auth_enabled: bool = True
     oidc_issuer_url: str | None = None  # iss, который проверяем
@@ -163,6 +174,32 @@ class Settings(BaseSettings):
         """FIX(N2): ``MCP_LEGACY_SCOPES_READ=\"a,b\"`` → ``["a", "b"]`` (как required_scopes)."""
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+    @field_validator("trusted_proxies", mode="before")
+    @classmethod
+    def _split_trusted_proxies(cls, value: object) -> object:
+        """FIX(2.1): ``MCP_TRUSTED_PROXIES=\"a,b\"`` → ``["a", "b"]`` (как required_scopes)."""
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+    @field_validator("rate_limit_window")
+    @classmethod
+    def _validate_rate_limit_window(cls, value: int) -> int:
+        """FIX(2.3): окно < 1 секунды фактически отключало лимитирование.
+
+        При rate_limit_window=0.5 (или меньше) refill_per_sec становится
+        огромным и токен-бакет пополняется мгновенно — граница безопасности
+        деградирует до «проходить всё» молча. Fail fast на старте настроек,
+        а не тихая деградация в рантайме.
+        """
+        if value < 1:
+            raise ValueError(
+                f"MCP_RATE_LIMIT_WINDOW={value} слишком мало: окно должно быть >= 1 "
+                "секунды (иначе бакет пополняется мгновенно и лимит фактически "
+                "отключён). Задайте MCP_RATE_LIMIT_WINDOW=60 или больше."
+            )
         return value
 
     @field_validator("jwt_algorithm")

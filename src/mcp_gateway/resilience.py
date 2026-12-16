@@ -103,13 +103,18 @@ class CircuitBreaker:
                 # downstream.
                 if is_probe:
                     self._probe_in_flight = False
-                # FIX(cancelled-probe): CancelledError — BaseException, не
+                # FIX(cancelled-probe/2.2): CancelledError — BaseException, не
                 # Exception: отмена probe-задачи (shutdown/timeout вызывающего)
-                # не является отказом downstream и не считается ошибкой. Флаг
-                # уже снят выше, поэтому breaker остаётся в half_open и
-                # следующий вызов снова станет probe'ом — флаг больше не
-                # зависает навсегда.
-                if isinstance(exc, Exception):
+                # не является отказом downstream и НЕ увеличивает _failures —
+                # иначе отмена во время drain роняла бы breaker обратно в open.
+                # Флаг уже снят выше; CancelledError пробрасывается дальше
+                # (raise внизу обработчика): breaker остаётся в half_open, и
+                # следующий вызов снова станет probe'ом — флаг не зависает.
+                if isinstance(exc, asyncio.CancelledError):
+                    logger.debug(
+                        "Circuit breaker '%s': probe отменён вызывающим — не отказ", self.name
+                    )
+                elif isinstance(exc, Exception):
                     self._failures += 1
                     if self._state == "half_open" or self._failures >= self._failure_threshold:
                         self._state = "open"
