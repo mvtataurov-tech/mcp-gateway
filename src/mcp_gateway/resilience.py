@@ -45,7 +45,7 @@ class CircuitBreaker:
     FIX(cancelled-probe): сброс _probe_in_flight гарантирован try/finally —
     отмена probe-задачи (shutdown/timeout вызывающего), даже доставленная на
     ``await self._lock`` внутри except-обработчика, не оставляет флаг залипшим:
-    breaker в half_open не вечno отдаёт CircuitOpenError без попыток восстановления.
+    breaker в half_open не вечно отдаёт CircuitOpenError без попыток восстановления.
     """
 
     def __init__(

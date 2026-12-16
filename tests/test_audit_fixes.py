@@ -101,7 +101,7 @@ def test_n1_ready_status_codes(monkeypatch: pytest.MonkeyPatch) -> None:
         app.include_router(get_health_router(spec_ready=lambda: ready, checks_cache_ttl=0.0))
         return TestClient(app)
 
-    assert app_with(True).get("/health").status_code == 200
+    assert app_with(True).get("/ready").status_code == 200
     assert app_with(False).get("/ready").status_code == 503
     # /health всегда 200 (liveness не трогаем).
     assert app_with(False).get("/health").status_code == 200
@@ -157,7 +157,8 @@ async def test_n2_required_scopes_enforced(
     fixture_spec: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tools, captured, exchange = _hooked_meta_tools(
-        fixture_spec, monkeypatch,
+        fixture_spec,
+        monkeypatch,
         access=FakeAccess(scopes=["something.else"]),
         required_scopes=("mcp.invoke",),
     )
@@ -897,7 +898,9 @@ async def test_n17_parallel_ready_single_probe() -> None:
         await asyncio.sleep(0.05)
 
     app = FastAPI()
-    app.include_router(get_health_router(spec_ready=lambda: True, jwks_probe=probe, checks_cache_ttl=60.0))
+    app.include_router(
+        get_health_router(spec_ready=lambda: True, jwks_probe=probe, checks_cache_ttl=60.0)
+    )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         responses = await asyncio.gather(*(client.get("/ready") for _ in range(8)))
@@ -913,7 +916,7 @@ def test_n18_hint_included_before_cap() -> None:
     full = shape_payload(payload, limit=5, max_chars=10**9)
     assert "hint" in full
     with_hint = len(json.dumps(full, ensure_ascii=False))
-    no_hint = len(json.dumps({k: v for k, v in payload[:5].__class__([]) or [] if False} or {}, ensure_ascii=False))
+    no_hint = len(json.dumps(payload[:5], ensure_ascii=False))
     # Кап между длиной без hint и с hint: после фикса hint учтён → кап срабатывает.
     mid = (no_hint + with_hint) // 2
     result = shape_payload(payload, limit=5, max_chars=mid)
