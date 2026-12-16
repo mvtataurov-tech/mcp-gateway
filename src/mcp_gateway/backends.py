@@ -148,6 +148,16 @@ class RedisTokenCache:
             assert redis_url is not None  # гарантия _require_redis_url (fail fast)
             self._client = RespClient.from_url(redis_url)
 
+    @property
+    def redis_client(self) -> Any:
+        """Внутренний RespClient — для readiness-пробы /ready.
+
+        FIX(3.3): health-router пингует уже открытое соединение бэкенда
+        (одно на процесс) вместо нового RespClient на каждый вызов /ready.
+        Тип Any — как у ``_client`` (возможна инъекция заглушек в тестах).
+        """
+        return self._client
+
     async def get(self, key: str) -> str | None:
         value = await self._client.get(_TOKEN_CACHE_PREFIX + key)
         if isinstance(value, bytes):
@@ -228,7 +238,7 @@ class LocalTokenBucketRateLimiter:
             if allowed:
                 tokens -= 1.0
             # FIX: move_to_end при обновлении существующего ключа — активный
-            # клиент становится "свежим" в LRU-порядке (перезапись значения
+            # клиент становится «свежим» в LRU-порядке (перезапись значения
             # в OrderedDict позицию не меняет).
             if key in self._buckets:
                 self._buckets.move_to_end(key)
@@ -280,6 +290,16 @@ class RedisRateLimiter:
             _require_redis_url(redis_url, "RATE_LIMIT_BACKEND=redis")
             assert redis_url is not None  # гарантия _require_redis_url (fail fast)
             self._client = RespClient.from_url(redis_url)
+
+    @property
+    def redis_client(self) -> Any:
+        """Внутренний RespClient — для readiness-пробы /ready.
+
+        FIX(3.3): health-router пингует уже открытое соединение бэкенда
+        (одно на процесс, общее для per-service лимитеров) вместо нового
+        RespClient на каждый вызов /ready.
+        """
+        return self._client
 
     async def allow(self, key: str, limit: int, window_seconds: float) -> RateLimitDecision:
         # FIX(fractional-windows): clamp max(1.0, ...) молча удваивал окно для

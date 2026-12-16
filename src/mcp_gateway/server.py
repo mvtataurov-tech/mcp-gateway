@@ -419,8 +419,7 @@ def _build_lifespan(
     (session manager) и выполняет очистку ресурсов при остановке.
 
     Возвращаемый тип — фабрика контекст-менеджеров (@asynccontextmanager),
-    а не AsyncIterator: именно такой сигнатуры ждёт FastAPI(lifespan=...).
-    """
+    а не AsyncIterator: именно такой сигнатуры ждёт FastAPI(lifespan=...)."""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[dict[str, Any]]:
@@ -460,6 +459,24 @@ def create_app(
     # пробрасывается в create_server (регистрация legacy/per-service/billing
     # breaker'ов) и в health-router (/ready → 503 при любом open-breaker).
     cb_registry = CircuitBreakerRegistry()
+    # FIX(3.3): redis-бэкенды процесса (RedisTokenCache/RedisRateLimiter) —
+    # /ready пингует уже открытое соединение бэкенда вместо нового RespClient
+    # на каждую проверку; заполняется внутри _build_default_server.
+    redis_backends: list[Any] = []
+
+    def _provide_redis_client() -> Any | None:
+        """Первый RespClient из redis-бэкендов; None — legacy-путь /ready.
+
+        FIX(3.3): соединение принадлежит бэкенду (закрывается его cleanup-стеком);
+        health-router только пингует его под локом RespClient — конкурентно с
+        командами кэша/лимитера это безопасно.
+        """
+        for backend in redis_backends:
+            client = getattr(backend, "redis_client", None)
+            if client is not None:
+                return client
+        return None
+
     if server is None:
 
         async def _build_default_server() -> tuple[FastMCP, dict[str, Any] | None]:
@@ -508,6 +525,15 @@ def create_app(
                         on_error=settings.rate_limit_on_error,
                         metrics=registry,
                     )
+
+            # FIX(3.3): redis-клиенты state-бэкендов — readiness пингует их
+            # соединения (по одному на процесс), а не открывает новое на каждый /ready.
+            for backend in (
+                rl_backend,
+                token_exchange.cache if token_exchange is not None else None,
+            ):
+                if backend is not None:
+                    redis_backends.append(backend)
 
             # Свой RESP-клиент redis-бэкендов + httpx-клиент token exchange —
             # закрываем при остановке (без aclose() объекты пропускаются).
@@ -603,11 +629,14 @@ def create_app(
         services_ready = (spec is not None) or bool(mounted_count)
     # FIX(S3): breaker_registry в readiness — любой open-breaker (downstream не
     # восстанавливается) → /ready 503, K8s выводит pod из балансировки.
+    # FIX(3.3): redis_client_provider — /ready пингует соединение state-бэкенда
+    # вместо нового RespClient на каждую проверку (fallback — legacy-путь).
     app.include_router(
         get_health_router(
             spec_ready=lambda: services_ready,
             jwks_probe=jwks_probe,
             breaker_registry=cb_registry,
+            redis_client_provider=_provide_redis_client,
         )
     )
 
