@@ -37,7 +37,7 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import quote
 
 import httpx
@@ -191,9 +191,7 @@ def _safe_error_detail(code: str | None, raw_description: Any) -> str | None:
         return None
     if code and code in _ERROR_HINTS:
         return None
-    text = "".join(
-        ch for ch in raw_description.strip()[:_DESCRIPTION_LIMIT] if ch.isprintable()
-    )
+    text = "".join(ch for ch in raw_description.strip()[:_DESCRIPTION_LIMIT] if ch.isprintable())
     return text or None
 
 
