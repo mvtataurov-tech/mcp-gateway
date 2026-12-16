@@ -32,7 +32,7 @@ data:
   MCP_RATE_LIMIT_WINDOW: {{ .Values.rateLimit.window | quote }}
   MCP_RATE_LIMIT_ON_ERROR: {{ .Values.rateLimit.onError | quote }}
 
-  # --- Legacy single-spec: auth-пайплайн invoke_operation (N2) ---
+  # --- Legacy single-spec: auth-пайплайн invoke_operation ---
   {{- if not (empty .Values.legacy.audience) }}
   MCP_LEGACY_AUDIENCE: {{ .Values.legacy.audience | quote }}
   {{- end }}

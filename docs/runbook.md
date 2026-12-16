@@ -1,6 +1,6 @@
 # Runbook: как запустить и проверить mcp-gateway
 
-Четыре уровня проверки — от «поднялось» до полного E2E с авторизацией.
+Четыре уровня проверки — от «поднялось» до полного E2E с авторизацией. Установка и настройка — в [`admin-guide.md`](admin-guide.md), коды ошибок — в [разделе расшифровки](admin-guide.md#расшифровка-кодов-ошибок).
 Везде вызовы скриптов через `bash` (файлы без exec-бита).
 
 ---
@@ -55,9 +55,9 @@ curl -si localhost:8080/mcp \
 make smoke            # = bash scripts/smoke.sh
 ```
 
-Что проверяет `scripts/smoke.py` (по пункту на требование недели 2):
+Что проверяет `scripts/smoke.py` :
 
-| # | Проверка | Требование |
+| # | Проверка | Что подтверждает |
 | --- | --- | --- |
 | 1 | `/health`, `/ready → ready` | readiness учитывает смонтированные сервисы |
 | 2 | `POST /mcp` **без** токена → **401** | OAuth 2.1 resource server |
@@ -181,58 +181,38 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/mcp \
 
 ---
 
-## Эксплуатационные заметки (аудит)
+## Эксплуатационные заметки
 
-- Остановка пода: preStop 3 с + `MCP_SHUTDOWN_TIMEOUT` (20 с) укладываются в
-  `terminationGracePeriodSeconds: 40`; при увеличении таймаута поднимайте оба.
-- `/metrics`: задайте `MCP_METRICS_TOKEN` или закройте порт NetworkPolicy
-  (`deploy/k8s/05-networkpolicy.yaml`, подправьте namespace'ы и egress).
-- За балансировщиком обязательно задайте `MCP_TRUSTED_PROXIES` (IP/CIDR), иначе
-  при `MCP_TRUST_PROXY_HEADERS=true` в логе будет предупреждение, а ключ rate
-  limit подделывается заголовком.
-- `/ready` отдаёт 503 при открытом breaker и при пустом кэше JWKS.
-- Проверки перед релизом: `ruff check`, `black --check`, `mypy --strict
-  src/mcp_gateway/`, `pytest`; в CI дополнительно pip-audit и gitleaks.
+- Остановка пода: preStop 3 с и `MCP_SHUTDOWN_TIMEOUT` (20 с) укладываются в `terminationGracePeriodSeconds: 40`; при увеличении таймаута поднимайте оба значения.
+- `/metrics`: задайте `MCP_METRICS_TOKEN` или закройте порт NetworkPolicy (`deploy/k8s/05-networkpolicy.yaml`; поправьте namespace'ы и egress, при нестандартных портах правьте разрешения).
+- За балансировщиком задайте `MCP_TRUSTED_PROXIES` (IP/CIDR). Иначе при `MCP_TRUST_PROXY_HEADERS=true` ключ rate limit подделывается заголовком (на старте предупреждение).
+- В production `MCP_READY_VERBOSE_ERRORS=false` (в манифестах так): `/ready` не раскрывает имена сервисов.
+- `MCP_ALLOWED_HOSTS` проверяет также `MCP_TOKEN_EXCHANGE_URL` и `MCP_OIDC_JWKS_URL`.
+- Пароль и пользователь в `MCP_REDIS_URL` задаются в процентной записи (`p%40ss` для `p@ss`).
+- Проверки перед релизом: `ruff check`, `black --check`, `mypy --strict`, `pytest`; в CI дополнительно pip-audit и gitleaks.
+
+## /ready: degraded и breaker'ы
+
+- `/ready` отдаёт 503 при пустом кэше JWKS и при открытом breaker сервиса из `MCP_READY_REQUIRED_SERVICES`. Для прочих сервисов ответ 200 с `"degraded": [...]`. Если список пуст, любой открытый breaker даёт 503: при нескольких сервисах задайте список, иначе один сервис выводит из балансировки все поды.
+- На сервис два breaker'а: `<service>` (обмен токена) и `<service>:http` (HTTP-вызов); в `MCP_READY_REQUIRED_SERVICES` указывается имя сервиса.
+- HTTP 500 breaker не открывает (только 502/503/504); `MCP_CB_COUNT_500=true` включает счёт 500.
+- Сервисы с недоступной спекой перемонтируются в фоне (повтор через 15 с, интервал удваивается до 300 с); смотрите логи `retry_mount`.
+- 503 с `Retry-After` на `/mcp` означает недоступный JWKS; 429 — сработал лимит неудачных попыток auth.
 
 ## Troubleshooting
 
 | Симптом | Причина / что смотреть |
 | --- | --- |
-| `/mcp` → 401 с валидным токеном | не совпал `aud` (`MCP_RESOURCE_AUDIENCE`) или `iss` (`MCP_OIDC_ISSUER_URL`, без trailing slash); лог gateway: «JWT не подтверждён ни одним ключом» |
-| `/mcp` → 401, JWKS задан, но токен свежий | рассинхрон часов (>leeway) или IdP отдаёт другой `kid` — rotation fallback пробует все ключи кэша, TTL кэша `MCP_JWKS_CACHE_TTL` |
-| Сервисный вызов без `Authorization` внизу | в логах «Token exchange не настроен» → не заданы все три `MCP_TOKEN_EXCHANGE_*`; или dev-mode passthrough (нет auth-контекста) |
-| `/ready → not_ready` (HTTP **503**) | нет ни legacy-спеки, ни смонтированных сервисов (все спеки битые); либо JWKS/Redis недоступен. K8s httpGet-проба видит 503 и не пускает трафик |
-| Warning на старте «Redis … без TLS» | `backend=redis` и `MCP_REDIS_URL` не `rediss://`: токены в Redis plaintext. Включите TLS + ACL + сетевую изоляцию (docs/state-backends.md, N14) |
-| `invoke_operation → legacy_audience_missing` | token exchange настроен, но `MCP_LEGACY_AUDIENCE` не задан — fail closed. Задайте audience legacy-сервиса (N2) |
-| `rate_limit_backend_unavailable` | Redis лимитера лёг при `MCP_RATE_LIMIT_ON_ERROR=fail_closed`. Проверьте Redis; `fail_open` — осознанное послабление (N6) |
-| Сервис пропущен при старте | «Сервис … пропущен: спека недоступна» — spec_path/spec_url; см. `reports/smoke-gateway.log` |
-| Smoke падает на проверке 5 | мок получил токен, но не тот aud/scope → политики в `examples/services.local.yaml`; смотреть `downstream_auth` в ответе и лог dev-idp (`POST /token grant=… aud=…`) |
-| Порт занят | `GATEWAY_PORT/ORDERS_PORT/CUSTOMERS_PORT/IDP_PORT` — env для smoke.sh |
-
-## /ready: degraded и открытые breaker'ы
-
-- Открытый breaker сервиса из `MCP_READY_REQUIRED_SERVICES` → 503; для прочих сервисов
-  ответ 200 с `"degraded": [...]`. Если список пуст, любой открытый breaker даёт 503.
-- Два breaker'а на сервис: IdP-обмен и HTTP-вызов (метрика `circuit_breaker`).
-- Сервисы с недоступной спекой перемонтируются в фоне; смотрите логи `retry_mount`.
-- Ошибка 503 `Retry-After` на /mcp означает недоступный JWKS; 429 — сработал лимит неудачных попыток auth.
-- `token_exchange_not_configured`: задайте `MCP_TOKEN_EXCHANGE_URL` и клиентские данные.
-- NetworkPolicy `05-networkpolicy.yaml` разрешает egress 443 и приватные сети; при нестандартных портах правьте.
-
-## Аудит-3: эксплуатация
-
-- Имена breaker'ов: `<service>` (обмен токена) и `<service>:http` (HTTP-вызов); в `MCP_READY_REQUIRED_SERVICES` указывайте имя сервиса.
-- HTTP 500 не открывает breaker (только 502/503/504); `MCP_CB_COUNT_500=true` возвращает прежнее поведение.
-- При нескольких сервисах задайте `MCP_READY_REQUIRED_SERVICES`, иначе открытый breaker любого сервиса даёт `/ready` 503 на всех подах (на старте предупреждение).
-- `MCP_ALLOWED_HOSTS` проверяет также `MCP_TOKEN_EXCHANGE_URL` и `MCP_OIDC_JWKS_URL`.
-- В production задавайте `MCP_READY_VERBOSE_ERRORS=false` (в манифестах так и есть; при true на старте предупреждение).
-
-## Аудит-4: эксплуатация
-
-- Спека с YAML-алиасами, раздувающимися свыше 1 000 000 узлов, циклом или глубиной > 64 отклоняется при загрузке (в логе «YAML-бомба»); сервис пропускается и перемонтируется фоном.
-- `MCP_OPENAPI_SPEC_URL` и `spec_url` сервисов: только https (кроме `MCP_ALLOW_INSECURE_URLS=true`), хост должен входить в `MCP_ALLOWED_HOSTS`.
-- Header-параметры спеки вроде `X-Forwarded-For` или `X-User-Id` шлюз не передаёт (ошибка `invalid_header_param`); свой список — `MCP_FORBIDDEN_HEADERS`. Те же заголовки убираются из спеки для сгенерированных инструментов: такие параметры в их схему не попадают.
-- Тело входящего запроса больше `MCP_MAX_REQUEST_BYTES` (по умолчанию 1 МиБ) отклоняется с 413; тело без Content-Length (chunked) буферизуется до лимита и при превышении не передаётся приложению; при необходимости больших тел увеличьте значение или задайте 0 и ограничьте размер на ingress.
-- Пароль и имя пользователя в `MCP_REDIS_URL` задаются в процентной записи (`p%40ss` для `p@ss`) и декодируются при подключении.
-- Ответ IdP с JWKS без ключей не заменяет непустой кэш ключей; при `MCP_READY_VERBOSE_ERRORS=false` `/ready` не раскрывает имена сервисов.
-- Кэш обменных токенов учитывает `azp`/`client_id` и `scope` исходного токена: токены одного `sub` с разными клиентом или правами не делят обменный токен.
+| `/mcp` → 401 с валидным токеном | Не совпал `aud` (`MCP_RESOURCE_AUDIENCE`) или `iss` (`MCP_OIDC_ISSUER_URL`, без завершающего слэша); в логе «JWT не подтверждён ни одним ключом» |
+| `/mcp` → 401 при свежем токене | Рассинхрон часов (больше `MCP_JWT_LEEWAY`) или IdP отдаёт новый `kid`; кэш ключей обновляется по `MCP_JWKS_CACHE_TTL` или при неизвестном `kid` |
+| Сервисный вызов без `Authorization` | «Token exchange не настроен»: заданы не все три `MCP_TOKEN_EXCHANGE_*`, либо dev-режим |
+| `/ready` → 503 `not_ready` | Нет ни спеки, ни смонтированных сервисов (все спеки битые); JWKS или Redis недоступны |
+| Предупреждение «Redis … без TLS» | `backend=redis` и URL не `rediss://`: токены в Redis хранятся без шифрования; включите TLS, ACL и сетевую изоляцию ([state-backends](state-backends.md)) |
+| `legacy_audience_missing` | Token exchange настроен, но `MCP_LEGACY_AUDIENCE` не задан: вызов отклоняется. Задайте audience legacy-сервиса |
+| `rate_limit_backend_unavailable` | Redis лимитера недоступен при `MCP_RATE_LIMIT_ON_ERROR=fail_closed`. Проверьте Redis; `fail_open` — осознанное послабление |
+| `invalid_header_param` | Спека объявляет запрещённый header-параметр (`X-Forwarded-For`, `X-User-Id` и т. п.); список — `MCP_FORBIDDEN_HEADERS` |
+| 413 на `/mcp` | Тело больше `MCP_MAX_REQUEST_BYTES` (1 МиБ); chunked-тело буферизуется до лимита. Увеличьте значение или задайте 0 и ограничьте размер на ingress |
+| Сервис пропущен при старте | «Сервис … пропущен: спека недоступна»: проверьте `spec_path`/`spec_url`. Спека с YAML-бомбой (больше 1 000 000 узлов, цикл, глубина больше 64) отклоняется |
+| `spec_url` не загружается | Только https (кроме `MCP_ALLOW_INSECURE_URLS=true`), хост должен входить в `MCP_ALLOWED_HOSTS` |
+| Smoke падает на проверке 5 | Мок получил не тот `aud` или scope: политики в `examples/services.local.yaml`, поле `downstream_auth` в ответе и лог dev-idp |
+| Порт занят | `GATEWAY_PORT`, `ORDERS_PORT`, `CUSTOMERS_PORT`, `IDP_PORT` для `smoke.sh` |

@@ -25,9 +25,9 @@ spec:
         app: mcp-gateway
         app.kubernetes.io/name: mcp-gateway
     spec:
-      # FIX(audit5-3): токен ServiceAccount шлюзу не нужен (API Kubernetes не используется).
+      # токен ServiceAccount шлюзу не нужен (API Kubernetes не используется).
       automountServiceAccountToken: false
-      # FIX(B9): preStop (3с) + MCP_SHUTDOWN_TIMEOUT (20с) + запас.
+      # preStop (3с) + MCP_SHUTDOWN_TIMEOUT (20с) + запас.
       terminationGracePeriodSeconds: 40
       securityContext:
         runAsNonRoot: true
