@@ -1,13 +1,16 @@
 # mcp-gateway
 
-MCP-сервер для интеграции внутренних микросервисов компании с LLM-агентами.
+MCP-сервер для интеграции внутренних микросервисов компании с LLM-агентами:
+шлюз, который превращает OpenAPI-спеки сервисов в MCP-инструменты и пропускает
+вызовы агентов **от имени пользователя** (on-behalf-of), не выдавая вниз общий
+статический токен.
 
 - Читает OpenAPI-спеки внутренних сервисов и динамически создаёт MCP-инструменты
   через **`FastMCP.from_openapi`** (парсинг спеки, резолв `$ref` и генерацию схем
   делает fastmcp — своего парсера нет).
 - Прямыми инструментами становятся только эндпоинты с тегом `agent`; длинный хвост
   доступен через meta-tools (`search_operations` / `describe_operation` /
-  `invoke_operation`) и курированные tools (`whoami` / `list_services`).
+  `invoke_operation`) и курированные tools (`whoami` / `list_services`, billing).
 - **OAuth 2.1 resource server**: входящий Bearer валидируется по JWKS IdP
   (iss/aud/exp), защиту на транспортном уровне делает fastmcp (`FastMCP(auth=...)`).
 - **On-behalf-of вызовы вниз**: каждый сервис получает обменный токен
@@ -16,7 +19,8 @@ MCP-сервер для интеграции внутренних микросе
 - **Redis — опциональный backend, не зависимость**: token cache
   (`none|memory|redis`), rate limit (`off|local|redis`), circuit breaker local
   per-pod. Redis-free baseline (memory/local) работает полностью без него;
-  `/ready` проверяет Redis только при явном `backend=redis`.
+  `/ready` проверяет Redis только при явном `backend=redis`. Свой минимальный
+  async RESP2-клиент (`resp_client.py`) — пакета `redis` в зависимостях нет.
   Подробности и trade-off'ы — [`docs/state-backends.md`](docs/state-backends.md).
 - Работает в Kubernetes как stateless-приложение (несколько реплик,
   Streamable HTTP `stateless_http=True`, без sticky sessions).
@@ -43,8 +47,159 @@ make dev       # локальный запуск (нужен источник с
 | Путь | Назначение |
 | --- | --- |
 | `/mcp` | Streamable HTTP транспорт MCP (stateless, Bearer-защита) |
-| `GET /health` | Liveness probe (процесс; Redis никогда не проверяет) |
-| `GET /ready` | Readiness probe (спека загружена/сервисы смонтированы + JWKS; Redis — только при backend=redis). **HTTP 503 при `not_ready`**, 200 при `ready` — K8s httpGet-проба видит статус-код |
+| `GET /health` | Liveness probe (процесс; Redis никогда не проверяет — иначе рестарт Redis ронял бы pod'ы по liveness) |
+| `GET /ready` | Readiness probe: спека загружена/сервисы смонтированы + circuit breaker'ы (503 при любом open) + JWKS; Redis — только при backend=redis. **HTTP 503 при `not_ready`**, 200 при `ready` — K8s httpGet-проба видит статус-код |
+| `GET /metrics` | JSON-снимок in-process метрик: counters / latency / gauges (включая состояние circuit breaker'ов) |
+
+## Как это работает
+
+```text
+Агент ──Bearer(aud=mcp-gateway)──▶ /mcp
+        fastmcp auth-middleware: 401 без Bearer; GatewayAuthProvider.verify_token
+        (JWKS IdP: kty=RSA-фильтр, RS256-pin, iss/aud/exp + leeway) → claims в contextvar
+
+tool call (per-service hook / DownstreamExecutor):
+        1. REQUIRED_SCOPES gate — хотя бы один обязательный scope gateway'а
+        2. Rate limit по ключу вызывающего: client_id → sub:<sub> → ip:<addr>
+           [off|local|redis; redis = атомарный Lua EVAL INCR+EXPIRE]
+        3. Scopes по методу: GET/HEAD → scopes_read, остальные → scopes_write
+        4. TokenExchangeClient(subject=входящий токен, audience=<сервиса>)
+           через circuit breaker + retry; tenant из claims — в ключ кэша
+        5. TokenCache none/memory/redis (ключ = hash(sub/client_id|audience|scopes|tenant))
+        → Authorization: Bearer <service-token> на запрос к сервису
+```
+
+Без `MCP_OIDC_JWKS_URL` сервер стартует в dev-mode без Bearer-защиты
+(требует явного `MCP_DEV_MODE=true`, иначе fail fast). Без
+`MCP_TOKEN_EXCHANGE_*` вызовы сервисам идут без Bearer (passthrough).
+
+Полная схема auth flow, таблица токенов, настройка IdP и чеклист добавления
+микросервиса — [`docs/auth.md`](docs/auth.md); backends и гарантии без Redis —
+[`docs/state-backends.md`](docs/state-backends.md).
+
+## Безопасность и проверки
+
+Сводная карта защит — где что Enforcement'ится:
+
+| Уровень | Защита | Реализация |
+| --- | --- | --- |
+| Транспорт `/mcp` | 401 без Bearer, `WWW-Authenticate` | fastmcp auth-middleware (`FastMCP(auth=...)`) |
+| Валидация JWT | RS256-pin, iss/aud/exp, обязательный `exp`, leeway | `auth.py: GatewayAuthProvider.verify_token` |
+| Algorithm confusion | whitelist RS*/ES* в настройках + `kty == "RSA"` до парсинга JWK | `config.py` (валидатор) + `auth.py:_parse_jwk` |
+| Identity вызывающего | client_id → `sub:` → `ip:`, без общего «anonymous»-бакета | `downstream.py: resolve_caller_key` + IP-middleware в `server.py` |
+| Rate limit | fixed-window, атомарный Lua EVAL (INCR+EXPIRE) | `backends.py: RedisRateLimiter` + `resp_client.eval` |
+| Scopes gateway'а | хотя бы один из `MCP_REQUIRED_SCOPES` до похода к IdP/downstream | hook в `downstream.py`, gate в `executor.py` |
+| Вызовы вниз | обменный токен с audience/scopes конкретного сервиса (RFC 8693) | `token_exchange.py` |
+| Устойчивость | circuit breaker per-service + probe-safe half_open, retry только transport/5xx | `resilience.py` |
+| Readiness | любой open-breaker → `/ready` 503 (K8s выводит pod из балансировки) | `CircuitBreakerRegistry` + `health.py` |
+| Input hygiene | route maps (internal/admin/health, DELETE), quote path-параметров, кап спеки | `route_maps.py`, `meta_tools.py`, `spec_loader.py` |
+| Output hygiene | кап ответа, лимиты списков, redaction ошибок IdP/downstream | `shaping.py`, `token_exchange.py` |
+
+### Входящая защита (`/mcp`) — OAuth 2.1 resource server
+
+- **Bearer-токен** валидируется по JWKS вашего IdP: `iss` + `aud`
+  (`MCP_RESOURCE_AUDIENCE`) + `exp` (обязателен, `options={"require": ["exp"]}`)
+  с допуском clock skew (`MCP_JWT_LEEWAY`).
+- **Algorithm confusion закрыт с трёх сторон**:
+  1. whitelist асимметричных алгоритмов в `Settings` — `none` и симметричные HS*
+     запрещены на этапе конфигурации (иначе HMAC-подпись «публичным ключом»);
+  2. явная фильтрация `kty == "RSA"` **до** `RSAAlgorithm.from_jwk` — EC/oct/JW*
+     ключи из JWKS отсекаются явно, а не по исключению pyjwt;
+  3. принимается только `RSAPublicKey` (JWKS с приватными компонентами d/p/q —
+     аномалия) + algorithm pinning при декодировании (`algorithms=[RS256]`).
+- **JWKS-кэш**: TTL (`MCP_JWKS_CACHE_TTL`), ключи конвертируются один раз на
+  fetch/ротацию (не на каждый запрос); backoff 10s при сбое fetch'а (защита от
+  JWKS storm при недоступном IdP); неизвестный `kid` → ровно один принудительный
+  refresh, rate-limited от шторма случайных kid.
+- **Fail-fast конфигурации** (вместо тихой деградации):
+  - `auth_enabled=true` без JWKS-URL → требует явного `MCP_DEV_MODE=true`;
+  - JWKS задан, но issuer пуст → fail fast (иначе проверка `iss` молча отключается);
+  - backend=redis без URL → fail fast (silent fallback запрещён — меняется
+    семантика лимита/кэша).
+
+### Идентификация вызывающего и rate limiting
+
+- **Ключ rate-limiter'а**: `client_id` → `sub:<sub>` → `ip:<addr>`. IP клиента
+  ставит http-middleware из Starlette Request в contextvar. Значения-плейсхолдеры
+  (`""`, `unknown`, `anonymous`) identity **не считаются** — общий бакет не
+  позволяет одному атакующему исчерпать квоту всех. Валидный JWT без identity и
+  без IP отклоняется (`UnidentifiableCallerError` → error-dict для LLM).
+- **Backend'ы**: `off` (не лимитим) | `local` (per-pod token bucket; effective
+  global ≈ limit × replicas — не точный security boundary) | `redis` (точный
+  distributed fixed-window).
+- **Атомарность в Redis**: INCR + условный EXPIRE одним Lua-скриптом через EVAL —
+  между командами нет точки обрыва соединения, «вечные» ключи без TTL исключены;
+  EVAL не ретраится после отправки в сокет (INCR не идемпотентен). Дробные окна:
+  `math.floor` для номера окна, `math.ceil(window)+1` для TTL.
+- **Политика при сбое backend'а** (`MCP_RATE_LIMIT_ON_ERROR`): `fail_closed`
+  (дефолт — лимитер это граница безопасности, вызов не пропускаем) | `fail_open`
+  (пропустить + warning + counter `rate_limit_backend_errors_total`).
+
+### Исходящие вызовы (on-behalf-of) — RFC 8693 token exchange
+
+- **Обменный токен на каждый сервис**: `subject_token` = входящий Bearer
+  пользователя, `audience` = из политики сервиса, scopes по методу
+  (GET/HEAD → `scopes_read`, остальные → `scopes_write`). Downstream никогда не
+  видит входящий токен пользователя и не получает общий статический.
+- **REQUIRED_SCOPES gate** до похода к IdP: у вызывающего должен быть хотя бы один
+  из `MCP_REQUIRED_SCOPES` (иначе `InsufficientScopesError` с actionable-подсказкой).
+- **Кэш обменных токенов** (`none|memory|redis`): ключ = hash(`sub/client_id` |
+  audience | scopes | tenant) — сам subject-токен в ключ не входит; TTL =
+  `min(expires_in − safety_margin, max_ttl)` (почти истёкший токен не отдаётся);
+  протухшая запись удаляется из кэша **до** похода в IdP (stale eviction);
+  токен без sub/client_id кэшируется в обход (cache bypass — анти-thrashing при
+  ротации JWT). Сбой кэша не валит gateway: warning + метрика, прямой exchange.
+- **Аутентификация клиента перед IdP** (`MCP_TOKEN_EXCHANGE_CLIENT_AUTH`):
+  `client_secret_basic` (дефолт) | `client_secret_post` (dev);
+  `private_key_jwt`/mTLS — интерфейс готов, реализация на неделе 3+.
+- **Гигиена ошибок IdP**: в текст ошибки попадают только поля `error` /
+  `error_description` из JSON (не сырое тело — защита от утечки stack trace и
+  токенов); 5xx и 429 помечаются retryable (грант идемпотентен), прикладные 4xx
+  не ретраятся.
+
+### Устойчивость: circuit breaker, retry, readiness
+
+- **Circuit breaker** per-service (+ legacy + billing-executor): closed → open
+  после `cb_failure_threshold` ошибок подряд → half_open probe через
+  `cb_recovery_seconds`. Переход и захват probe атомарны под `asyncio.Lock`:
+  ровно один probe-запрос, остальные получают `CircuitOpenError` (нет thundering
+  herd на упавший downstream); отмена probe (shutdown/timeout) не считается
+  отказом и не «залипает» флагом.
+- **Retry**: экспоненциальный backoff, повторяются только транспортные ошибки и
+  5xx/429 IdP; HTTP-вызовы вниз — retry только для идемпотентных GET/HEAD.
+- **Breaker-aware readiness**: `CircuitBreakerRegistry` агрегирует состояния всех
+  breaker'ов процесса; любой breaker в состоянии `open` → `/ready` отдаёт
+  **503 Service Unavailable**, и Kubernetes выводит pod из балансировки, направляя
+  трафик на здоровые реплики (`half_open` — штатный probe, отказом не считается).
+  Downstream живым вызовом не пингуется (иначе readiness-пробы роняли бы API);
+  состояние видно в gauge `circuit_breaker` метрик `/metrics`.
+
+### Input/output hygiene
+
+- **Route maps**: `/(internal|admin|health)/*`, методы DELETE/TRACE/OPTIONS и
+  нетегированный хвост — вне прямых tools (хвост доступен через
+  `invoke_operation`); `expose_destructive: false` в политике сервиса не
+  публикует destructive-эндпоинты как tools.
+- **Инъекция через path-параметры**: значения кодируются (`quote(safe="")`) —
+  `../admin`, `?x=1`, `#fragment` не меняют путь/query downstream'а;
+  неразрешённые placeholder'ы → ошибка, а не запрос с `{...}` в URL.
+- **Капы ответов**: `MCP_MAX_RESPONSE_CHARS` (трuncation + hint), лимиты списков
+  клампятся (`page_limit`, дефолт/границы из настроек), ошибки форматируются
+  redacted-структурой с капом detail.
+- **Лимит размера спеки** (`MAX_SPEC_BYTES`) — защита от раздутого файла/URL.
+- **Гигиена логов**: токены и bulk-значения не логируются (только имена команд,
+  ключи, префиксы cache-key); per-key диагностика JWKS — один раз на fetch;
+  финальный результат верификации JWT — одна запись на запрос.
+
+### Секреты и Redis
+
+- `MCP_TOKEN_EXCHANGE_CLIENT_SECRET` — **только env / K8s Secret** (в коде и
+  `.env.example` пустой плейсхолдер); в логах не фигурирует.
+- **TLS**: warning при старте, если backend=redis и URL без `rediss://`
+  (обменные токены лежат plaintext — нужны ACL/TLS и сетевая изоляция).
+- **Redis ACL**: двухаргументный `AUTH username password`; credentials не логируются.
+- **Нет silent fallback** между backend'ами: смена backend'а меняет семантику
+  (глобальный vs per-pod) — это явный выбор в конфигурации, а не деградация.
 
 ## Скрипты: тесты, сборка, деплой
 
@@ -59,6 +214,10 @@ bash scripts/test.sh --lint-only  # только линтеры
 bash scripts/test.sh --no-lint    # только pytest
 bash scripts/test.sh -k auth      # аргументы прокидываются в pytest
 ```
+
+Покрытие включает конкурентные тесты race conditions (`tests/test_race_conditions.py`:
+thundering herd breaker'а, sharded locks кэша, атомарность EVAL-лимитера — через
+`asyncio.gather`) и точечные фиксы аудита N1–N20 (`tests/test_audit_fixes.py`).
 
 ### Сборка — `scripts/build.sh`
 
@@ -95,31 +254,11 @@ Helm-чарт `deploy/helm/mcp-gateway` — тот же деплой чарто�
 
 ### CI/CD
 
-- `ci.yml` — push в main + PR: lint, тесты (junit-артефакт), docker build.
+- `ci.yml` — push в main + PR: lint (ruff + black + mypy strict), тесты
+  (junit-артефакт), docker build.
 - `release.yml` — тег `v*`: тесты → buildx push в ghcr (`TAG=${GITHUB_REF_NAME#v}`)
   → деплой, если включён repo variable `K8S_DEPLOY_ENABLED=true`
   (нужны secrets `KUBE_CONFIG`, `MCP_TOKEN_EXCHANGE_CLIENT_SECRET`).
-
-### Авторизация (неделя 2)
-
-```text
-Агент ──Bearer(aud=mcp-gateway)──▶ /mcp
-        fastmcp: GatewayAuthProvider.verify_token (JWKS IdP, iss/aud/exp)
-        tool call → get_access_token() в contextvar
-downstream hook / DownstreamExecutor:
-        RateLimiter(client_id) [off|local|redis] → scopes(read|write по методу)
-        → TokenExchangeClient(subject=входящий токен, audience=<сервиса>)
-        → TokenCache none/memory/redis (ключ = hash(sub/client_id)|audience|scopes|tenant)
-        → Authorization: Bearer <service-token> на запрос к сервису
-```
-
-Без `MCP_OIDC_JWKS_URL` сервер стартует в dev-mode без Bearer-защиты
-(предупреждение в лог). Без `MCP_TOKEN_EXCHANGE_*` вызовы сервисам идут
-без Bearer (passthrough).
-
-Полная схема auth flow, таблица токенов, настройка IdP и чеклист добавления
-микросервиса — [`docs/auth.md`](docs/auth.md); backends и гарантии без Redis —
-[`docs/state-backends.md`](docs/state-backends.md).
 
 ### Локальная проверка auth flow — `scripts/check_auth_flow.py`
 
@@ -137,20 +276,25 @@ make check-auth   # или uv run python scripts/check_auth_flow.py [--keep-aliv
 
 ```yaml
 services:
-  - name: orders
-    base_url: http://orders.internal
-    audience: orders-api        # aud обменного токена для сервиса
-    spec_path: ./specs/orders.yaml
-    scopes_read: [orders.read]
-    scopes_write: [orders.write, orders.refund]
-    timeout: 15.0
+  - name: billing
+    base_url: https://billing.internal.example
+    audience: api://billing                # aud обменного токена для сервиса
+    spec_path: specs/billing.openapi.yaml  # pinned-спека (файл в образе)
+    scopes_read: [billing.read]            # GET/HEAD → эти scopes обмена
+    scopes_write: [billing.write]          # остальные методы → эти scopes
+    api_version: "2024-11-01"              # скрытый заголовок X-API-Version
+    timeout: 20.0
     max_retries: 2
-    cb_failure_threshold: 5     # circuit breaker
-    cb_recovery_seconds: 30.0
+    rate_limit_per_minute: 120             # override MCP_RATE_LIMIT_RPM
+    cb_failure_threshold: 5                # circuit breaker
+    cb_recovery_seconds: 60.0
+    expose_destructive: false              # DELETE не публикуется как tool
 ```
 
-Каждый сервис — отдельный `FastMCP.from_openapi`, смонтированный в корень
-через `mount("/<name>", ...)`.
+Каждый сервис — отдельный `FastMCP.from_openapi` со своим httpx-клиентом
+(auth-hook с audience/scopes этого сервиса), смонтированный в корень через
+`mount(server, prefix="<name>")`. Сломанная спека одного сервиса пропускает
+только его (warning в лог). Валидация политик fail fast: имя/URL/числовые поля.
 
 ### Route maps: какие эндпоинты становятся инструментами
 
@@ -166,37 +310,48 @@ services:
 ### Настройки (переменные окружения, префикс `MCP_`)
 
 Полный пример — [`.env.example`](.env.example). Поля state backends принимают
-также имена без префикса (`TOKEN_CACHE_BACKEND`, `REDIS_URL`).
+также имена без префикса (`TOKEN_CACHE_BACKEND`, `RATE_LIMIT_BACKEND`,
+`REDIS_URL`, …) — `AliasChoices` в `config.py`.
 
 | Переменная | По умолчанию | Описание |
 | --- | --- | --- |
 | `MCP_HOST` / `MCP_PORT` | `0.0.0.0` / `8080` | uvicorn |
-| `MCP_OPENAPI_SPEC_PATH` / `_URL` | — | Legacy single-spec путь |
-| `MCP_REDIS_URL` | `None` | Redis — **опциональный**; нужен только при backend=redis (fail fast без него) |
 | `MCP_LOG_LEVEL` | `INFO` | Уровень логирования |
+| `MCP_OPENAPI_SPEC_PATH` / `_URL` | — | Legacy single-spec путь |
 | `MCP_MAX_RESPONSE_CHARS` | `16000` | Кап ответа шейпера |
 | `MCP_DEFAULT_LIST_LIMIT` | `20` | Лимит элементов списка |
 | `MCP_REQUEST_TIMEOUT` | `30.0` | Таймаут запросов к бэкендам, сек |
+| **Входящий Bearer (OAuth 2.1)** | | |
 | `MCP_AUTH_ENABLED` | `true` | Bearer-защита /mcp |
-| `MCP_OIDC_ISSUER_URL` | — | iss для проверки |
-| `MCP_OIDC_JWKS_URL` | — | JWKS IdP (без неё — dev-mode) |
+| `MCP_OIDC_ISSUER_URL` | — | iss для проверки (обязателен при заданном JWKS) |
+| `MCP_OIDC_JWKS_URL` | — | JWKS IdP (без неё — только dev-mode) |
 | `MCP_RESOURCE_AUDIENCE` | `mcp-gateway` | aud входящего токена |
-| `MCP_JWT_ALGORITHM` | `RS256` | Алгоритм подписи |
+| `MCP_JWT_ALGORITHM` | `RS256` | Алгоритм подписи; whitelist RS*/ES* (запрет `none`/HS*) |
 | `MCP_JWKS_CACHE_TTL` | `300` | TTL кэша JWKS, сек |
 | `MCP_JWT_LEEWAY` | `30` | Clock skew допуск, сек |
-| `MCP_TOKEN_EXCHANGE_URL` | — | Token endpoint IdP (RFC 8693) |
+| `MCP_DEV_MODE` | `false` | Явное подтверждение dev-mode: auth без JWKS-URL |
+| `MCP_REQUIRED_SCOPES` | — | Scopes, обязательные для вызова tools (comma-separated; пусто = не проверять) |
+| **Token exchange (RFC 8693)** | | |
+| `MCP_TOKEN_EXCHANGE_URL` | — | Token endpoint IdP |
 | `MCP_TOKEN_EXCHANGE_CLIENT_ID` | — | Client id гейтвея у IdP |
 | `MCP_TOKEN_EXCHANGE_CLIENT_SECRET` | — | **Секрет: только env/K8s Secret** |
-| `MCP_TOKEN_CACHE_BACKEND` | `memory` | Кэш обменных токенов: none \| memory \| redis |
+| `MCP_TOKEN_EXCHANGE_CLIENT_AUTH` | `basic` | `basic` \| `post`; private_key_jwt/mtls — заглушки (неделя 3+) |
+| **Кэш обменных токенов** | | |
+| `MCP_TOKEN_CACHE_BACKEND` | `memory` | none \| memory \| redis |
 | `MCP_TOKEN_CACHE_MAX_ENTRIES` | `5000` | Граница memory-кэша (LRU) |
 | `MCP_TOKEN_CACHE_SAFETY_MARGIN_SECONDS` | `30` | TTL кэша = expires_in − margin |
 | `MCP_TOKEN_CACHE_MAX_TTL_SECONDS` | `300` | Потолок TTL кэша обменных токенов |
-| `MCP_RATE_LIMIT_BACKEND` | `local` | off \| local (per-pod) \| redis (distributed) |
-| `MCP_CIRCUIT_BREAKER_BACKEND` | `local` | Circuit breaker per-pod |
+| **Rate limit** | | |
+| `MCP_RATE_LIMIT_BACKEND` | `local` | off \| local (per-pod) \| redis (distributed, атомарный Lua EVAL) |
+| `MCP_RATE_LIMIT_RPM` | `120` | Запросов вниз в минуту на вызывающего |
+| `MCP_RATE_LIMIT_WINDOW` | `60` | Окно rate limit, сек (дробные поддерживаются) |
+| `MCP_RATE_LIMIT_ON_ERROR` | `fail_closed` | Сбой backend'а: `fail_closed` \| `fail_open` (+ метрика) |
+| **Circuit breaker / Redis** | | |
+| `MCP_CIRCUIT_BREAKER_BACKEND` | `local` | Circuit breaker per-pod (всегда local) |
+| `MCP_REDIS_URL` | `None` | Redis — **опциональный**; нужен только при backend=redis (fail fast без него); `rediss://` — TLS |
+| **Per-service политики** | | |
 | `MCP_SERVICES_CONFIG_PATH` | — | YAML per-service политик |
-| `MCP_RATE_LIMIT_RPM` | `120` | Запросов вниз в минуту на client_id |
-| `MCP_RATE_LIMIT_WINDOW` | `60` | Окно rate limit, сек |
-| `MCP_RATE_LIMIT_ON_ERROR` | `fail_closed` | Сбой backend'а лимитера: `fail_closed` (ошибка вызывающему) \| `fail_open` (пропустить + warning + counter) |
+| **Legacy single-spec auth-пайплайн** | | |
 | `MCP_LEGACY_AUDIENCE` | — | Audience обменного токена legacy-сервиса; без неё при настроенном exchange `invoke_operation` fail closed |
 | `MCP_LEGACY_SCOPES_READ` | `read` | Scopes legacy для GET/HEAD (comma-separated) |
 | `MCP_LEGACY_SCOPES_WRITE` | `write` | Scopes legacy для остальных методов (comma-separated) |
@@ -225,31 +380,32 @@ make check-auth    # auth flow end-to-end в одном процессе (шаг
 
 ## Структура проекта
 
-```text
-.
+```text.
 ├── src/
 │   └── mcp_gateway/
-│       ├── server.py          # корень: auth + meta/curated tools + mount, /mcp
-│       ├── config.py          # настройки через pydantic-settings (factory)
-│       ├── backends.py        # TokenCache/RateLimiter: none/memory/local/redis [н.2+]
-│       ├── spec_loader.py     # загрузка спеки из файла/URL (yaml/json)
+│       ├── server.py          # корень: auth + meta/curated tools + mount, /mcp,
+│       │                      #   IP-middleware и CircuitBreakerRegistry в create_app
+│       ├── config.py          # настройки через pydantic-settings (factory, fail-fast)
+│       ├── backends.py        # TokenCache/RateLimiter: none/memory/local/redis + Lua EVAL
+│       ├── resp_client.py     # свой минимальный async RESP2-клиент (GET/SET/DEL/INCR/EVAL…)
+│       ├── spec_loader.py     # загрузка спеки из файла/URL (yaml/json, лимит размера)
 │       ├── preprocess.py      # гигиена контекста: description/enum/x-*
 │       ├── index.py           # плоский индекс эндпоинтов + поиск
 │       ├── route_maps.py      # BASE_ROUTE_MAPS (общие для всех from_openapi)
 │       ├── meta_tools.py      # search/describe/invoke_operation
-│       ├── curated_tools.py   # whoami / list_services          [неделя 2]
-│       ├── billing_tools.py   # курированные tools billing'а    [неделя 2]
-│       ├── executor.py        # DownstreamExecutor: per-request auth [н.2]
-│       ├── shaping.py         # шейпер ответов + форматтер ошибок
-│       ├── health.py          # /health и /ready роутеры
-│       ├── metrics.py         # in-process counters/latency/gauges [н.2]
-│       ├── auth.py            # GatewayAuthProvider (JWKS, iss/aud/exp) [н.2]
-│       ├── token_exchange.py  # RFC 8693 exchange + TokenCache    [н.2]
-│       ├── ratelimit.py       # RateLimiter-адаптер (local/redis) [н.2]
-│       ├── resilience.py      # circuit breaker + retry backoff   [н.2]
-│       ├── service_policy.py  # per-service audience/scopes policy [н.2]
-│       ├── downstream.py      # httpx-клиент: Bearer от имени пользователя [н.2]
-│       └── services_server.py # per-service from_openapi + mount  [н.2]
+│       ├── curated_tools.py   # whoami / list_services
+│       ├── billing_tools.py   # курированные tools billing'а
+│       ├── executor.py        # DownstreamExecutor: per-request auth + breaker registry
+│       ├── shaping.py         # шейпер ответов + форматтер ошибок (капы, redaction)
+│       ├── health.py          # /health и /ready роутеры (+ breaker-aware 503)
+│       ├── metrics.py         # in-process counters/latency/gauges
+│       ├── auth.py            # GatewayAuthProvider: JWKS-кэш, kty-фильтр, RS256-pin
+│       ├── token_exchange.py  # RFC 8693 exchange + TokenCache (stale eviction)
+│       ├── ratelimit.py       # RateLimiter-адаптер (local/redis, fail_closed/open)
+│       ├── resilience.py      # circuit breaker (probe-safe) + retry + Registry
+│       ├── service_policy.py  # per-service audience/scopes policy (+ валидация)
+│       ├── downstream.py      # httpx-клиент: Bearer от имени пользователя, resolve_caller_key
+│       └── services_server.py # per-service from_openapi + mount
 ├── scripts/
 │   ├── common.sh              # хелперы: лог/die, версия, image ref
 │   ├── test.sh                # lint + pytest + junit
@@ -257,14 +413,16 @@ make check-auth    # auth flow end-to-end в одном процессе (шаг
 │   ├── deploy.sh              # kubectl apply + secret + rollout + smoke
 │   ├── dev_idp.py             # stub IdP: JWKS + token exchange + минт токенов
 │   ├── dev_services.py        # мок downstream-сервиса (orders/customers/billing)
-│   ├── check_auth_flow.py     # шаг 9: auth flow end-to-end в одном процессе
+│   ├── check_auth_flow.py     # auth flow end-to-end в одном процессе
 │   └── smoke.sh / smoke.py    # E2E-проверки поднятого стека
 ├── deploy/
 │   ├── k8s/                   # configmap'ы, deployment, service, secret.example
 │   └── helm/mcp-gateway/      # Helm-чарт (redis.enabled=false по умолчанию)
 ├── examples/
 │   └── services.local.yaml    # политики для локального smoke
-├── tests/                     # unit-тесты (неделя 1 + неделя 2 + backends)
+├── tests/                     # unit-тесты: backends/auth/resilience/token exchange,
+│                              #   test_audit_fixes.py (N1–N20),
+│                              #   test_race_conditions.py (gather: probe/shards/EVAL)
 ├── docs/
 │   ├── week2-report.md        # аудит FastMCP API + архитектура + tech debt
 │   ├── auth.md                # auth flow: токены, exchange, настройка IdP
@@ -276,6 +434,6 @@ make check-auth    # auth flow end-to-end в одном процессе (шаг
 ├── services.example.yaml      # обезличенные per-service политики
 ├── .env.example               # плейсхолдеры конфигурации (без секретов)
 ├── Dockerfile                 # multi-stage, non-root, HEALTHCHECK
-├── pyproject.toml             # зависимости + конфиги ruff/black/mypy
+├── pyproject.toml             # зависимости + конфиги ruff/black/mypy(strict)
 └── Makefile                   # делегирует на scripts/
 ```
