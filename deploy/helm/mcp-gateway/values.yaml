@@ -6,12 +6,12 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/mvtataurov-tech/mcp-gateway
-  # FIX(audit2-11): пусто → .Chart.AppVersion (без плавающего :latest);
+  # пусто → .Chart.AppVersion (без плавающего :latest);
   # для production закрепляйте tag или digest явно.
   tag: ""
   pullPolicy: IfNotPresent
 
-# Readiness (FIX(audit2-5)): verboseErrors=false не раскрывает тексты ошибок в /ready;
+# Readiness: verboseErrors=false не раскрывает тексты ошибок в /ready;
 # requiredServices — сервисы (через запятую), чей open-breaker выводит под из балансировки.
 ready:
   verboseErrors: false
@@ -21,7 +21,7 @@ ready:
 backends:
   tokenCache: memory        # none | memory | redis
   rateLimit: local          # off | local (per-pod) | redis
-  circuitBreaker: local     # local (per-pod; Redis — кандидат недели 3+)
+  circuitBreaker: local     # local (per-pod)
 
 tokenCache:
   maxEntries: 5000
@@ -31,10 +31,10 @@ tokenCache:
 rateLimit:
   rpm: 120
   window: 60
-  # Политика при сбое backend'а лимитера (N6): fail_closed (дефолт) | fail_open.
+  # Политика при сбое backend'а лимитера: fail_closed (дефолт) | fail_open.
   onError: fail_closed
 
-# Legacy single-spec: auth-пайплайн invoke_operation (N2). audience пуст →
+# Legacy single-spec: auth-пайплайн invoke_operation. audience пуст →
 # при настроенном token exchange invoke_operation fail closed (не анонимный вызов).
 legacy:
   audience: ""

@@ -1,210 +1,112 @@
-# mcp-gateway — авторизация и token exchange
+# Авторизация и token exchange
 
-Документ описывает, как устроен auth в неделе 2: входящая защита MCP-сервера
-как OAuth 2.1 resource server, обмен токенами вниз (RFC 8693), per-service
-политики, настройка IdP и добавление нового микросервиса.
+Документ описывает входящую защиту (OAuth 2.1 resource server), обмен токенов для вызовов вниз (RFC 8693) и требования к IdP. Общая схема — в [`architecture.md`](architecture.md), список требований — в [`requirements.md`](requirements.md), настройка — в [`admin-guide.md`](admin-guide.md).
 
-Связанные документы: [`week2-report.md`](week2-report.md) (архитектура и
-tech debt), [`runbook.md`](runbook.md) (эксплуатация), `.env.example`
-(полный список переменных).
-
----
-
-## 1. Схема auth flow
+## 1. Схема
 
 ```text
 Агент / LLM-клиент
    │  Bearer: aud=mcp-gateway, scopes=[mcp.invoke, …]
    ▼
-POST /mcp (streamable http, stateless)
+POST /mcp (Streamable HTTP, stateless)
    │
    ▼
-┌─ FastMCP resource server ────────────────────────────────────────┐
-│ GatewayAuthProvider.verify_token (fastmcp.server.auth):          │
-│   • JWKS IdP (TTL-кэш), kid + fallback на ротацию                │
-│   • RS256 pinning (HS* из JWKS игнорируются)                     │
-│   • iss / aud=MCP_RESOURCE_AUDIENCE / exp+nbf с leeway           │
-│   • scopes из claims (scopes[] или scope "a b")                  │
-│   • не прошёл → 401/403 (handle_auth_error, без деталей токена)  │
-│   • прошёл → VerifiedToken в contextvar (get_access_token)       │
-└───────────────────────────────────────────────────────────────────┘
-   │ tool call (meta / curated / from_openapi-сгенерированный)
+┌─ Auth-провайдер (GatewayAuthProvider) ───────────────────────────┐
+│   • ключи JWKS из TTL-кэша, выбор по kid                         │
+│   • алгоритм закреплён (RS256 по умолчанию)                      │
+│   • iss / aud / exp / nbf, допуск MCP_JWT_LEEWAY                 │
+│   • scopes из claims (список `scopes` или строка `scope`)        │
+│   • ошибка → 401, 403, 429 или 503 без деталей токена            │
+│   • успех → claims в contextvar на время запроса                 │
+└──────────────────────────────────────────────────────────────────┘
+   │ вызов инструмента
    ▼
-DownstreamExecutor / httpx event-hook (per-request, не глобально):
-   1. MCP_REQUIRED_SCOPES: у вызывающего ≥1 из обязательных? → иначе 403-dict
-   2. RateLimiter.check(client_id) — Redis/memory, namespace = сервис
-   3. scopes = policy.scopes_read (GET/HEAD) | scopes_write (остальные)
-   4. TokenExchangeClient.get_service_token(
-        subject_token = входящий Bearer пользователя,
-        audience      = policy.audience,          # напр. api://billing
-        scope         = scopes политики)
-      ├─ Redis-кэш: key = sha256(subject)|audience|sorted(scopes),
-      │  TTL = min(expires_in − leeway, MCP_TOKEN_CACHE_MAX_TTL)
-      └─ circuit breaker + retry (transport / 5xx IdP) на обмен
-   5. Authorization: Bearer <service-token>
-      + скрытые X-Tenant-ID (из claims) / X-API-Version / X-Request-ID
+Исходящий клиент (на каждый запрос, не глобально):
+   1. MCP_REQUIRED_SCOPES: хотя бы один scope у вызывающего
+   2. Rate limit по ключу вызывающего и сервису
+   3. scopes = scopes_read (GET/HEAD) или scopes_write (остальные методы)
+   4. Token exchange:
+        subject_token = входящий Bearer
+        audience      = audience из политики сервиса
+        scope         = scopes из политики
+      ├─ кэш: ключ = identity | azp | scope исходного токена | audience | scopes | tenant
+      └─ circuit breaker + retry (транспортные ошибки, 5xx и 429 IdP)
+   5. Authorization: Bearer <токен сервиса>
    ▼
-Downstream-микросервис (billing и т.д.) — валидирует токен СВОЕЙ audience
+Downstream-сервис проверяет токен своей audience
 ```
 
-## 2. Какие токены где используются
+## 2. Токены
 
-| Токен | Кем выдаётся | `aud` | Кто валидирует | Хранение/кэш |
+| Токен | Выдаёт | `aud` | Кто проверяет | Хранение |
 | --- | --- | --- | --- | --- |
-| **Входящий Bearer** | IdP (агент по client_credentials / authorization code) | `MCP_RESOURCE_AUDIENCE` (`mcp-gateway`) | gateway: `GatewayAuthProvider` (JWKS, iss/aud/exp/nbf) | не кэшируется; живёт в contextvar на время вызова |
-| **Обменный токен сервиса** | IdP token endpoint, grant `token-exchange`, subject = входящий Bearer | `policy.audience` (`api://billing`) | downstream-сервис (своя JWKS/интроспекция) | Redis (или memory-fallback): ключ из sha256(subject), TTL ≤ exp − leeway |
-| **Client credentials gateway→IdP** | IdP (реестр клиентов) | — | IdP на token endpoint | только env / K8s Secret; в кэшах и логах не бывает |
+| Входящий Bearer | IdP | `MCP_RESOURCE_AUDIENCE` (`mcp-gateway`) | Шлюз: подпись по JWKS, `iss`, `aud`, `exp`, `nbf` | Не кэшируется; живёт в contextvar на время вызова |
+| Токен сервиса | Token endpoint IdP, grant `token-exchange` | `audience` политики (`api://billing`) | Downstream-сервис | Кэш `memory` или `redis`, TTL не больше остатка жизни входящего токена |
+| Учётные данные клиента шлюза | IdP | — | IdP на token endpoint | Только окружение или Kubernetes Secret |
 
-Ключевые свойства обменного токена:
+Свойства токена сервиса:
 
-- `sub`/`client_id` пользователя **сохраняются** (on-behalf-of) — сервис видит,
-  чей это вызов;
-- scopes — только те, что разрешены политикой сервиса для метода
-  (`scopes_read`/`scopes_write`), а не всё, что есть у пользователя;
-- кэш ключуется по `(hash(subject), audience, sorted(scopes))` — два разных
-  пользователя никогда не получат токены друг друга.
+- `sub` или `client_id` пользователя сохраняются: сервис видит, чей это вызов;
+- scopes только те, что политика разрешает для метода, а не весь набор пользователя;
+- ключ кэша включает идентичность, `azp`, scope исходного токена, audience, scopes и tenant; токены разных пользователей или клиентов не смешиваются.
 
 ## 3. Почему нет token passthrough
 
-Входящий токен выпущен для `aud=mcp-gateway`. Если пробросить его как есть:
+Входящий токен выпущен для `aud=mcp-gateway`. Если передать его сервису как есть:
 
-1. **Downstream отклонит по audience** (RFC 8707): billing ожидает
-   `api://billing`, а не `mcp-gateway` — либо 401, либо (если сервис лоялен)
-   у него нет своих scopes/ресурсов для проверки прав.
-2. **Scopes не сужаются**: пользователь мог получить у IdP широкий набор
-   scopes; политика сервиса обязана запрашивать только нужные для операции.
-3. **Изоляция пользователей ломается при любом общем httpx-клиенте**:
-   статический токен, «прикрученный» к клиенту, становится общим секретом
-   всех вызовов всех пользователей. Поэтому Authorization передаётся
-   per-request (event-hook читает contextvar / executor кладёт заголовок
-   на каждый вызов), а не через глобальную переменную или дефолтные headers.
+1. Сервис, проверяющий audience (RFC 8707), отклонит его.
+2. Scopes не сужаются: сервис получит всё, что есть у пользователя, а не нужное для операции.
+3. Статический токен на общем HTTP-клиенте становится общим секретом всех вызовов. Поэтому `Authorization` ставится на каждый запрос, а не в заголовки клиента по умолчанию.
 
-**Единственный легитимный passthrough — явный dev-mode**: не заданы
-`MCP_TOKEN_EXCHANGE_*` → вызовы идут без Bearer (не чужим токеном). Сервер
-логирует предупреждение при старте; в проде это конфигурационная ошибка.
+Единственное исключение — явный dev-режим без `MCP_TOKEN_EXCHANGE_*`: вызовы идут без Bearer, чужой токен не передаётся. При включённом auth отсутствие токена вызывающего — ошибка `unauthenticated`.
 
-## 4. Валидация входящего JWT (детали)
+## 4. Проверка входящего JWT
 
-- **JWKS**: `MCP_OIDC_JWKS_URL`, кэш `MCP_JWKS_CACHE_TTL` секунд. Если kid из
-  заголовка не найден — пробуем все ключи кэша (защита от ротации).
-- **Algorithm pinning**: только `MCP_JWT_ALGORITHM` (дефолт RS256); симметричные
-  ключи из JWKS игнорируются — защита от alg-confusion.
-- **iss/aud/exp/nbf**: сверяются с `MCP_OIDC_ISSUER_URL`,
-  `MCP_RESOURCE_AUDIENCE`, допуск clock skew — `MCP_JWT_LEEWAY`.
-- **Scopes**: claim `scopes` (list) или `scope` (строка через пробел).
-- **Ошибки**: `verify_token → None` → fastmcp отдаёт 401 с `WWW-Authenticate`;
-  прикладные ошибки (недостаточно scopes на вызове сервиса) — dict'ы с
-  actionable-текстом, без токенов и stacktrace.
+| Элемент | Поведение |
+| --- | --- |
+| JWKS | `MCP_OIDC_JWKS_URL`, кэш `MCP_JWKS_CACHE_TTL` (300 с). Обновление одним запросом; при сбое IdP прежние ключи используются до `MCP_JWKS_MAX_STALE` (3600 с), затем 503 |
+| Выбор ключа | По `kid`. Неизвестный `kid` вызывает одно принудительное обновление (не чаще раза в 2 с, условный запрос с ETag) и затем отказ. Без `kid` пробуется не более 5 ключей |
+| Алгоритм | Разрешены RS*/ES*; `none` и HS* запрещены настройкой. Из JWKS берутся только RSA-ключи без приватных компонентов; алгоритм закреплён при декодировании |
+| Claims | `iss` = `MCP_OIDC_ISSUER_URL`, `aud` = `MCP_RESOURCE_AUDIENCE`, `exp` обязателен, `nbf` в будущем сверх допуска — отказ. Допуск `MCP_JWT_LEEWAY` (10 с) |
+| Дополнительно | `MCP_JWT_REQUIRED_TYP` (например, `at+jwt`), `MCP_JWT_REQUIRE_SUB` |
+| Пустой JWKS | Ответ IdP без ключей не заменяет непустой кэш |
+| Ошибки | 401 неверный токен, 403 нехватка scope, 429 слишком много неудачных попыток с IP, 503 IdP или JWKS недоступны |
 
-## 5. Настройка IdP
+Лимит неудачных попыток (`MCP_AUTH_FAIL_LIMIT` за `MCP_AUTH_FAIL_WINDOW`) не блокирует валидные токены. Без известного IP лимит не применяется: за ingress без `MCP_TRUSTED_PROXIES` адрес общий для всех клиентов.
 
-Требования к IdP (проверено на stub-стенде `scripts/dev_idp.py`, целевой —
-любой OAuth2/OIDC-провайдер с RFC 8693):
+## 5. Требования к IdP
 
-1. **JWKS endpoint** — публичные ключи (`MCP_OIDC_JWKS_URL`).
-2. **Token endpoint с grant `token-exchange`** (RFC 8693) — принимает
-   `subject_token`, `audience`, `scope`; выдаёт токен с запрошенной audience,
-   сохраняя `sub`.
-3. **Клиент gateway'а**: confidential; включён grant token-exchange;
-   аутентификация `client_secret_basic` (дефолт) или `client_secret_post`
-   (`MCP_TOKEN_EXCHANGE_CLIENT_AUTH`). `private_key_jwt`/mTLS — интерфейс
-   готов, реализация на неделе 3+.
-4. **Ресурсы (audiences)**: для каждого микросервиса зарегистрирован resource
-   `api://<service>` и клиенту gateway'а разрешён обмен на его токены.
-5. **Scopes**: агентский токен получает хотя бы один из `MCP_REQUIRED_SCOPES`
-   (например, `mcp.invoke`); scopes сервисов (`billing.read`, …) выдаются
-   при обмене по политике gateway'а.
+1. Публикует JWKS (`MCP_OIDC_JWKS_URL`) и использует стабильный `iss`.
+2. Token endpoint принимает grant `urn:ietf:params:oauth:grant-type:token-exchange` с `subject_token`, `audience`, `scope` и возвращает токен с запрошенной audience, сохраняя `sub`.
+3. Клиент шлюза: confidential, token exchange включён, аутентификация `client_secret_basic` (по умолчанию) или `client_secret_post` (`MCP_TOKEN_EXCHANGE_CLIENT_AUTH`).
+4. Для каждого сервиса зарегистрирована audience, клиенту шлюза разрешён обмен на неё.
+5. Токен агента содержит хотя бы один scope из `MCP_REQUIRED_SCOPES`; scopes сервисов выдаются при обмене по политике.
+6. Все URL — https (исключение: localhost или `MCP_ALLOW_INSECURE_URLS=true` для dev).
 
-Пример env для gateway'а — см. `.env.example`; локальная проверка без реального
-IdP: `make check-auth` (mock IdP + mock billing в одном процессе).
+Проверка без реального IdP: `make check-auth` запускает мок-IdP, мок-сервис billing и шлюз в одном процессе.
 
-## 6. Как добавить новый микросервис
+## 6. Кэш обменных токенов
 
-1. **Спека**: pinned OpenAPI-спека в образе (`specs/<name>.yaml`) или
-   `spec_url`; операции для агентов помечены тегом `agent`.
-2. **Политика** в `services.yaml` (`MCP_SERVICES_CONFIG_PATH`):
+- Ключ строится из хэша и не содержит сам токен; в логах виден только префикс ключа.
+- TTL = `min(expires_in − MCP_TOKEN_CACHE_SAFETY_MARGIN_SECONDS, MCP_TOKEN_CACHE_MAX_TTL_SECONDS, остаток жизни входящего токена)`; при чтении запись должна жить ещё не менее 2 секунд.
+- Параллельные обмены одной пары subject/audience/scopes выполняются одним запросом; отмена одного ожидающего остальных не прерывает.
+- Протухшая запись удаляется до обращения к IdP.
+- Токен без `sub` и `client_id` не кэшируется (каждый вызов — обмен).
+- Сбой кэша не прерывает вызов: пишется предупреждение и счётчик `token_cache_errors_total`.
+- В Redis запись хранится как `{"k": <ключ>, "v": <значение>}`; запись с чужим ключом считается промахом.
 
-   ```yaml
-   services:
-     - name: crm
-       base_url: https://crm.internal.example
-       audience: api://crm            # aud обменного токена
-       spec_path: specs/crm.openapi.yaml
-       scopes_read: [crm.read]        # GET/HEAD
-       scopes_write: [crm.write]      # остальные методы
-       timeout: 15.0
-       max_retries: 2
-       rate_limit_per_minute: 200     # override MCP_RATE_LIMIT_RPM
-       cb_failure_threshold: 5
-       cb_recovery_seconds: 60.0
-       expose_destructive: false      # DELETE не публикуется как tool
-   ```
+## 7. Секреты и логи
 
-   Секретов в политике нет — только audience/scopes/URL и параметры устойчивости.
-3. **IdP**: зарегистрировать resource `api://crm`, разрешить gateway-клиенту
-   обмен на его токены, завести scopes `crm.read`/`crm.write`.
-4. **Downstream**: сервис валидирует токен своей audience (или интроспекция).
-5. **Проверка**: `make check-auth` / smoke — сервис появится в `list_services`,
-   его `agent`-операции — в tools/list смонтированного sub-сервера `/crm`.
-6. Опционально: курированные tools по образцу `billing_tools.py` (регистрация
-   через `DownstreamExecutor`; обобщение на произвольный сервис — неделя 3).
+- `MCP_TOKEN_EXCHANGE_CLIENT_SECRET` и пароль Redis — только окружение или Kubernetes Secret.
+- В логи не попадают `Authorization`, access и refresh токены, секрет клиента, значения кэша.
+- Допустимо логировать: `sub`, `client_id`, scopes, audience, имя сервиса, `operation_id`, префикс ключа кэша.
+- Ошибки IdP превращаются в короткий текст по коду (`invalid_grant`, `invalid_scope`, `unauthorized_client`, `invalid_target`, `unsupported_grant_type`); из тела ответа берутся только `error` и усечённый `error_description`. Расшифровка — в [`admin-guide.md`](admin-guide.md#расшифровка-кодов-ошибок).
 
-Route maps применяются автоматически (`build_service_route_maps(policy)`):
-`/internal|admin|health` → exclude; DELETE/TRACE/OPTIONS → exclude (DELETE
-возвращается флагом `expose_destructive`); теги `agent` → tool; длинный хвост →
-exclude (доступен через `invoke_operation`).
+## 8. Ограничения
 
-## 7. Гигиена секретов и логов
-
-- `MCP_TOKEN_EXCHANGE_CLIENT_SECRET` — только env / K8s Secret; в git,
-  `.env.example`, фикстурах тестов — пустые плейсхолдеры.
-- Ключ Redis-кэша строится из **sha256** subject-токена — сам subject в Redis
-  не светится; в логах только префикс cache-key (12 символов хэша).
-- Не логируются: `Authorization` header, access/refresh token, client secret.
-  Допустимы: `sub`/`client_id`, scopes, request_id, service, operation_id,
-  audience, префиксы хэш-ключей.
-- Ошибки IdP маппятся в LLM-friendly текст (invalid_grant / invalid_scope /
-  unauthorized_client / invalid_target / unsupported_grant_type) — тело ответа
-  обрезается, токенов в error-ответах OAuth не бывает.
-
-## 8. Ограничения текущей версии
-
-1. **Circuit breaker per-replica** — состояние не шарится через Redis; порог
-   фактически ×N реплик. Кандидат: счётчик неудач в Redis (неделя 3).
-2. **Rate limit fixed-window** — на стыке окон возможен всплеск до 2×limit.
-3. **`private_key_jwt` / mTLS — заглушки**: интерфейс `ClientAuthenticator`
-   готов, реализация ждёт тестового стенда с клиентским ключом.
-4. **`MCP_REQUIRED_SCOPES` проверяется на сервисных вызовах и executor'ах**;
-   meta-tools его не требуют — нужен единый tool-call middleware.
-5. **Redis-кэш обменных токенов хранит значения открытыми** (internal Redis +
-   ACL assumed); вариант — envelope-шифрование ключом из KMS.
-6. **Курированные tools только для billing** — регистрация по имени политики;
-   обобщение на произвольный сервис — неделя 3.
-7. **Ошибки устойчивости в hook-пути** (`from_openapi`-tools) всплывают как
-   ошибки инструмента fastmcp; в executor-пути уже dict'и с retry_after.
-8. **Пин `mcp>=1.0,<2`** — миграция на mcp 2.x (FastMCP → MCPServer) отложена.
-## 9. Уточнения по результатам аудита
-
-- Токен с `nbf` в будущем (за пределами `MCP_JWT_LEEWAY`) отклоняется.
-- Недоступность IdP/JWKS при проверке токена даёт 503 (клиенту не нужно
-  перелогиниваться), неверный токен — 401, нехватка scope — 403.
-- При включённом auth исходящий хук без токена вызывающего отказывает
-  (`UnauthenticatedError`), passthrough без Bearer невозможен.
-- Кэш обменных токенов ограничен остатком жизни subject-токена (`exp`);
-  одновременные обмены одной пары subject/audience/scopes объединяются.
-- Клиентские 4xx от IdP (`invalid_grant` и т.п.) не открывают circuit breaker.
-- Проверка готовности JWKS (`/ready`) опирается на кэш ключей провайдера.
-
-## Дополнительные меры (аудит-2)
-
-- Неудачные проверки токена лимитируются по IP (`MCP_AUTH_FAIL_LIMIT`/`MCP_AUTH_FAIL_WINDOW`) → 429.
-- Недоступный JWKS при пустом кэше → 503 с `Retry-After` (не 401).
-- Неизвестный `kid` отклоняется без перебора ключей; без `kid` пробуется не более 5 ключей.
-- `MCP_JWT_REQUIRED_TYP` и `MCP_JWT_REQUIRE_SUB` ужесточают проверку claims/заголовка.
-- URL IdP, JWKS, issuer и token exchange должны быть https (кроме localhost) без `MCP_ALLOW_INSECURE_URLS`.
-
-## Дополнения (аудит-3)
-
-- Лимит неудачных попыток не блокирует валидные токены: после исчерпания лимита 429 получают только невалидные. Без известного IP лимит не применяется (за ingress без `MCP_TRUSTED_PROXIES` IP общий для всех клиентов).
-- Устаревшие JWKS-ключи используются при сбое IdP не дольше `MCP_JWKS_MAX_STALE` (по умолчанию 3600 с), затем 503.
-- Токен с неизвестным `kid` при сбое IdP получает 503 (не 401); принудительный refresh JWKS не чаще раза в 2 с (условный запрос, ETag).
+1. Circuit breaker локальный на pod; суммарный порог ≈ порог × число реплик.
+2. Fixed-window лимит в Redis допускает всплеск до 2× лимита на границе окон.
+3. `private_key_jwt` и mTLS для аутентификации клиента шлюза не реализованы.
+4. `MCP_REQUIRED_SCOPES` проверяется на вызовах сервисов и в курированных tools; `search_operations` и `describe_operation` его не проверяют, они только читают метаданные.
+5. Токены сервисов в Redis хранятся без шифрования. Нужны TLS, ACL и сетевая изоляция.
+6. Курированные tools реализованы только для billing; остальные сервисы работают через инструменты из спеки и meta-tools.
