@@ -24,7 +24,11 @@ from urllib.parse import quote
 import httpx
 from fastmcp import FastMCP
 
-from .downstream import InsufficientScopesError, RateLimitedError
+from .downstream import (
+    InsufficientScopesError,
+    RateLimitedError,
+    UnidentifiableCallerError,
+)
 from .executor import DownstreamExecutor
 from .metrics import MetricsRegistry
 from .ratelimit import RateLimitBackendError
@@ -116,6 +120,10 @@ def register_billing_tools(
             return {"error": "rate_limit_backend_unavailable", "message": str(exc)}
         except InsufficientScopesError as exc:
             return {"error": "insufficient_scopes", "message": str(exc)}
+        except UnidentifiableCallerError as exc:
+            # FIX(S2): валидный JWT без identity (client_id/sub) и без IP —
+            # ключ rate-limiter'а не строится; actionable-dict, не stacktrace.
+            return {"error": "unidentified_caller", "message": str(exc)}
         except CircuitOpenError as exc:
             return {
                 "error": "circuit_open",
@@ -173,7 +181,7 @@ def register_billing_tools(
     async def get_order_status(order_id: str) -> dict[str, Any]:
         """Заказ + последние события (таймлайн).
 
-        Если события недоступны — возвращает сам заказ с подсказкой.
+        Если события недоступны — показан только статус.
         """
         # FIX(N4): кодируем path-параметр, чтобы спецсимволы не меняли путь.
         oid = quote(str(order_id), safe="")
@@ -191,11 +199,7 @@ def register_billing_tools(
         return result
 
     async def search_invoices(query: str, status: str | None = None, limit: int = 20) -> dict[str, Any]:
-        """Поиск счетов (invoices) по тексту с фильтрами.
-
-        Возвращает список счетов с ключевыми полями; при переполнении —
-        truncated=true и подсказка сузить фильтр.
-        """
+        """Поиск счетов (invoices) по тексту с фильтрами."""
         params: dict[str, Any] = {"q": query, "limit": clamp(limit, high=100)}
         if status:
             params["status"] = status
