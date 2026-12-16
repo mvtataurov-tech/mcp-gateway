@@ -17,7 +17,7 @@ from fastmcp import FastMCP
 
 from .downstream import make_service_client
 from .preprocess import preprocess_spec
-from .resilience import CircuitBreaker
+from .resilience import CircuitBreaker, CircuitBreakerRegistry
 from .route_maps import build_service_route_maps
 from .service_policy import ServicePolicy
 from .spec_loader import parse_spec
@@ -60,17 +60,23 @@ def create_service_server(
     rate_limiter: Any | None = None,
     required_scopes: Sequence[str] = (),
     cleanup: list[Callable[[], Awaitable[None]]] | None = None,
+    breaker_registry: CircuitBreakerRegistry | None = None,
 ) -> FastMCP:
     """FastMCP-сервер одного сервиса: from_openapi + per-service auth-hook.
 
     FIX(N7): ``cleanup`` — стек очистки create_app; per-service клиент из
     make_service_client регистрируется и закрывается при shutdown.
+
+    FIX(S3): ``breaker_registry`` — реестр readiness; созданный breaker
+    сервиса регистрируется в нём, и open-состояние видно через /ready (503).
     """
     breaker = CircuitBreaker(
         name=policy.name,
         failure_threshold=policy.cb_failure_threshold,
         recovery_timeout=policy.cb_recovery_seconds,
     )
+    if breaker_registry is not None:
+        breaker_registry.register(breaker)
     client = make_service_client(
         policy,
         token_exchange,
@@ -99,6 +105,7 @@ def mount_services(
     specs: dict[str, dict[str, Any]] | None = None,
     required_scopes: Sequence[str] = (),
     cleanup: list[Callable[[], Awaitable[None]]] | None = None,
+    breaker_registry: CircuitBreakerRegistry | None = None,
 ) -> list[FastMCP]:
     """Строит per-service серверы и монтирует их в root по ``/<name>``.
 
@@ -109,6 +116,9 @@ def mount_services(
 
     FIX(N7): ``cleanup`` пробрасывается в create_service_server — все
     per-service клиенты закрываются при shutdown приложения.
+
+    FIX(S3): ``breaker_registry`` пробрасывается в create_service_server —
+    breaker'ы сервисов агрегируются в readiness /ready.
     """
     mounted: list[FastMCP] = []
     for policy in policies:
@@ -124,6 +134,7 @@ def mount_services(
             rate_limiter=limiter,
             required_scopes=required_scopes,
             cleanup=cleanup,
+            breaker_registry=breaker_registry,
         )
         # FIX: fastmcp 2.14+ сменил сигнатуру mount(prefix, server) на
         # mount(server, prefix=...) — старый порядок аргументов передавал

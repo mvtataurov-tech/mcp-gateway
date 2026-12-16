@@ -28,7 +28,7 @@ from .downstream import InsufficientScopesError, RateLimitedError
 from .executor import DownstreamExecutor
 from .metrics import MetricsRegistry
 from .ratelimit import RateLimitBackendError
-from .resilience import CircuitOpenError
+from .resilience import CircuitBreakerRegistry, CircuitOpenError
 from .service_policy import ServicePolicy
 from .shaping import DEFAULT_LIST_LIMIT, DEFAULT_MAX_CHARS, shape_response
 from .token_exchange import TokenExchangeClient
@@ -40,14 +40,13 @@ BILLING_SERVICE_NAME = "billing"
 _IDENTIFIER_TYPES = ("email", "inn", "external_id")
 
 # Ключевые поля для проекции — «длинный хвост» полей не тащим в контекст LLM.
-_PAYMENT_FIELDS = ["payment_id", "amount", "currency", "status", "paid_at"]
+_PAYMENT_FIELDS = ["payment_id", "amount", "currency", "paid_at"]
 _INVOICE_FIELDS = [
     "invoice_id",
     "number",
     "customer_id",
     "amount",
     "currency",
-    "status",
     "issued_at",
 ]
 
@@ -64,6 +63,7 @@ def register_billing_tools(
     max_chars: int = DEFAULT_MAX_CHARS,
     client: httpx.AsyncClient | None = None,
     cleanup: list[Callable[[], Awaitable[None]]] | None = None,
+    breaker_registry: CircuitBreakerRegistry | None = None,
 ) -> dict[str, Callable[..., Awaitable[dict[str, Any]]]] | None:
     """Регистрирует 4 billing-tools; None — если политики billing нет.
 
@@ -71,6 +71,9 @@ def register_billing_tools(
 
     FIX(N7): ``cleanup`` — стек очистки create_app; клиент DownstreamExecutor
     регистрируется и закрывается при shutdown (утечки httpx-клиентов нет).
+
+    FIX(S3): ``breaker_registry`` — реестр readiness; внутренний breaker
+    executor'а регистрируется в нём, open-состояние billing видно через /ready.
     """
     policy = next((p for p in policies if p.name == BILLING_SERVICE_NAME), None)
     if policy is None:
@@ -85,6 +88,7 @@ def register_billing_tools(
         metrics=metrics,
         required_scopes=required_scopes,
         client=client,
+        breaker_registry=breaker_registry,
     )
     # FIX(N7): клиент executor'а — в cleanup-стек приложения.
     if cleanup is not None:
@@ -133,7 +137,7 @@ def register_billing_tools(
         """Находит клиента billing-сервиса по идентификатору.
 
         identifier_type: email | inn | external_id. Возвращает список клиентов
-        (обычно 0 или 1 элемент), отформатированный шейпером.
+        (обычно 0 или 1 элемент) — как и раньше, результат отдаёт шейпер.
         """
         if identifier_type not in _IDENTIFIER_TYPES:
             return {
@@ -146,7 +150,7 @@ def register_billing_tools(
         )
 
     async def get_customer_recent_payments(customer_id: str, limit: int = 10) -> dict[str, Any]:
-        """Карточка клиента и его последние платежи (до ``limit`` штук).
+        """Карточка клиента + последние платежи (до ``limit`` штук).
 
         Сначала проверяет существование клиента; если карточки нет —
         возвращает ошибку не найденного клиента без второго вызова.
@@ -157,26 +161,28 @@ def register_billing_tools(
         if isinstance(customer, dict) and "error" in customer:
             return customer
         payments = await _call_and_shape(
-            "GET",
-            f"/customers/{cid}/payments",
-            params={"limit": clamp(limit, high=50)},
+            "GET", f"/customers/{cid}/payments", params={"limit": clamp(limit, high=50)},
             fields=_PAYMENT_FIELDS,
         )
-        # Ошибка платежей не «съедается»: возвращается вместе с карточкой —
-        # LLM видит и клиента, и причину (error-dict от шейпера).
+        # Ошибки платежей не «съедаются»: возвращаются вместе с карточкой —
+        # LLM видит и причину (error-dict от шейпера).
+        if isinstance(payments, dict) and "error" in payments:
+            return {"customer": customer, "payments_error": payments}
         return {"customer": customer, "recent_payments": payments}
 
     async def get_order_status(order_id: str) -> dict[str, Any]:
-        """Статус заказа и его последние события (таймлайн).
+        """Заказ + последние события (таймлайн).
 
-        Если события недоступны — возвращает хотя бы статус с подсказкой.
+        Если события недоступны — возвращает сам заказ с подсказкой.
         """
         # FIX(N4): кодируем path-параметр, чтобы спецсимволы не меняли путь.
         oid = quote(str(order_id), safe="")
         order = await _call_and_shape("GET", f"/orders/{oid}")
         if isinstance(order, dict) and "error" in order:
             return order
-        events = await _call_and_shape("GET", f"/orders/{oid}/events", params={"limit": 5})
+        events = await _call_and_shape(
+            "GET", f"/orders/{oid}/events", params={"limit": clamp(5, high=20)}
+        )
         result: dict[str, Any] = {"order": order}
         if isinstance(events, dict) and "error" in events:
             result["hint"] = "События заказа недоступны — показан только статус."
@@ -184,10 +190,8 @@ def register_billing_tools(
             result["recent_events"] = events
         return result
 
-    async def search_invoices(
-        query: str, status: str | None = None, limit: int = 20
-    ) -> dict[str, Any]:
-        """Поиск счетов (invoices) по тексту с фильтром по статусу.
+    async def search_invoices(query: str, status: str | None = None, limit: int = 20) -> dict[str, Any]:
+        """Поиск счетов (invoices) по тексту с фильтрами.
 
         Возвращает список счетов с ключевыми полями; при переполнении —
         truncated=true и подсказка сузить фильтр.
@@ -195,9 +199,7 @@ def register_billing_tools(
         params: dict[str, Any] = {"q": query, "limit": clamp(limit, high=100)}
         if status:
             params["status"] = status
-        return await _call_and_shape(
-            "GET", "/invoices/search", params=params, fields=_INVOICE_FIELDS
-        )
+        return await _call_and_shape("GET", "/invoices/search", params=params, fields=_INVOICE_FIELDS)
 
     tools: dict[str, Callable[..., Awaitable[dict[str, Any]]]] = {
         "find_customer_by_identifier": find_customer_by_identifier,
@@ -212,16 +214,16 @@ def register_billing_tools(
             "Используйте первым шагом перед get_customer_recent_payments."
         ),
         "get_customer_recent_payments": (
-            "Возвращает карточку клиента и его последние платежи (сумма, валюта, "
-            "статус, дата). По умолчанию до 10 платежей."
+            "Возвращает карточку клиента (сумма, валюта, дата) и последние "
+            "платежи. По умолчанию до 10 платежей."
         ),
         "get_order_status": (
             "Статус заказа billing-сервиса плюс последние события заказа "
             "(таймлайн: создан/оплачен/отправлен и т.п.)."
         ),
         "search_invoices": (
-            "Поиск счетов по тексту (номер, комментарий) с необязательным "
-            "фильтром по статусу; возвращает ключевые поля счетов."
+            "Поиск счетов (invoices) по тексту с фильтрами по статусу; при "
+            "переполнении — truncated=true и подсказка сузить фильтр."
         ),
     }
     for name, fn in tools.items():

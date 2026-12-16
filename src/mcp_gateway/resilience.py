@@ -3,7 +3,10 @@
 Применяются к обмену токенами и вызовам downstream-сервисов:
   * CircuitBreaker — не долбит IdP/сервис, когда тот уже падает
     (closed → open после N ошибок подряд; half-open probe через recovery_timeout);
-  * retry_async — повторяет только транспортные ошибки (не HTTP 4xx/5xx).
+  * retry_async — повторяет только транспортные ошибки (не HTTP 4xx/5xx);
+  * CircuitBreakerRegistry — агрегация состояний всех breaker'ов процесса для
+    readiness-пробы /ready (FIX(S3)): open-сервис, который не восстанавливается,
+    выводит pod из балансировки Kubernetes (503), пока downstream жив.
 
 State breaker'а — in-process: на несколько реплик допустимо расхождение
 (каждая реплика independently открывает свой breaker), это не требует Redis.
@@ -122,6 +125,62 @@ class CircuitBreaker:
 
     def _on_failure(self) -> None:  # pragma: no cover — запасной хук для тестов
         self._failures += 1
+
+
+class CircuitBreakerRegistry:
+    """Реестр breaker'ов процесса для агрегации состояния в /ready.
+
+    FIX(S3): readiness раньше знал только про спеку/JWKS/Redis — состояние
+    downstream-сервисов было видно лишь в gauge circuit_breaker метрик. Теперь
+    ``create_app`` регистрирует здесь все breaker'ы (per-service, legacy,
+    billing-executor), а health-router спрашивает реестр: любой breaker в
+    состоянии ``open`` → /ready отдаёт 503 Service Unavailable, и Kubernetes
+    выводит pod из балансировки, направляя трафик на здоровые реплики.
+
+    Семантика состояний для readiness:
+      * ``closed`` — сервис считается здоровым;
+      * ``half_open`` — идёт probe-восстановление, отказом НЕ считаем (иначе
+        один неудачный probe ронял бы readiness на весь recovery_timeout,
+        хотя breaker штатно пробует восстановиться);
+      * ``open`` — порог ошибок исчерпан и probe ещё не подтвердил
+        восстановление → not ready.
+
+    Loop-safety: ``register`` вызывается на старте (сборка приложения в одном
+    event loop до начала serving), чтение — из coroutine /ready; внутри нет
+    await-точек, поэтому гонки между параллельными запросами невозможны.
+    Дубликаты имён допустимы (например, breaker смонтированного сервиса и его
+    же DownstreamExecutor'а) — ``open_breakers`` дедуплицирует имена.
+    """
+
+    def __init__(self) -> None:
+        self._breakers: list[CircuitBreaker] = []
+
+    def register(self, breaker: CircuitBreaker) -> None:
+        """Добавляет breaker под наблюдение readiness-пробы.
+
+        Args:
+            breaker: Экземпляр ``CircuitBreaker``, созданный при сборке
+                приложения (per-service / legacy / executor).
+        """
+        self._breakers.append(breaker)
+
+    def states(self) -> dict[str, str]:
+        """Снимок ``name → state`` всех зарегистрированных breaker'ов.
+
+        При дублях имён побеждает последний зарегистрированный (см. докстринг
+        класса: open_breakers дедуплицирует имена, states — нет).
+        """
+        return {breaker.name: breaker.state for breaker in self._breakers}
+
+    def open_breakers(self) -> list[str]:
+        """Имена breaker'ов в состоянии ``open`` (порядок регистрации, без дублей)."""
+        names: list[str] = []
+        seen: set[str] = set()
+        for breaker in self._breakers:
+            if breaker.state == "open" and breaker.name not in seen:
+                seen.add(breaker.name)
+                names.append(breaker.name)
+        return names
 
 
 def _is_retryable(exc: BaseException, retry_on: tuple[type[BaseException], ...]) -> bool:

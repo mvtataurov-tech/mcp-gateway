@@ -33,7 +33,7 @@ import httpx
 
 from .downstream import InsufficientScopesError, RateLimitedError
 from .metrics import MetricsRegistry
-from .resilience import CircuitBreaker, retry_async
+from .resilience import CircuitBreaker, CircuitBreakerRegistry, retry_async
 from .service_policy import ServicePolicy
 from .token_exchange import RetryableTokenExchangeError, ServiceToken, TokenExchangeClient
 
@@ -93,6 +93,7 @@ class DownstreamExecutor:
         *,
         rate_limiter: Any | None = None,
         breaker: CircuitBreaker | None = None,
+        breaker_registry: CircuitBreakerRegistry | None = None,
         required_scopes: Sequence[str] = (),
         metrics: MetricsRegistry | None = None,
         client: httpx.AsyncClient | None = None,
@@ -105,6 +106,10 @@ class DownstreamExecutor:
             failure_threshold=policy.cb_failure_threshold,
             recovery_timeout=policy.cb_recovery_seconds,
         )
+        # FIX(S3): breaker executor'а — под наблюдением /ready (реестр
+        # создаёт create_app; None — юниты/внешнее использование).
+        if breaker_registry is not None:
+            breaker_registry.register(self._breaker)
         self._required_scopes = tuple(required_scopes)
         self._metrics = metrics
         if metrics is not None:

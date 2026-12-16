@@ -4,14 +4,19 @@
   никогда (иначе рестарт Redis ронял бы pod'ы по liveness).
 - ``GET /ready``  — readiness: только обязательные зависимости текущего режима:
     * OpenAPI-спека загружена (или смонтированы сервисы);
+    * Circuit Breakers (FIX(S3)) — если передан breaker_registry и любой
+      breaker в состоянии open (downstream не восстанавливается) → 503, pod
+      выводится из балансировки K8s; half_open probe отказом не считается;
     * JWKS/IdP — если передан jwks_probe;
     * Redis — ТОЛЬКО если какой-то backend=redis (TOKEN_CACHE_BACKEND или
       RATE_LIMIT_BACKEND). В Redis-free baseline (memory/local/off) Redis
       не проверяется и не требуется.
 
 Downstream-сервисы живым вызовом НЕ пингуются: их состояние видно через
-gauge circuit_breaker в /metrics — иначе readiness-пробы роняли бы боевой API.
-Результаты проверок кэшируются на ``checks_cache_ttl`` секунд.
+gauge circuit_breaker в /metrics и агрегируется в /ready по реестру
+CircuitBreakerRegistry (in-memory, без сетевых проб) — иначе readiness-пробы
+роняли бы боевой API. Результаты проверок кэшируются на ``checks_cache_ttl``
+секунд.
 
 Redis-проба идёт через свой RESP-клиент (resp_client.py): отдельное соединение
 на проверку, ping, aclose() в finally — пакет ``redis`` не нужен.
@@ -28,6 +33,7 @@ from fastapi.responses import JSONResponse
 
 from .backends import redis_required_by_backends
 from .config import get_settings
+from .resilience import CircuitBreakerRegistry
 from .resp_client import RespClient
 
 logger = logging.getLogger(__name__)
@@ -77,12 +83,17 @@ def get_health_router(
     spec_ready: Callable[[], bool] | None = None,
     *,
     jwks_probe: Callable[[], Awaitable[None]] | None = None,
+    breaker_registry: CircuitBreakerRegistry | None = None,
     checks_cache_ttl: float = 10.0,
 ) -> APIRouter:
     """Роутер /health + /ready без глобального состояния.
 
     Проверку спеки передают колбэком из ``create_app()``; JWKS-пробу —
     фабрикой там же (только если MCP_OIDC_JWKS_URL настроен).
+
+    FIX(S3): ``breaker_registry`` — реестр circuit breaker'ов процесса;
+    при любом breaker'е в состоянии open /ready отдаёт 503, и Kubernetes
+    выводит pod из балансировки, пока downstream-сервис не восстановится.
     """
     router = APIRouter()
     cache = _CheckCache(checks_cache_ttl)
@@ -106,6 +117,20 @@ def get_health_router(
     async def _run_checks() -> dict[str, Any]:
         if spec_ready is not None and not spec_ready():
             return {"status": "not_ready", "error": "OpenAPI-спека не загружена"}
+        # FIX(S3): агрегация circuit breaker'ов — in-memory проверка идёт
+        # первой (дешевле сетевых проб Redis/JWKS). Любой open-breaker,
+        # который не восстанавливается, выводит pod из балансировки K8s до
+        # успешного half_open probe'а. Свежесть — общий кэш checks_cache_ttl.
+        if breaker_registry is not None:
+            open_names = breaker_registry.open_breakers()
+            if open_names:
+                logger.warning(
+                    "Readiness: circuit breaker(ы) в состоянии open: %s", ", ".join(open_names)
+                )
+                return {
+                    "status": "not_ready",
+                    "error": f"circuit_breaker: открыт(ы) — {', '.join(open_names)}",
+                }
         checks: list[tuple[str, Callable[[], Awaitable[None]]]] = [("redis", _check_redis)]
         if jwks_probe is not None:
             checks.append(("jwks", jwks_probe))
