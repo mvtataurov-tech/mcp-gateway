@@ -22,6 +22,8 @@ client_secret_post (dev); private_key_jwt/mTLS — интерфейс + загл
 
 Гигиена секретов:
   * client_id/client_secret — только из env (MCP_TOKEN_EXCHANGE_*), не в коде;
+    в Basic-аутентификации процент-кодируются перед конкатенацией пары
+    (RFC 6749 §2.3.1, FIX(3.1));
   * ключ кэша строится из sub/client_id JWT + audience + scopes + tenant —
     сам subject-токен нигде не светится (а без claim'ов токен и вовсе не
     кэшируется);
@@ -35,7 +37,8 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -77,6 +80,12 @@ _ERROR_HINTS: dict[str, str] = {
         "включите его в настройках клиента"
     ),
 }
+
+# FIX(3.5): потолок длины error_description из тела ошибки IdP. Свободный текст
+# IdP при сломанном/чужом endpoint'е может содержать фрагменты токенов или
+# stack trace; в сообщение для LLM-агента попадает не больше этого числа
+# печатных символов (см. ``_safe_error_detail``).
+_DESCRIPTION_LIMIT = 50
 
 
 class TokenExchangeError(RuntimeError):
@@ -167,7 +176,28 @@ def _redact(body: str, limit: int = 200) -> str:
     return (body or "").strip()[:limit]
 
 
-# --- Стратегии аутентификации gateway-клиента перед IdP ---------------------
+def _safe_error_detail(code: str | None, raw_description: Any) -> str | None:
+    """FIX(3.5): error_description IdP → только безопасный хвост диагностики.
+
+    error_description — свободный текст IdP: при сломанном/чужом endpoint'е
+    туда могут попасть фрагменты токенов, stack trace или внутренние
+    идентификаторы, а сообщение уходит в ответ LLM-агенту. Политика:
+      * код ошибки покрыт _ERROR_HINTS → описание не нужно вовсе (подсказка
+        уже стандартизована) — возвращаем None;
+      * иначе — обрезаем до 50 символов и выкидываем непечатные символы
+        (защита от log injection: переводы строк и управляющие коды).
+    """
+    if not isinstance(raw_description, str):
+        return None
+    if code and code in _ERROR_HINTS:
+        return None
+    text = "".join(
+        ch for ch in raw_description.strip()[:_DESCRIPTION_LIMIT] if ch.isprintable()
+    )
+    return text or None
+
+
+# --- Стратегии аутентификации gateway-клиента перед IdP -------------------------
 
 
 class ClientAuthenticator(Protocol):
@@ -182,14 +212,25 @@ class ClientAuthenticator(Protocol):
 
 
 class BasicClientAuth:
-    """client_secret_basic (RFC 6749 §2.3.1) — дефолт для прода."""
+    """client_secret_basic (RFC 6749 §2.3.1) — дефолт для прода.
+
+    FIX(3.1): client_id/client_secret процент-кодируются (quote, safe="")
+    перед конкатенацией пары через «:» и base64 — по RFC 6749 §2.3.1 пара
+    кодируется как application/x-www-form-urlencoded. Без кодирования секрет
+    со «:», «@», «/» или пробелом ломал бы разбор пары на стороне IdP:
+    client_id «a:b» + secret «c» неотличимы от client_id «a» + secret «b:c».
+    Для алфавитно-цифровых кредов кодирование тождественно (обратная
+    совместимость с IdP, которые уже принимают plain-пару).
+    """
 
     def __init__(self, client_id: str, client_secret: str) -> None:
         self._client_id = client_id
         self._client_secret = client_secret
 
     def auth_headers(self) -> dict[str, str]:
-        raw = f"{self._client_id}:{self._client_secret}".encode()
+        encoded_id = quote(self._client_id, safe="")
+        encoded_secret = quote(self._client_secret, safe="")
+        raw = f"{encoded_id}:{encoded_secret}".encode()
         return {"Authorization": "Basic " + base64.b64encode(raw).decode()}
 
     def auth_form_fields(self) -> dict[str, str]:
@@ -267,6 +308,12 @@ def _exchange_error(response: httpx.Response) -> TokenExchangeError:
     токенов при сломанном IdP. В текст попадают только поля error и
     error_description из JSON; если JSON не парсится — общее сообщение
     со статус-кодом.
+
+    FIX(3.5): ужесточение — error_description больше не копируется в сообщение
+    целиком (до 200 символов свободного текста IdP). Если код ошибки покрыт
+    _ERROR_HINTS, используется только стандартизованная подсказка; иначе
+    описание проходит через ``_safe_error_detail`` (обрезка до 50 печатных
+    символов).
     """
     code: str | None = None
     detail: str | None = None
@@ -278,14 +325,12 @@ def _exchange_error(response: httpx.Response) -> TokenExchangeError:
         raw_code = payload.get("error")
         if raw_code:
             code = _redact(str(raw_code))
-        raw_description = payload.get("error_description")
-        if raw_description:
-            detail = _redact(str(raw_description))
+        detail = _safe_error_detail(code, payload.get("error_description"))
 
-    hint = _ERROR_HINTS.get(code or "", "см. error_description IdP ниже")
-    message = (
-        f"Token exchange отклонён (HTTP {response.status_code}, error={code or 'unknown'}): {hint}"
-    )
+    hint = _ERROR_HINTS.get(code or "")
+    message = f"Token exchange отклонён (HTTP {response.status_code}, error={code or 'unknown'})"
+    if hint is not None:
+        message = f"{message}: {hint}"
     if detail:
         message = f"{message}. {detail}"
     elif code is None:

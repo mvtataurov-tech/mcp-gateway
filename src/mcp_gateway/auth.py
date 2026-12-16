@@ -6,12 +6,12 @@
 делается самим fastmcp. Кастомно — только подтверждение JWT под нашу IdP:
 
 * JWKS с TTL-кэшем (ключи публичные, секрета нет);
-* проверка iss/aud/exp + leeway;
+* проверка iss/aud/exp/nbf + leeway;
 * scopes из ``scopes`` (list) или ``scope`` (space-separated string).
 
 Если kid из заголовка не найден в кэше — пробуем все ключи (защита от ротации,
 когда JWKS обновился между подписанием и запросом). Подпись — только RS256:
-в ``_parse_jwk`` явная фильтрация ``kty == "RSA"`` до парсинга JWK
+в ``_parse_jwk`` явная фильтрация ``kty == \"RSA\"`` до парсинга JWK
 (algorithm pinning + защита от algorithm confusion) — EC/oct/симметричные ключи
 из JWKS пропускаются явно, а не по исключению pyjwt (FIX(S1), PR #4).
 
@@ -95,7 +95,7 @@ def _parse_jwk(raw: dict[str, Any]) -> tuple[str | None, RSAPublicKey | None]:
     FIX(S1) (PR #4): явная фильтрация kty (algorithm confusion) ДО парсинга —
     не полагаемся на то, что pyjwt бросит исключение на non-RSA ключе: EC/oct/
     JW* ключи из JWKS пропускаются сразу, ``RSAAlgorithm.from_jwk`` вызывается
-    только при ``kty == "RSA"``. Вместе с algorithm pinning (self._algorithm)
+    только при ``kty == \"RSA\"``. Вместе с algorithm pinning (self._algorithm)
     это закрывает HS/RSA-confusion с обеих сторон. Порт S1 в новую архитектуру:
     раньше проверка жила в _try_decode(dict), теперь конвертация вынесена сюда.
     """
@@ -239,7 +239,11 @@ class GatewayAuthProvider(AuthProvider):
         issuer_url: str | None = None,
         audience: str | None = None,
         algorithm: str = "RS256",
-        leeway: int = 30,
+        # FIX(3.4): дефолт 10 вместо 30 секунд — leeway расширяет окно replay
+        # для уже истёкших токенов (протухший на N секунд принимается ещё N +
+        # leeway). Источник истины в проде — Settings.jwt_leeway (MCP_JWT_LEEWAY);
+        # дефолт конструктора выровнен по нему.
+        leeway: int = 10,
         jwks_cache_ttl: float = 300.0,
     ) -> None:
         # FIX: fastmcp 2.14+ AuthProvider.__init__ задаёт base_url/required_scopes
@@ -313,6 +317,14 @@ class GatewayAuthProvider(AuthProvider):
         FIX(logging): per-key logger.debug убраны — «не RSA»/«не публичный
         RSA» диагностируются один раз при парсинге, а ошибка декодирования не
         логируется вовсе (финальный результат фиксирует verify_token).
+
+        FIX(3.2): явная проверка nbf после decode. В ``options={"require": ...}``
+        nbf намеренно НЕ добавлен — не все IdP ставят этот claim, и require
+        отклонил бы валидные токены без него (отсутствующий nbf — не ошибка).
+        pyjwt валидирует nbf при decode с учётом leeway, но проверка
+        продублирована явно: если decode когда-нибудь пойдёт с options,
+        ослабляющими верификацию claim'ов, окно для «ещё не активированных»
+        токенов (pre-dated replay) не откроется.
         """
         if entry.public_key is None:
             return None  # kty ≠ RSA / битый JWK — залогировано при парсинге
@@ -332,6 +344,10 @@ class GatewayAuthProvider(AuthProvider):
             # каждому ключу только шумела бы в логах.
             return None
         if not isinstance(claims, dict):
+            return None
+        # FIX(3.2): nbf в будущем (дальше leeway) — токен ещё не активен.
+        nbf = claims.get("nbf")
+        if isinstance(nbf, (int, float)) and nbf > time.time() + self._leeway:
             return None
         return claims
 

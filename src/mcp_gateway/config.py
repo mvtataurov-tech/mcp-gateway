@@ -74,7 +74,13 @@ class Settings(BaseSettings):
     resource_audience: str = "mcp-gateway"  # aud: наш resource identifier
     jwt_algorithm: str = "RS256"
     jwks_cache_ttl: int = 300  # секунд
-    jwt_leeway: int = 30  # допуск clock skew, секунд
+    # FIX(3.4): дефолт 10, а не 30 секунд. Leeway расширяет окно replay для уже
+    # истёкших токенов: протухший на N секунд токен принимается ещё N + leeway,
+    # и 30s давали лишние 20 секунд окна при штатной NTP-синхронизации часов.
+    # 10s покрывают типичный clock skew между IdP и gateway с запасом; больше
+    # — только при документированном расхождении часов. Переопределение:
+    # MCP_JWT_LEEWAY (см. также дефолт GatewayAuthProvider.leeway).
+    jwt_leeway: int = 10
     # FIX: явное подтверждение dev-mode. auth_enabled=true без JWKS-URL раньше
     # тихо отключало Bearer-защиту (только warning в лог); теперь требует
     # явного MCP_DEV_MODE=true — иначе fail fast на старте (_validate_auth_jwks).
@@ -144,7 +150,9 @@ class Settings(BaseSettings):
     #   fail_open — пропустить + warning + counter rate_limit_backend_errors_total.
     rate_limit_on_error: Literal["fail_closed", "fail_open"] = Field(
         "fail_closed",
-        validation_alias=AliasChoices("MCP_RATE_LIMIT_ON_ERROR", "RATE_LIMIT_ON_ERROR"),
+        validation_alias=AliasChoices(
+            "MCP_RATE_LIMIT_ON_ERROR", "RATE_LIMIT_ON_ERROR"
+        ),
     )
 
     # --- Circuit breaker (всегда local per-pod) ---
@@ -159,7 +167,7 @@ class Settings(BaseSettings):
     @field_validator("required_scopes", mode="before")
     @classmethod
     def _split_required_scopes(cls, value: object) -> object:
-        """``MCP_REQUIRED_SCOPES=\"a,b\"`` → ``["a", "b"]``.
+        """``MCP_REQUIRED_SCOPES=\\"a,b\\"`` → ``["a", "b"]``.
 
         Env — всегда строка; pydantic-settings пытается распарсить complex-поле
         как JSON и при неудаче отдаёт сырую строку сюда.
@@ -171,7 +179,7 @@ class Settings(BaseSettings):
     @field_validator("legacy_scopes_read", "legacy_scopes_write", mode="before")
     @classmethod
     def _split_legacy_scopes(cls, value: object) -> object:
-        """FIX(N2): ``MCP_LEGACY_SCOPES_READ=\"a,b\"`` → ``["a", "b"]`` (как required_scopes)."""
+        """FIX(N2): ``MCP_LEGACY_SCOPES_READ=\\"a,b\\"`` → ``["a", "b"]`` (как required_scopes)."""
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
@@ -179,7 +187,7 @@ class Settings(BaseSettings):
     @field_validator("trusted_proxies", mode="before")
     @classmethod
     def _split_trusted_proxies(cls, value: object) -> object:
-        """FIX(2.1): ``MCP_TRUSTED_PROXIES=\"a,b\"`` → ``["a", "b"]`` (как required_scopes)."""
+        """FIX(2.1): ``MCP_TRUSTED_PROXIES=\\"a,b\\"`` → ``["a", "b"]`` (как required_scopes)."""
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value

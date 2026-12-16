@@ -18,15 +18,20 @@ CircuitBreakerRegistry (in-memory, без сетевых проб) — инач�
 роняли бы боевой API. Результаты проверок кэшируются на ``checks_cache_ttl``
 секунд.
 
-Redis-проба идёт через свой RESP-клиент (resp_client.py): отдельное соединение
-на проверку, ping, aclose() в finally — пакет ``redis`` не нужен.
+Redis-проба (FIX(3.3)): при переданном ``redis_client_provider`` пингуется
+УЖЕ ОТКРЫТОЕ соединение state-бэкенда (RedisTokenCache/RedisRateLimiter —
+по одному RespClient на процесс; ping безопасен конкурентно с командами
+бэкенда, т.к. идёт под тем же локом клиента) и НЕ закрывается — соединение
+принадлежит бэкенду. Без провайдера (внешний ``server=``, тесты) — legacy-
+путь: отдельное RespClient-соединение на проверку, ping, aclose() в finally.
+Пакет ``redis`` не нужен ни там, ни там (resp_client.py).
 """
 
 import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Protocol
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
@@ -37,6 +42,12 @@ from .resilience import CircuitBreakerRegistry
 from .resp_client import RespClient
 
 logger = logging.getLogger(__name__)
+
+
+class _RedisPinger(Protocol):
+    """Минимальный контракт readiness-пробы Redis (RespClient или заглушка)."""
+
+    async def ping(self) -> bool: ...
 
 
 class _CheckCache:
@@ -85,6 +96,7 @@ def get_health_router(
     jwks_probe: Callable[[], Awaitable[None]] | None = None,
     breaker_registry: CircuitBreakerRegistry | None = None,
     checks_cache_ttl: float = 10.0,
+    redis_client_provider: Callable[[], _RedisPinger | None] | None = None,
 ) -> APIRouter:
     """Роутер /health + /ready без глобального состояния.
 
@@ -94,6 +106,13 @@ def get_health_router(
     FIX(S3): ``breaker_registry`` — реестр circuit breaker'ов процесса;
     при любом breaker'е в состоянии open /ready отдаёт 503, и Kubernetes
     выводит pod из балансировки, пока downstream-сервис не восстановится.
+
+    FIX(3.3): ``redis_client_provider`` — фабрика уже открытого Redis-клиента
+    state-бэкендов (RedisTokenCache/RedisRateLimiter.redis_client). Если она
+    передана и вернула клиент, проба пингует его соединение без aclose()
+    (один RespClient на процесс вместо нового соединения на каждый /ready).
+    None из провайдера или отсутствие провайдера — legacy-путь с отдельным
+    RespClient, закрываемым в finally.
     """
     router = APIRouter()
     cache = _CheckCache(checks_cache_ttl)
@@ -107,7 +126,18 @@ def get_health_router(
             # Guard: в нормальном потоке сюда не попадаем (fail fast на старте),
             # но /ready не должен падать из-за кривого мока настроек.
             return
-        # Свой RESP-клиент: отдельное соединение на пробу, закрываем в finally.
+        # FIX(3.3): переиспользуем соединение state-бэкенда — ping идёт под
+        # локом самого RespClient, конкурентно с командами кэша/лимитера;
+        # aclose() не вызываем (соединение принадлежит бэкенду и закрывается
+        # его cleanup-стеком).
+        if redis_client_provider is not None:
+            client = redis_client_provider()
+            if client is not None:
+                pong = await client.ping()
+                if not pong:
+                    raise ConnectionError("Redis PING вернул falsy")
+                return
+        # Legacy-путь: отдельное соединение на пробу, закрываем в finally.
         client = RespClient.from_url(settings.redis_url)
         try:
             await client.ping()
