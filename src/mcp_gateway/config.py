@@ -109,6 +109,8 @@ class Settings(BaseSettings):
     resource_audience: str = "mcp-gateway"  # aud: наш resource identifier
     jwt_algorithm: str = "RS256"
     jwks_cache_ttl: int = 300  # секунд
+    # FIX(audit3-4): предельный возраст устаревших ключей при недоступном IdP (0 — без предела).
+    jwks_max_stale: int = 3600
     # FIX(3.4): дефолт 10, а не 30 секунд. Leeway расширяет окно replay для уже
     # истёкших токенов: протухший на N секунд токен принимается ещё N + leeway,
     # и 30s давали лишние 20 секунд окна при штатной NTP-синхронизации часов.
@@ -129,9 +131,11 @@ class Settings(BaseSettings):
     # (пусто — все сервисы, прежнее поведение); остальные дают degraded (200).
     ready_required_services: Annotated[list[str], NoDecode] = []
     # FIX(audit2-5): False — /ready не раскрывает тексты исключений (только код).
-    ready_verbose_errors: bool = True
+    ready_verbose_errors: bool = True  # в манифестах деплоя задано false (FIX(audit3-8))
     # FIX(audit2-8): разрешить http:// для URL IdP/сервисов (только dev).
     allow_insecure_urls: bool = False
+    # FIX(audit3-2): считать отказом breaker'а и HTTP 500 (по умолчанию только 502/503/504).
+    cb_count_500: bool = False
     # FIX(audit2-8): явный base_url legacy-сервиса (приоритетнее servers[0] спеки)
     # и allowlist хостов (пусто — без ограничений).
     legacy_base_url: str | None = None

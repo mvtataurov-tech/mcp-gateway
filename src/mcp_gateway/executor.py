@@ -128,7 +128,7 @@ class DownstreamExecutor:
         # FIX(audit2-3): отдельный breaker HTTP-вызова сервиса (5xx/таймауты);
         # self._breaker защищает только обмен токена у IdP.
         self._http_breaker = http_breaker or CircuitBreaker(
-            name=policy.name,
+            name=f"{policy.name}:http",  # FIX(audit3-7)
             failure_threshold=policy.cb_failure_threshold,
             recovery_timeout=policy.cb_recovery_seconds,
         )
@@ -140,6 +140,12 @@ class DownstreamExecutor:
             # Gauge состояния breaker'а виден в /metrics: readiness не дёргает
             # downstream живым вызовом, состояние видно здесь.
             metrics.register_gauge("circuit_breaker", lambda: {policy.name: self._breaker.state})
+            # FIX(audit3-7): HTTP-breaker в отдельной секции (секция circuit_breaker
+            # сохраняет прежний формат).
+            metrics.register_gauge(
+                "circuit_breaker_http",
+                lambda: {self._http_breaker.name: self._http_breaker.state},
+            )
         if client is None:
             kwargs: dict[str, Any] = {"timeout": policy.timeout}
             if policy.base_url:

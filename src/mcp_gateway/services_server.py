@@ -105,7 +105,7 @@ def create_service_server(
         breaker_registry.register(breaker)
     # FIX(audit2-3): отдельный breaker HTTP-вызова сервиса (5xx/таймауты).
     http_breaker = CircuitBreaker(
-        name=policy.name,
+        name=f"{policy.name}:http",  # FIX(audit3-7): имя отличается от breaker'а обмена
         failure_threshold=policy.cb_failure_threshold,
         recovery_timeout=policy.cb_recovery_seconds,
     )

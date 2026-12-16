@@ -35,6 +35,7 @@ FIX(4.1): условные запросы JWKS (ETag / If-None-Match). Дефо�
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -119,7 +120,11 @@ _JWKS_ERROR_BACKOFF_SECONDS = 10.0
 # FIX(N9): минимальный интервал между принудительными обновлениями JWKS (при
 # неизвестном kid). Переиспользует величину backoff'а — защита от абьюза
 # случайными kid: шторм не дёргает IdP чаще этого интервала.
-_JWKS_FORCE_REFRESH_MIN_INTERVAL = _JWKS_ERROR_BACKOFF_SECONDS
+# FIX(audit3-6): отдельный, более короткий интервал: запрос условный (ETag → 304),
+# а длинный общий интервал позволял атакующему случайным kid занять «слот» и задержать
+# подхват ротации ключей для легитимных токенов.
+_JWKS_FORCE_REFRESH_MIN_INTERVAL = 2.0
+_KID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,128}$")
 
 
 @dataclass(frozen=True)
@@ -276,9 +281,18 @@ class JwksCache:
     только продлевает TTL (меньше трафика при ротациях ключей).
     """
 
-    def __init__(self, fetcher: JwksFetcherLike, ttl_seconds: float = 300.0) -> None:
+    def __init__(
+        self,
+        fetcher: JwksFetcherLike,
+        ttl_seconds: float = 300.0,
+        max_stale_seconds: float = 0.0,
+    ) -> None:
         self._fetcher = fetcher
         self._ttl = ttl_seconds
+        # FIX(audit3-4): сколько после последнего успешного fetch'а можно пользоваться
+        # устаревшими ключами при недоступном IdP (0 — без предела).
+        self._max_stale = max_stale_seconds
+        self._last_success: float = 0.0
         self._entries: list[JwkEntry] | None = None
         self._expires_at: float = 0.0
         # FIX(N9): время последнего принудительного refresh (rate-limit от абьюза).
@@ -336,15 +350,19 @@ class JwksCache:
         if result.data is None:
             # FIX(4.1): 304 Not Modified — ключи те же, продлеваем только TTL.
             self._expires_at = now + self._ttl
+            self._last_success = now
             logger.debug("JWKS 304 Not Modified — ключи не изменились, TTL продлён")
             return None
         count = self._store(result.data)
         self._etag = result.etag
         self._expires_at = now + self._ttl
+        self._last_success = now
         return count
 
     async def _ensure_fresh(self) -> None:
         """Fetch по TTL-истечении; сбой fetch'а → короткий backoff (без storm)."""
+        if self.last_fetch_failed:
+            self._drop_if_too_stale(time.monotonic())  # FIX(audit3-4): и в окне backoff'а
         if time.monotonic() < self._expires_at:
             return
         # FIX(P1): single-flight. Пока кто-то уже обновляет JWKS, запросы с
@@ -374,11 +392,21 @@ class JwksCache:
                 )
                 self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
                 self.last_fetch_failed = True
+                self._drop_if_too_stale(now)
             else:
                 self.last_fetch_failed = False
                 count = self._apply(result, now)
                 if count is not None:
                     logger.debug("JWKS обновлён: %d ключей", count)
+
+    def _drop_if_too_stale(self, now: float) -> None:
+        """FIX(audit3-4): слишком старые ключи не используем (отозванный ключ не живёт вечно)."""
+        if self._max_stale > 0 and self._entries and now - self._last_success > self._max_stale:
+            logger.error(
+                "JWKS не обновлялся более %.0f с — устаревшие ключи отброшены", self._max_stale
+            )
+            self._entries = None
+            self._etag = None
 
     async def keys(self) -> list[dict[str, Any]]:
         """Сырые JWK-словари (совместимость контракта; hot path — entries())."""
@@ -417,6 +445,7 @@ class JwksCache:
                 )
                 self._expires_at = now + _JWKS_ERROR_BACKOFF_SECONDS
                 self.last_fetch_failed = True
+                self._drop_if_too_stale(now)
                 return False
             self.last_fetch_failed = False
             count = self._apply(result, now)
@@ -457,6 +486,7 @@ class GatewayAuthProvider(AuthProvider):
         # дефолт конструктора выровнен по нему.
         leeway: int = 10,
         jwks_cache_ttl: float = 300.0,
+        jwks_max_stale: float = 0.0,
         required_typ: str | None = None,
         require_sub: bool = False,
         fail_limit: int = 0,
@@ -469,7 +499,9 @@ class GatewayAuthProvider(AuthProvider):
         if jwks_fetcher is None and not jwks_url:
             raise ValueError("Нужен jwks_fetcher или jwks_url")
         self._jwks_fetcher = jwks_fetcher or _default_jwks_fetcher(str(jwks_url))
-        self._jwks = JwksCache(self._jwks_fetcher, ttl_seconds=jwks_cache_ttl)
+        self._jwks = JwksCache(
+            self._jwks_fetcher, ttl_seconds=jwks_cache_ttl, max_stale_seconds=jwks_max_stale
+        )
         self._issuer_url = issuer_url
         self._audience = audience
         self._algorithm = algorithm
@@ -478,20 +510,28 @@ class GatewayAuthProvider(AuthProvider):
         self._require_sub = require_sub
         self._fail_limiter = AuthFailureLimiter(fail_limit, fail_window)
 
-    def _client_key(self) -> str:
+    def _client_key(self) -> str | None:
+        """Ключ лимита неудач; None — IP неизвестен (лимит не применяется, FIX(audit3-1))."""
         from .downstream import get_current_client_ip  # локально: нет цикла импортов
 
-        return f"ip:{get_current_client_ip() or 'unknown'}"
+        ip = get_current_client_ip()
+        return f"ip:{ip}" if ip else None
 
     async def verify_token(self, access_token: str) -> AccessToken | None:
-        """Обёртка: лимит неуспешных попыток по IP (FIX(audit2-6)) + проверка токена."""
+        """Обёртка: лимит неуспешных попыток по IP (FIX(audit2-6)) + проверка токена.
+
+        FIX(audit3-1): токен проверяется всегда — валидный токен проходит даже при
+        исчерпанном лимите (один мусорный поток с общего IP/NAT не блокирует
+        остальных). Лимит режет только невалидные токены (429). Без известного IP
+        лимит не применяется (общий ключ позволял бы глобальный DoS).
+        """
         key = self._client_key()
-        retry_after = self._fail_limiter.blocked_for(key)
-        if retry_after > 0:
-            raise AuthRateLimitedError(retry_after)
+        retry_after = self._fail_limiter.blocked_for(key) if key else 0.0
         result = await self._verify(access_token)
-        if result is None:
+        if result is None and key is not None:
             self._fail_limiter.record_failure(key)
+            if retry_after > 0:
+                raise AuthRateLimitedError(retry_after)
         return result
 
     async def _verify(self, access_token: str) -> AccessToken | None:
@@ -513,6 +553,8 @@ class GatewayAuthProvider(AuthProvider):
 
         kid = header.get("kid")
         kid_str = str(kid) if kid else None
+        if kid_str is not None and not _KID_RE.match(kid_str):
+            return None  # FIX(audit3-6): мусорный kid не тратит ни refresh, ни CPU
         entries = await self._jwks.entries()
         candidates = (
             [entry for entry in entries if entry.kid == kid_str] if kid_str else list(entries)
@@ -523,8 +565,8 @@ class GatewayAuthProvider(AuthProvider):
         if kid_str and not candidates and await self._jwks.force_refresh():
             entries = await self._jwks.entries()
             candidates = [entry for entry in entries if entry.kid == kid_str]
-        if not entries and self._jwks.last_fetch_failed:
-            # FIX(audit2-4): ключей нет из-за сбоя IdP — это не «невалидный токен».
+        if (not entries or (kid_str and not candidates)) and self._jwks.last_fetch_failed:
+            # FIX(audit2-4/audit3-5): ключей (или нужного kid) нет из-за сбоя IdP — это не «невалидный токен».
             raise AuthUnavailableError("JWKS недоступен")
         if kid_str and not candidates:
             # FIX(audit2-6): kid указан, но после принудительного refresh ключа
@@ -701,6 +743,7 @@ def build_auth_provider(settings: Settings) -> AuthProvider | None:
         algorithm=settings.jwt_algorithm,
         leeway=settings.jwt_leeway,
         jwks_cache_ttl=float(settings.jwks_cache_ttl),
+        jwks_max_stale=float(settings.jwks_max_stale),
         required_typ=settings.jwt_required_typ,
         require_sub=settings.jwt_require_sub,
         fail_limit=settings.auth_fail_limit,

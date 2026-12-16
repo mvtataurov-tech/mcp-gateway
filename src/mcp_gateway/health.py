@@ -90,6 +90,11 @@ class _CheckCache:
         return self._lock
 
 
+def _base(name: str) -> str:
+    """Имя сервиса без суффикса breaker'а (``billing:http`` → ``billing``; FIX(audit3-7))."""
+    return name.split(":", 1)[0]
+
+
 def get_health_router(
     spec_ready: Callable[[], bool] | None = None,
     *,
@@ -155,7 +160,7 @@ def get_health_router(
     def degraded_names(registry: CircuitBreakerRegistry) -> list[str]:
         if required is None:
             return []
-        return [n for n in registry.open_breakers() if n not in required]
+        return [n for n in registry.open_breakers() if _base(n) not in required]
 
     async def _run_checks() -> dict[str, Any]:
         if spec_ready is not None and not spec_ready():
@@ -166,7 +171,9 @@ def get_health_router(
         # успешного half_open probe'а. Свежесть — общий кэш checks_cache_ttl.
         if breaker_registry is not None:
             all_open = breaker_registry.open_breakers()
-            open_names = all_open if required is None else [n for n in all_open if n in required]
+            open_names = (
+                all_open if required is None else [n for n in all_open if _base(n) in required]
+            )
             degraded = [n for n in all_open if n not in open_names]
             if degraded:
                 logger.warning("Readiness: degraded (необязательные сервисы): %s", degraded)

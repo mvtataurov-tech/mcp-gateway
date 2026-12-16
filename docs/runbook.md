@@ -218,3 +218,11 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/mcp \
 - Ошибка 503 `Retry-After` на /mcp означает недоступный JWKS; 429 — сработал лимит неудачных попыток auth.
 - `token_exchange_not_configured`: задайте `MCP_TOKEN_EXCHANGE_URL` и клиентские данные.
 - NetworkPolicy `05-networkpolicy.yaml` разрешает egress 443 и приватные сети; при нестандартных портах правьте.
+
+## Аудит-3: эксплуатация
+
+- Имена breaker'ов: `<service>` (обмен токена) и `<service>:http` (HTTP-вызов); в `MCP_READY_REQUIRED_SERVICES` указывайте имя сервиса.
+- HTTP 500 не открывает breaker (только 502/503/504); `MCP_CB_COUNT_500=true` возвращает прежнее поведение.
+- При нескольких сервисах задайте `MCP_READY_REQUIRED_SERVICES`, иначе открытый breaker любого сервиса даёт `/ready` 503 на всех подах (на старте предупреждение).
+- `MCP_ALLOWED_HOSTS` проверяет также `MCP_TOKEN_EXCHANGE_URL` и `MCP_OIDC_JWKS_URL`.
+- В production задавайте `MCP_READY_VERBOSE_ERRORS=false` (в манифестах так и есть; при true на старте предупреждение).

@@ -180,7 +180,7 @@ tool call (per-service hook / DownstreamExecutor):
   ровно один probe-запрос, остальные получают `CircuitOpenError` (нет thundering
   herd на упавший downstream); отмена probe (shutdown/timeout) не считается
   отказом и не «залипает» флагом.
-- **Что считается отказом downstream**: транспортные ошибки, 5xx, 408 и 429.
+- **Что считается отказом downstream**: транспортные ошибки, 408 и 429 (IdP); для HTTP-вызовов сервисов — таймауты, транспортные ошибки и ответы 502/503/504 (HTTP 500 — только при `MCP_CB_COUNT_500=true`, иначе один пользователь мог бы открыть breaker для всех).
   Клиентские 4xx (например `invalid_grant` от IdP для просроченного токена
   одного пользователя) breaker не открывают — иначе несколько плохих токенов
   отключали бы сервис для всех. Предикат переопределяется параметром
@@ -247,7 +247,7 @@ tool call (per-service hook / DownstreamExecutor):
   pip-audit и gitleaks; `deploy/k8s/05-networkpolicy.yaml` ограничивает
   ingress/egress.
 
-- **Два breaker'а на сервис**: отдельно для IdP-обмена токена и для HTTP-вызова
+- **Два breaker'а на сервис** (имена `<service>` и `<service>:http`; HTTP-breaker виден в секции `circuit_breaker_http` метрик, а `MCP_READY_REQUIRED_SERVICES` сопоставляется по имени сервиса): отдельно для IdP-обмена токена и для HTTP-вызова
   downstream. Ответ 5xx downstream считается отказом (ответ при этом возвращается
   вызывающему). Отмена задачи (`CancelledError`) отказом не считается.
 - **`/ready` и degraded**: `MCP_READY_REQUIRED_SERVICES` — список критичных
@@ -259,9 +259,10 @@ tool call (per-service hook / DownstreamExecutor):
 
 ### Аудит-2: дополнительные меры
 
-- **Auth**: pre-auth лимит неудачных попыток по IP (`MCP_AUTH_FAIL_LIMIT=30`,
-  `MCP_AUTH_FAIL_WINDOW=60`) → 429; недоступный JWKS при пустом кэше → 503
-  `Retry-After` вместо 401; неизвестный `kid` отклоняется без перебора ключей;
+- **Auth**: лимит неудачных попыток по IP (`MCP_AUTH_FAIL_LIMIT=30`,
+  `MCP_AUTH_FAIL_WINDOW=60`) режет только невалидные токены (429); валидный токен
+  проходит всегда, а без известного IP лимит не применяется; недоступный JWKS при пустом кэше → 503
+  `Retry-After` вместо 401 (в том числе для неизвестного `kid` при сбое IdP; устаревшие ключи живут не дольше `MCP_JWKS_MAX_STALE`); `kid` вне `[A-Za-z0-9._:-]{1,128}` отклоняется сразу; неизвестный `kid` отклоняется без перебора ключей;
   проверка `typ` (`MCP_JWT_REQUIRED_TYP`) и `sub` (`MCP_JWT_REQUIRE_SUB`).
 - **URL**: `MCP_TOKEN_EXCHANGE_URL`, JWKS, issuer и `MCP_LEGACY_BASE_URL` должны
   быть https (или localhost); исключение — `MCP_ALLOW_INSECURE_URLS=true`.
@@ -439,6 +440,8 @@ services:
 | `MCP_JWT_ALGORITHM` | `RS256` | Алгоритм подписи; whitelist RS*/ES* (запрет `none`/HS*) |
 | `MCP_JWKS_CACHE_TTL` | `300` | TTL кэша JWKS, сек |
 | `MCP_JWT_LEEWAY` | `30` | Clock skew допуск, сек |
+| `MCP_JWKS_MAX_STALE` | `3600` | Сколько секунд после последнего успешного fetch'а можно использовать устаревшие JWKS при недоступном IdP (0 — без предела); затем 503 |
+| `MCP_CB_COUNT_500` | `false` | Считать отказом breaker'а и HTTP 500 (по умолчанию только 502/503/504) |
 | `MCP_JWT_REQUIRED_TYP` | — | Если задан, заголовок `typ` токена должен совпасть (например `at+jwt`) |
 | `MCP_JWT_REQUIRE_SUB` | `false` | Требовать claim `sub` |
 | `MCP_AUTH_FAIL_LIMIT` | `30` | Неудачных проверок токена с IP за окно до 429 |
