@@ -142,6 +142,8 @@ class Settings(BaseSettings):
     allowed_hosts: Annotated[list[str], NoDecode] = []
     # FIX(audit4-4): дополнительные запрещённые header-параметры meta-tools.
     forbidden_headers: Annotated[list[str], NoDecode] = []
+    # FIX(audit6-3): максимум байт тела входящего запроса (0 — без лимита).
+    max_request_bytes: int = 1_048_576
     # FIX: явное подтверждение dev-mode. auth_enabled=true без JWKS-URL раньше
     # тихо отключало Bearer-защиту (только warning в лог); теперь требует
     # явного MCP_DEV_MODE=true — иначе fail fast на старте (_validate_auth_jwks).

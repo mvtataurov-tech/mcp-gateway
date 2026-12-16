@@ -453,6 +453,7 @@ services:
 | `MCP_JWT_LEEWAY` | `30` | Clock skew допуск, сек |
 | `MCP_JWKS_MAX_STALE` | `3600` | Сколько секунд после последнего успешного fetch'а можно использовать устаревшие JWKS при недоступном IdP (0 — без предела); затем 503 |
 | `MCP_FORBIDDEN_HEADERS` | — | Дополнительные запрещённые header-параметры meta-tools и сгенерированных инструментов (comma-separated); встроенный список включает `X-Forwarded-*`, `X-Real-IP`, `Proxy-*`, `Connection`, `X-User-*`, `X-Auth-*` и др. |
+| `MCP_MAX_REQUEST_BYTES` | `1048576` | Максимальный размер тела входящего запроса; больше — HTTP 413 (0 — без лимита). Параметр `query` в `search_operations` ограничен 256 символами и 10 уникальными словами. |
 | `MCP_CB_COUNT_500` | `false` | Считать отказом breaker'а и HTTP 500 (по умолчанию только 502/503/504) |
 | `MCP_JWT_REQUIRED_TYP` | — | Если задан, заголовок `typ` токена должен совпасть (например `at+jwt`) |
 | `MCP_JWT_REQUIRE_SUB` | `false` | Требовать claim `sub` |

@@ -8,6 +8,7 @@ Route maps оставляют прямыми инструментами толь
   * invoke_operation(operation_id, params, limit?, fields?) — вызов через httpx.
 """
 
+import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
@@ -20,7 +21,7 @@ from fastmcp import FastMCP
 from .headers import _FORBIDDEN_HEADER_PREFIXES as _FORBIDDEN_HEADER_PREFIXES  # noqa: PLC0414
 from .headers import _FORBIDDEN_HEADERS as _FORBIDDEN_HEADERS  # noqa: PLC0414
 from .headers import _is_forbidden_header as _is_forbidden_header  # noqa: PLC0414
-from .index import OperationInfo
+from .index import MAX_QUERY_CHARS, OperationInfo
 from .index import search_operations as _search_index
 from .shaping import (
     DEFAULT_LIST_LIMIT,
@@ -151,7 +152,16 @@ def register_meta_tools(
     async def search_operations_tool(
         query: str, service: str | None = None
     ) -> list[dict[str, Any]]:
-        found = _search_index(operations, query, service=service, limit=10)
+        # FIX(audit6-1): слишком длинный запрос — явная ошибка; сам поиск вне event loop.
+        if len(query) > MAX_QUERY_CHARS:
+            return [
+                {
+                    "error": "invalid_argument",
+                    "message": f"query длиннее {MAX_QUERY_CHARS} символов.",
+                    "hint": "Сформулируйте запрос короче (несколько ключевых слов).",
+                }
+            ]
+        found = await asyncio.to_thread(_search_index, operations, query, service=service, limit=10)
         return [
             {
                 "operation_id": op.operation_id,

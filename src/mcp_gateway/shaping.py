@@ -23,6 +23,8 @@ DEFAULT_LIST_LIMIT = 20
 DEFAULT_MAX_CHARS = 16000
 # FIX(N10): тело ответа больше этого лимита не парсим/не возвращаем целиком.
 MAX_BODY_BYTES = 1_000_000  # 1 МБ
+# FIX(audit6-2): верхняя граница подсказки Retry-After (сутки).
+MAX_RETRY_AFTER_SECONDS = 86_400
 
 
 _WRAPPER_KEYS = ("items", "data", "results")
@@ -169,17 +171,23 @@ def _parse_retry_after(raw: str | None) -> int | None:
     if not raw:
         return None
     value = raw.strip()
-    if value.isdigit():
-        return int(value)
+    # FIX(audit6-2): только ASCII-цифры ограниченной длины (``"²".isdigit()`` истинно,
+    # а int() на нём и на 5000 цифрах падал ValueError); результат ограничен сверху.
+    if value.isascii() and value.isdigit():
+        return min(int(value[:12]), MAX_RETRY_AFTER_SECONDS) if len(value) <= 12 else None
     try:
         dt = parsedate_to_datetime(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         return None
     if dt is None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
-    return max(0, int(dt.timestamp() - time.time()))
+    try:
+        seconds = int(dt.timestamp() - time.time())
+    except (OverflowError, OSError, ValueError):
+        return None
+    return min(max(0, seconds), MAX_RETRY_AFTER_SECONDS)
 
 
 def format_http_error(
