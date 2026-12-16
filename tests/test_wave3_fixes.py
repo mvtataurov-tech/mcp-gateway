@@ -33,7 +33,8 @@ from fastmcp import FastMCP
 from pydantic import ValidationError
 from starlette.requests import Request
 
-from mcp_gateway import downstream, server as gateway_server
+from mcp_gateway import downstream
+from mcp_gateway import server as gateway_server
 from mcp_gateway.auth import GatewayAuthProvider
 from mcp_gateway.config import Settings, get_settings
 from mcp_gateway.ratelimit import RateLimiter, RateLimitResult
@@ -53,7 +54,7 @@ def _make_request(headers: dict[str, str], client_host: str | None = "203.0.113.
     scope: dict[str, Any] = {"type": "http", "headers": raw_headers}
     if client_host is not None:
         scope["client"] = (client_host, 54321)
-    return Request(scope)  # type: ignore[arg-type]
+    return Request(scope)
 
 
 def test_extract_client_ip_xff_first_left_is_original_client() -> None:
@@ -125,7 +126,7 @@ def make_gateway_client(
     """
     monkeypatch.setenv("MCP_DEV_MODE", "true")
     recorded: list[str | None] = []
-    real_setter = gateway_server.set_current_client_ip
+    real_setter = gateway_server.set_current_client_ip  # type: ignore[attr-defined]
 
     def spy(ip: str | None) -> Any:
         recorded.append(ip)
@@ -181,8 +182,8 @@ async def test_probe_cancelled_inside_fn_not_counted_as_failure() -> None:
 
     with pytest.raises(httpx.ConnectError):
         await breaker.call(failing)
-    assert breaker.state == "open"  # noqa: SLF001
-    failures_before = breaker._failures  # noqa: SLF001 — проверка внутреннего состояния
+    assert breaker.state == "open"
+    failures_before = breaker._failures
     await asyncio.sleep(0.06)  # recovery_timeout истёк → следующий вызов станет probe'ом
 
     entered = asyncio.Event()
@@ -194,23 +195,23 @@ async def test_probe_cancelled_inside_fn_not_counted_as_failure() -> None:
 
     task = asyncio.create_task(breaker.call(hanging_probe))
     await asyncio.wait_for(entered.wait(), timeout=2.0)  # probe in flight (fn вызван)
-    assert breaker.state == "half_open"  # noqa: SLF001 — probe начался
+    assert breaker.state == "half_open"
 
     task.cancel()  # CancelledError доставляется внутрь fn()
     with pytest.raises(asyncio.CancelledError):
         await task
 
     # Отмена не отказ: _failures не вырос, флаг сброшен, breaker в half_open.
-    assert breaker._failures == failures_before  # noqa: SLF001
-    assert breaker._probe_in_flight is False  # noqa: SLF001
-    assert breaker.state == "half_open"  # noqa: SLF001
+    assert breaker._failures == failures_before
+    assert breaker._probe_in_flight is False
+    assert breaker.state == "half_open"
 
     async def ok() -> str:
         return "ok"
 
     # Следующий вызов снова probe и штатно закрывает breaker.
     assert await asyncio.wait_for(breaker.call(ok), timeout=2.0) == "ok"
-    assert breaker.state == "closed"  # noqa: SLF001
+    assert breaker.state == "closed"
 
 
 async def test_parallel_calls_single_probe_and_cancel_releases_flag() -> None:
@@ -228,7 +229,7 @@ async def test_parallel_calls_single_probe_and_cancel_releases_flag() -> None:
 
     with pytest.raises(httpx.ConnectError):
         await breaker.call(failing)
-    assert breaker.state == "open"  # noqa: SLF001
+    assert breaker.state == "open"
     await asyncio.sleep(0.06)  # recovery_timeout истёк → следующий вызов станет probe'ом
 
     entered = asyncio.Event()
@@ -259,14 +260,14 @@ async def test_parallel_calls_single_probe_and_cancel_releases_flag() -> None:
     assert open_errors == len(tasks) - 1
 
     # Отмена не отказ: флаг сброшен, breaker в half_open; следующий вызов — probe.
-    assert breaker._probe_in_flight is False  # noqa: SLF001
-    assert breaker.state == "half_open"  # noqa: SLF001
+    assert breaker._probe_in_flight is False
+    assert breaker.state == "half_open"
 
     async def ok() -> str:
         return "ok"
 
     assert await asyncio.wait_for(breaker.call(ok), timeout=2.0) == "ok"
-    assert breaker.state == "closed"  # noqa: SLF001
+    assert breaker.state == "closed"
 
 
 # --- 2.3 Валидация минимального rate_limit_window ---------------------------------
@@ -324,7 +325,7 @@ async def test_rate_limiter_subject_special_chars_key_intact() -> None:
             return RateLimitResult(allowed=True, remaining=limit, retry_after=0.0)
 
     backend = _CapturingBackend()
-    limiter = RateLimiter(limit=5, window_seconds=60.0, backend=backend)
+    limiter = RateLimiter(limit=5, window_seconds=60.0, backend=backend)  # type: ignore[arg-type]
     result = await limiter.check("agent:x\r\ninj:ect")
     assert result.allowed is True
     assert backend.key == "agent:x\r\ninj:ect"  # ни обрезки, ни подмены неймспейса

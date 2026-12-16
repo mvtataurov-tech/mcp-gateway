@@ -120,7 +120,7 @@ curl -s localhost:8080/mcp \
 ## Уровень 3. Docker-образ
 
 ```bash
-make docker-build                       # тег = version+git sha (0.3.0+g…)
+make docker-build                       # тег = version+git sha (0.3.0-<sha>)
 docker images | grep mcp-gateway
 
 # Быстрая проверка образа без auth:

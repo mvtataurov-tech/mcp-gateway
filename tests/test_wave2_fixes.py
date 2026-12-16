@@ -73,7 +73,7 @@ class _GatedAsyncClient:
         self._started = started
         self._release = release
 
-    async def __aenter__(self) -> "_GatedAsyncClient":
+    async def __aenter__(self) -> "_GatedAsyncClient":  # noqa: PYI034
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -93,7 +93,9 @@ async def test_load_spec_url_does_not_block_event_loop(monkeypatch: pytest.Monke
     started = asyncio.Event()
     release = asyncio.Event()
     monkeypatch.setattr(
-        spec_loader.httpx, "AsyncClient", lambda **kwargs: _GatedAsyncClient(started, release)
+        spec_loader.httpx,  # type: ignore[attr-defined]
+        "AsyncClient",
+        lambda **kwargs: _GatedAsyncClient(started, release),
     )
     settings = _settings(openapi_spec_url="http://spec.test/openapi.json")
 
@@ -121,7 +123,9 @@ async def test_load_policy_spec_url_does_not_block_event_loop(
     started = asyncio.Event()
     release = asyncio.Event()
     monkeypatch.setattr(
-        services_server.httpx, "AsyncClient", lambda **kwargs: _GatedAsyncClient(started, release)
+        services_server.httpx,  # type: ignore[attr-defined]
+        "AsyncClient",
+        lambda **kwargs: _GatedAsyncClient(started, release),
     )
     policy = ServicePolicy(
         name="orders",
@@ -190,7 +194,7 @@ async def test_probe_cancelled_during_lock_wait_releases_flag() -> None:
 
     # Lock свободен (probe отпустил его до входа в fn) — захватываем его тестом:
     # после отказа fn() except-обработчик заблокируется на `async with self._lock`.
-    await breaker._lock.acquire()  # noqa: SLF001 — детерминированное воспроизведение зазора
+    await breaker._lock.acquire()
     proceed.set()
     await asyncio.sleep(0.01)  # обработчик дошёл до блокирующего захвата лока
 

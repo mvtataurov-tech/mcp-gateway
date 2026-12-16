@@ -24,13 +24,13 @@ require_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "Нужен '$1', но не найден в PATH"
 }
 
-# semver из pyproject.toml + короткий git sha: 0.3.0+g1a2b3c4.
+# semver из pyproject.toml + короткий git sha: 0.3.0-1a2b3c4 ("+" недопустим в docker-теге).
 project_version() {
     local version sha
     version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' pyproject.toml | head -n1)"
     [ -n "$version" ] || die "Не найдена версия в pyproject.toml"
     sha="$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
-    printf '%s+%s' "$version" "$sha"
+    printf '%s-%s' "$version" "$sha"
 }
 
 # Полный ref образа без тега: ghcr.io/mvtataurov-tech/mcp-gateway.

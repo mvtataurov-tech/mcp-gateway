@@ -350,7 +350,7 @@ class _LuaFake:
     async def eval(self, script: str, numkeys: int, *args: object) -> int:
         assert numkeys == 1
         key = str(args[0])
-        ttl = int(args[1])
+        ttl = int(args[1])  # type: ignore[call-overload]
         self.eval_calls.append((numkeys, key, ttl))
         count = self.counters.get(key, 0) + 1
         self.counters[key] = count
@@ -768,10 +768,7 @@ def test_n12_invalid_numeric_values_rejected(tmp_path: Path, field_line: str, ma
 def test_n12_invalid_base_url_rejected(tmp_path: Path, bad_url: str) -> None:
     path = tmp_path / "services.yaml"
     path.write_text(
-        "services:\n"
-        "  - name: orders\n"
-        f"    base_url: {bad_url}\n"
-        "    audience: orders-api\n",
+        f"services:\n  - name: orders\n    base_url: {bad_url}\n    audience: orders-api\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="base_url"):
@@ -782,10 +779,7 @@ def test_n12_invalid_base_url_rejected(tmp_path: Path, bad_url: str) -> None:
 def test_n12_invalid_name_rejected(tmp_path: Path, bad_name: str) -> None:
     path = tmp_path / "services.yaml"
     path.write_text(
-        "services:\n"
-        f"  - name: '{bad_name}'\n"
-        "    base_url: http://x.test\n"
-        "    audience: a\n",
+        f"services:\n  - name: '{bad_name}'\n    base_url: http://x.test\n    audience: a\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="имя"):
@@ -978,7 +972,7 @@ async def test_n20_oversized_url_rejected(monkeypatch: pytest.MonkeyPatch) -> No
             return None
 
     class FakeAsyncClient:
-        async def __aenter__(self) -> "FakeAsyncClient":
+        async def __aenter__(self) -> "FakeAsyncClient":  # noqa: PYI034
             return self
 
         async def __aexit__(self, *exc: object) -> None:

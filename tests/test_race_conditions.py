@@ -194,7 +194,7 @@ class _YieldingEvalFake:
         assert numkeys == 1
         await asyncio.sleep(0)
         key = str(args[0])
-        ttl = int(args[1])
+        ttl = int(args[1])  # type: ignore[call-overload]
         count = self.counters.get(key, 0) + 1
         self.counters[key] = count
         if count == 1:
