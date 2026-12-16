@@ -79,7 +79,7 @@ tool call (per-service hook / DownstreamExecutor):
 
 ## Безопасность и проверки
 
-Сводная карта защит — где что Enforcement'ится:
+Сводная карта защит — где каждая реализована:
 
 | Уровень | Защита | Реализация |
 | --- | --- | --- |
@@ -183,7 +183,7 @@ tool call (per-service hook / DownstreamExecutor):
 - **Инъекция через path-параметры**: значения кодируются (`quote(safe="")`) —
   `../admin`, `?x=1`, `#fragment` не меняют путь/query downstream'а;
   неразрешённые placeholder'ы → ошибка, а не запрос с `{...}` в URL.
-- **Капы ответов**: `MCP_MAX_RESPONSE_CHARS` (трuncation + hint), лимиты списков
+- **Капы ответов**: `MCP_MAX_RESPONSE_CHARS` (truncation + hint), лимиты списков
   клампятся (`page_limit`, дефолт/границы из настроек), ошибки форматируются
   redacted-структурой с капом detail.
 - **Лимит размера спеки** (`MAX_SPEC_BYTES`) — защита от раздутого файла/URL.
@@ -380,7 +380,7 @@ make check-auth    # auth flow end-to-end в одном процессе (шаг
 
 ## Структура проекта
 
-```text.
+```text
 ├── src/
 │   └── mcp_gateway/
 │       ├── server.py          # корень: auth + meta/curated tools + mount, /mcp,
