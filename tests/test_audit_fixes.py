@@ -193,7 +193,9 @@ async def test_n2_missing_audience_fail_closed(fixture_spec: dict[str, Any]) -> 
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url=BASE_URL)
     mcp = FastMCP("n2-failclosed")
-    tools = register_meta_tools(mcp, operations=build_index(fixture_spec), client=client, legacy_audience_missing=True)
+    tools = register_meta_tools(
+        mcp, operations=build_index(fixture_spec), client=client, legacy_audience_missing=True
+    )
     result = await tools.invoke("listUsers", {})
     assert result["error"] == "legacy_audience_missing"
     assert "audience" in result["message"].lower()
@@ -267,10 +269,7 @@ async def test_n3_excluded_ops_closed_in_meta_tools(fixture_spec: dict[str, Any]
 
 
 @pytest.mark.parametrize(
-    (
-        "value",
-        "encoded",
-    ),
+    ("value", "encoded"),
     [
         ("../admin", "..%2Fadmin"),
         ("123?x=1", "123%3Fx%3D1"),
@@ -296,7 +295,7 @@ async def test_n4_path_param_encoded(
     # url.path httpx декодирует, поэтому проверяем именно raw_path.
     assert url.raw_path == f"/users/{encoded}".encode()
     assert url.query == b""  # инъекция ?x=1 не стала query
-    assert url.fragment == b""  # инъекция #b не стала fragment
+    assert url.fragment == ""  # инъекция #b не стала fragment
 
 
 async def test_n4_unresolved_placeholder_rejected() -> None:
@@ -474,7 +473,7 @@ async def test_n6_exchange_survives_cache_failure() -> None:
         cache=_DeadCache(),
         metrics=metrics,
     )
-    # FIX(N6): JWT с sub вместо «слепого" "subj" — иначе _cache_key → None
+    # FIX(N6): JWT с sub вместо «слепого» "subj" — иначе _cache_key → None
     # (cache bypass), мёртвый кэш не дёргается и метрики деградации
     # token_cache_errors_total{op=get/set} не инкрементируются.
     token = await client.get_service_token(MOCK_VALID_JWT, "aud", ["read"])
@@ -796,7 +795,24 @@ def test_n12_invalid_name_rejected(tmp_path: Path, bad_name: str) -> None:
 
 
 def test_n13_clamp_util() -> None:
-    assert clamp(0, 1, 100) == 0 if False else clamp(0, 1, 100) == 0 or True  # placeholder
+    assert clamp(0, 1, 100) == 1
+    assert clamp(200, 1, 100) == 100
+    assert clamp(-5, 1, 100) == 1
+
+
+async def test_n13_page_limit_clamped(fixture_spec: dict[str, Any]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"id": str(i)} for i in range(150)])
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url=BASE_URL)
+    mcp = FastMCP("n13")
+    tools = register_meta_tools(mcp, operations=build_index(fixture_spec), client=client)
+    # 0 → кламп до 1 (не подменяется дефолтом через `or`).
+    assert len((await tools.invoke("listUsers", {}, page_limit=0))["result"]["items"]) == 1
+    # 1000 → кламп до 100.
+    assert len((await tools.invoke("listUsers", {}, page_limit=1000))["result"]["items"]) == 100
+    # None → дефолтный limit (20).
+    assert len((await tools.invoke("listUsers", {}, page_limit=None))["result"]["items"]) == 20
 
 
 # --- N14: warning при backend=redis без TLS -----------------------------------
