@@ -293,7 +293,7 @@ thundering herd breaker'а, sharded locks кэша, атомарность EVAL-
 ### Сборка — `scripts/build.sh`
 
 ```bash
-bash scripts/build.sh             # тег = version+git sha (0.3.0+g1a2b3c4), --load в daemon
+bash scripts/build.sh             # тег = version+git sha (0.3.0-1a2b3c4), --load в daemon
 bash scripts/build.sh --push      # + push в реестр (BuildKit cache-from)
 bash scripts/build.sh --latest    # + тег :latest
 TAG=v1.2.3 REGISTRY=ghcr.io IMAGE_REPO=mvtataurov-tech/mcp-gateway bash scripts/build.sh --push
