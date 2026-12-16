@@ -148,6 +148,10 @@ def _tokens(text: str) -> list[str]:
     return [t for t in re.split(r"[^\w]+", text.lower()) if t]
 
 
+MAX_QUERY_CHARS = 256
+MAX_QUERY_WORDS = 10
+
+
 def search_operations(
     operations: list[OperationInfo],
     query: str,
@@ -160,11 +164,13 @@ def search_operations(
     ``service`` фильтрует по тегу или префиксу пути (``/orders`` → теги
     ``orders`` либо пути, начинающиеся с ``/orders``).
     """
-    q = query.lower().strip()
+    # FIX(audit6-1): запрос ограничен по длине и числу уникальных слов — иначе
+    # синхронный поиск по 100 КБ слов блокировал event loop десятки секунд.
+    q = query[:MAX_QUERY_CHARS].lower().strip()
     # FIX(B1): запрос разбивается на слова; операция подходит, если КАЖДОЕ слово
     # встречается хотя бы в одном поле (раньше целая фраза искалась как подстрока
     # и «get customer orders» ничего не находил). Цельная фраза даёт бонус.
-    words = _tokens(q)
+    words = list(dict.fromkeys(_tokens(q)))[:MAX_QUERY_WORDS]
     svc = service.strip().lower().strip("/") if service else ""
 
     scored: list[tuple[int, OperationInfo]] = []

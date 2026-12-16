@@ -58,6 +58,7 @@ from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
 from fastmcp.server.http import StarletteWithLifespan, create_streamable_http_app
 from fastmcp.server.providers.openapi import RouteMap
+from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -317,6 +318,79 @@ def _extract_client_ip(request: Request, settings: Settings) -> str | None:
             "X-Real-IP: некорректный IP %r (peer=%s) — откат на client.host", candidate, peer
         )
     return peer
+
+
+class _MaxBodyMiddleware:
+    """Лимит размера тела входящего запроса (чистый ASGI, FIX(audit6-3)).
+
+    Проверяет ``Content-Length`` и считает байты при потоковом чтении (chunked);
+    при превышении отвечает 413, не дочитывая тело. ``max_bytes <= 0`` — без лимита.
+    """
+
+    def __init__(self, app: Any, max_bytes: int) -> None:
+        self.app = app
+        self._max = max_bytes
+
+    async def __call__(
+        self, scope: dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]
+    ) -> None:
+        if scope["type"] != "http" or self._max <= 0:
+            await self.app(scope, receive, send)
+            return
+        declared = Headers(scope=scope).get("content-length")
+        if (
+            declared is not None
+            and declared.isascii()
+            and declared.isdigit()
+            and int(declared) > self._max
+        ):
+            await self._reject(send)
+            return
+        received = 0
+        exceeded = False
+        rejected = False
+
+        async def _receive() -> Any:
+            nonlocal received, exceeded
+            if exceeded:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self._max:
+                    # Исключение из receive приложение превращает в 400/500, поэтому
+                    # сообщаем об обрыве, а ответ 413 подставляем в _send.
+                    exceeded = True
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def _send(message: Any) -> None:
+            nonlocal rejected
+            if exceeded:
+                if not rejected:
+                    rejected = True
+                    await self._reject(send)
+                return
+            await send(message)
+
+        await self.app(scope, _receive, _send)
+        if exceeded and not rejected:
+            await self._reject(send)
+
+    async def _reject(self, send: Callable[..., Any]) -> None:
+        body = b'{"error":"request_too_large"}'
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                    (b"connection", b"close"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
 
 
 class _ClientIPMiddleware:
@@ -842,6 +916,7 @@ def create_app(
     # (BaseHTTPMiddleware запускает приложение в отдельной задаче, буферизует
     # стримы и добавляет накладные расходы на каждый запрос, в т.ч. SSE).
     app.add_middleware(_ClientIPMiddleware, settings=settings)
+    app.add_middleware(_MaxBodyMiddleware, max_bytes=settings.max_request_bytes)  # FIX(audit6-3)
 
     # FIX(N8): services_ready по факту монтирования, а не наличия YAML-политик.
     # Политики есть, но все спеки битые → mounted=0 → not_ready. Для внешнего
