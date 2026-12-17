@@ -49,15 +49,11 @@ async def test_meta_search_rejects_long_query_and_does_not_block_loop(
     # Детерминизм: реальный поиск по 300 операциям завершается быстрее, чем
     # ticker успевает получить управление, и тест флапал. Замедляем поиск в
     # потоке: если бы он шёл в event loop, ticker не получил бы ни одного тика.
-    from mcp_gateway import meta_tools
-
-    real_search = meta_tools._search_index
-
     def slow_search(*args: Any, **kwargs: Any) -> Any:
         time.sleep(0.2)
-        return real_search(*args, **kwargs)
+        return search_operations(*args, **kwargs)
 
-    monkeypatch.setattr(meta_tools, "_search_index", slow_search)
+    monkeypatch.setattr("mcp_gateway.meta_tools._search_index", slow_search)
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200)))
     tools = register_meta_tools(FastMCP("t"), operations=_ops(), client=client)
     result = await tools.search("a" * 5000)
