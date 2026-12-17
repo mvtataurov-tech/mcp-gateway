@@ -136,7 +136,7 @@ services:
 | `MCP_TOKEN_CACHE_MAX_TTL_SECONDS` | `300` | Потолок TTL |
 | **Rate limit** | | |
 | `MCP_RATE_LIMIT_BACKEND` | `local` | `off`, `local` (на pod), `redis` (общий) |
-| `MCP_RATE_LIMIT_RPM` | `120` | Вызовов вниз в окне на вызывающего |
+| `MCP_RATE_LIMIT_RPM` | `120` | Вызовов в окне на вызывающего |
 | `MCP_RATE_LIMIT_WINDOW` | `60` | Окно, целое число секунд не меньше 1 |
 | `MCP_RATE_LIMIT_ON_ERROR` | `fail_closed` | Сбой backend'а: `fail_closed` или `fail_open` |
 | **Устойчивость и Redis** | | |
