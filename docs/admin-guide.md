@@ -320,6 +320,7 @@ Meta-tools и billing-tools возвращают словарь `{"error": "<к�
 | --- | --- | --- |
 | `unauthenticated` | Auth включён, а токена вызывающего нет | Передайте Bearer-токен |
 | `unidentified_caller` | Нет `client_id`, `sub` и IP: нечем идентифицировать вызывающего | Проверьте claims токена и `MCP_TRUSTED_PROXIES` |
+| `invalid_tenant` | Claim `tenant_id` — не строка и не целое число (список, объект, bool), содержит управляющие символы или длиннее 128 символов | Исправьте claim на стороне IdP; вызов без tenant не выполняется, чтобы токены разных tenant не делили кэш |
 | `insufficient_scopes` | У вызывающего нет ни одного scope из `MCP_REQUIRED_SCOPES` | Выдайте нужный scope в IdP |
 | `rate_limited` | Превышен лимит запросов; поле `retry_after_seconds` | Повторите после паузы или увеличьте `MCP_RATE_LIMIT_RPM` / `rate_limit_per_minute` |
 | `rate_limit_backend_unavailable` | Redis лимитера недоступен при `fail_closed` | Восстановите Redis; `fail_open` — осознанное послабление |

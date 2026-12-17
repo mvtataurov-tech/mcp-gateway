@@ -414,12 +414,15 @@ class TokenExchangeClient:
         client_auth: ClientAuthenticator | None = None,
         max_cache_ttl: int | None = None,
         metrics: MetricsRegistry | None = None,
+        limits: httpx.Limits | None = None,
     ) -> None:
         self._token_url = token_url
         self._client_id = client_id
         self._client_secret = client_secret
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=10.0)
+        self._client = http_client or httpx.AsyncClient(
+            timeout=10.0, limits=limits if limits is not None else httpx.Limits()
+        )
         self._cache = cache
         self._leeway = leeway
         self._client_auth = client_auth or BasicClientAuth(client_id, client_secret)
@@ -544,8 +547,11 @@ class TokenExchangeClient:
             "subject_token_type": SUBJECT_TOKEN_TYPE_ACCESS,
             "requested_token_type": REQUESTED_TOKEN_TYPE_ACCESS,
             "audience": audience,
-            "scope": " ".join(scopes),
         }
+        # Пустой scope не отправляем: строгие IdP отвечают invalid_scope на scope="".
+        scope = " ".join(s for s in scopes if s)
+        if scope:
+            form["scope"] = scope
         form.update(self._client_auth.auth_form_fields())
 
         response = await self._client.post(

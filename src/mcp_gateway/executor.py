@@ -41,6 +41,7 @@ from .downstream import (
     TokenExchangeNotConfiguredError,
     UnauthenticatedError,
     UnidentifiableCallerError,
+    parse_tenant,
     resolve_caller_key,
 )
 from .metrics import MetricsRegistry
@@ -255,9 +256,8 @@ class DownstreamExecutor:
                 if not result.allowed:
                     raise RateLimitedError(caller_key, result.retry_after)
             # Скрытые параметры: tenant из claims, не из схемы tool'а.
-            raw_tenant = context.claims.get("tenant_id")
-            if raw_tenant:
-                tenant = str(raw_tenant)
+            tenant = parse_tenant(context.claims.get("tenant_id"), policy.name)
+            if tenant:
                 headers["X-Tenant-ID"] = tenant
             # 3. Exchange под целевой сервис (через breaker).
             try:
