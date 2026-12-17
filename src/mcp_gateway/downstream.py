@@ -131,6 +131,47 @@ class UnidentifiableCallerError(RuntimeError):
         self.service = service
 
 
+class InvalidTenantError(RuntimeError):
+    """Claim ``tenant_id`` имеет недопустимый тип или формат.
+
+    tenant уходит в ключ кэша обменного токена, поэтому «приведение к строке»
+    произвольной структуры (list/dict → ``"['a']"``) недопустимо. Вызов
+    отклоняется, а не выполняется без tenant: иначе токены разных tenant'ов
+    делили бы один ключ кэша.
+    """
+
+    def __init__(self, service: str, reason: str) -> None:
+        super().__init__(f"Недопустимый claim tenant_id для сервиса '{service}': {reason}.")
+        self.service = service
+
+
+_MAX_TENANT_LEN = 128
+
+
+def parse_tenant(raw: Any, service: str = "") -> str | None:
+    """Строгая нормализация claim ``tenant_id``.
+
+    Допустимы только ``str`` (непустая, без управляющих символов, до
+    128 символов) и ``int`` (не ``bool``). Пустые/отсутствующие значения
+    (``None``, ``""``, ``0``, пустые контейнеры) = «tenant не задан».
+    Всё остальное — ``InvalidTenantError``.
+    """
+    if not raw and not isinstance(raw, bool):
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, str | int):
+        raise InvalidTenantError(
+            service, f"ожидается строка или целое, получено {type(raw).__name__}"
+        )
+    value = str(raw).strip() if isinstance(raw, str) else str(raw)
+    if not value:
+        return None
+    if len(value) > _MAX_TENANT_LEN:
+        raise InvalidTenantError(service, f"длина больше {_MAX_TENANT_LEN}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise InvalidTenantError(service, "содержит управляющие символы")
+    return value
+
+
 class UnauthenticatedError(RuntimeError):
     """Auth включён, но токена вызывающего в контексте нет (FIX(S5): fail closed).
 
@@ -321,6 +362,7 @@ def make_service_client(
     required_scopes: Sequence[str] = (),
     require_auth: bool = False,
     http_breaker: CircuitBreaker | None = None,
+    limits: httpx.Limits | None = None,
 ) -> httpx.AsyncClient:
     """AsyncClient для сервиса с auth-hook'ом (base_url из политики).
 
@@ -368,7 +410,7 @@ def make_service_client(
         scopes = policy.scopes_for_method(request.method)
         claims = getattr(access, "claims", None) or {}
         raw_tenant = claims.get("tenant_id") if hasattr(claims, "get") else None
-        tenant = str(raw_tenant) if raw_tenant else None
+        tenant = parse_tenant(raw_tenant, policy.name)
 
         async def _exchange() -> ServiceToken:
             # FIX(audit2-2): вместо assert — управляемая ошибка конфигурации.
@@ -396,6 +438,8 @@ def make_service_client(
     }
     if policy.base_url:
         kwargs["base_url"] = policy.base_url
+    if limits is not None:
+        kwargs["limits"] = limits
     # FIX(audit2-3): breaker сервиса (http_breaker) оборачивает сам HTTP-вызов,
     # а ``breaker`` — только обмен токена у IdP.
     return BreakerAsyncClient(breaker=http_breaker, max_response_bytes=MAX_BODY_BYTES, **kwargs)

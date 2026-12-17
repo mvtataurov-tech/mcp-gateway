@@ -11,6 +11,7 @@ import httpx
 
 from .downstream import (
     InsufficientScopesError,
+    InvalidTenantError,
     RateLimitedError,
     TokenExchangeNotConfiguredError,
     UnauthenticatedError,
@@ -35,6 +36,8 @@ def gateway_error_to_dict(exc: BaseException, *, service: str = "") -> dict[str,
         return {"error": "insufficient_scopes", "message": str(exc)}
     if isinstance(exc, UnidentifiableCallerError):
         return {"error": "unidentified_caller", "message": str(exc)}
+    if isinstance(exc, InvalidTenantError):
+        return {"error": "invalid_tenant", "message": str(exc)}
     if isinstance(exc, UnauthenticatedError):
         return {"error": "unauthenticated", "message": str(exc)}
     if isinstance(exc, CircuitOpenError):

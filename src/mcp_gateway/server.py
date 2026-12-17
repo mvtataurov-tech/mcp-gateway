@@ -207,12 +207,16 @@ def _validate_startup_config(
         logger.warning("/metrics открыт без токена: задайте MCP_METRICS_TOKEN")
 
 
-def _make_http_client(base_url: str | None, timeout: float) -> httpx.AsyncClient:
+def _make_http_client(
+    base_url: str | None, timeout: float, limits: httpx.Limits | None = None
+) -> httpx.AsyncClient:
     """Фабрика клиента: в свежем httpx base_url=None больше не принимается,
     поэтому передаём ключ только когда URL реально есть."""
     kwargs: dict[str, Any] = {}
     if base_url:
         kwargs["base_url"] = base_url
+    if limits is not None:
+        kwargs["limits"] = limits
     return httpx.AsyncClient(timeout=timeout, **kwargs)
 
 
@@ -505,6 +509,7 @@ def _build_token_exchange(
         ),
         max_cache_ttl=settings.token_cache_max_ttl_seconds,
         metrics=metrics,
+        limits=settings.http_limits(),
     )
 
 
@@ -582,7 +587,9 @@ async def create_server(
                         "Token exchange настроен, но MCP_LEGACY_AUDIENCE не задан — "
                         "invoke_operation будет fail closed (legacy-сервису не назначена audience)"
                     )
-                    http_client = _make_http_client(base_url, settings.request_timeout)
+                    http_client = _make_http_client(
+                        base_url, settings.request_timeout, settings.http_limits()
+                    )
                 else:
                     legacy_limiter = (
                         rate_limiter_factory(legacy_policy)
@@ -605,11 +612,14 @@ async def create_server(
                         http_breaker=legacy_http_breaker,
                         required_scopes=settings.required_scopes,
                         require_auth=require_auth,
+                        limits=settings.http_limits(),
                     )
             else:
-                http_client = _make_http_client(base_url, settings.request_timeout)
+                http_client = _make_http_client(
+                    base_url, settings.request_timeout, settings.http_limits()
+                )
         else:
-            http_client = _make_http_client(None, settings.request_timeout)
+            http_client = _make_http_client(None, settings.request_timeout, settings.http_limits())
         # FIX(N7): внутренний клиент create_server (ветка client=None) — в cleanup.
         if cleanup is not None:
             cleanup.append(http_client.aclose)
@@ -673,6 +683,7 @@ async def create_server(
             breaker_registry=breaker_registry,
             require_auth=require_auth,
             forbidden_headers=settings.forbidden_headers,
+            limits=settings.http_limits(),
         )
     # FIX(N8): фактическое число смонтированных сервисов (не просто наличие
     # политик в YAML) — create_app считает по нему services_ready. Динамический
@@ -699,6 +710,7 @@ async def create_server(
                 breaker_registry=breaker_registry,
                 require_auth=require_auth,
                 forbidden_headers=settings.forbidden_headers,
+                limits=settings.http_limits(),
             )
             failed_policies[:] = still_failed
             mcp.gateway_mounted_count += len(newly)  # type: ignore[attr-defined]

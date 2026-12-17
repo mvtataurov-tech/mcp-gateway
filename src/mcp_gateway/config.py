@@ -24,6 +24,7 @@ from functools import lru_cache
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
+import httpx
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
@@ -75,6 +76,27 @@ class Settings(BaseSettings):
     max_response_chars: int = 16000  # ~4000 токенов (грубо 1 токен ≈ 4 символа)
     default_list_limit: int = 20
     request_timeout: float = 30.0
+
+    # --- Пул соединений httpx (клиенты к downstream-сервисам и IdP) ---
+    # Дефолты совпадают с httpx (100 / 20), но теперь настраиваются: шлюз с сотнями
+    # параллельных вызовов LLM-агентов упирается в PoolTimeout при малом пуле.
+    http_max_connections: int = Field(
+        100,
+        ge=1,
+        validation_alias=AliasChoices("MCP_HTTP_MAX_CONNECTIONS", "HTTP_MAX_CONNECTIONS"),
+    )
+    http_max_keepalive_connections: int = Field(
+        20,
+        ge=0,
+        validation_alias=AliasChoices(
+            "MCP_HTTP_MAX_KEEPALIVE_CONNECTIONS", "HTTP_MAX_KEEPALIVE_CONNECTIONS"
+        ),
+    )
+    http_keepalive_expiry: float = Field(
+        5.0,
+        gt=0,
+        validation_alias=AliasChoices("MCP_HTTP_KEEPALIVE_EXPIRY", "HTTP_KEEPALIVE_EXPIRY"),
+    )
 
     # --- Доверенные прокси (FIX 2.1: корректный IP клиента за балансировщиком) ---
     # За Nginx/ALB ``request.client.host`` — адрес самого прокси, и все клиенты
@@ -283,6 +305,23 @@ class Settings(BaseSettings):
             if url:
                 check_secure_url(url, env_name)
         return self
+
+    @model_validator(mode="after")
+    def _validate_http_limits(self) -> "Settings":
+        """keepalive-пул не может превышать общий лимит соединений."""
+        if self.http_max_keepalive_connections > self.http_max_connections:
+            raise ValueError(
+                "MCP_HTTP_MAX_KEEPALIVE_CONNECTIONS не может превышать MCP_HTTP_MAX_CONNECTIONS"
+            )
+        return self
+
+    def http_limits(self) -> httpx.Limits:
+        """``httpx.Limits`` из настроек пула соединений."""
+        return httpx.Limits(
+            max_connections=self.http_max_connections,
+            max_keepalive_connections=self.http_max_keepalive_connections,
+            keepalive_expiry=self.http_keepalive_expiry,
+        )
 
     @field_validator("trusted_proxies", mode="before")
     @classmethod

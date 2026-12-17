@@ -98,6 +98,9 @@ services:
 | `MCP_MAX_RESPONSE_CHARS` | `16000` | Предел размера ответа инструмента |
 | `MCP_DEFAULT_LIST_LIMIT` | `20` | Предел элементов списка |
 | `MCP_REQUEST_TIMEOUT` | `30.0` | Таймаут запросов к бэкендам, с |
+| `MCP_HTTP_MAX_CONNECTIONS` | `100` | Предел одновременных соединений httpx-клиента (на сервис и на IdP); при нехватке — `PoolTimeout` |
+| `MCP_HTTP_MAX_KEEPALIVE_CONNECTIONS` | `20` | Сколько простаивающих соединений держать открытыми; не больше `MCP_HTTP_MAX_CONNECTIONS` |
+| `MCP_HTTP_KEEPALIVE_EXPIRY` | `5.0` | Через сколько секунд закрывается простаивающее соединение |
 | `MCP_MAX_REQUEST_BYTES` | `1048576` | Предел тела входящего запроса, при превышении 413 (0 — без предела) |
 | `MCP_FORBIDDEN_HEADERS` | — | Дополнительные запрещённые header-параметры (через запятую); встроенный список включает `X-Forwarded-*`, `X-Real-IP`, `Proxy-*`, `Connection`, `X-User-*`, `X-Auth-*` |
 | `MCP_ALLOWED_HOSTS` | — | Разрешённые хосты `base_url`, спек, IdP и JWKS (через запятую) |

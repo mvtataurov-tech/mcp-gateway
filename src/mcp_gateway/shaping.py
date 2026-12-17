@@ -75,6 +75,22 @@ def _merge_projection(current: Any, extra: Any) -> Any:
     return extra
 
 
+def _merge_hints(gateway_hint: str, downstream_hint: Any, result: dict[str, Any]) -> str:
+    """Склеивает hint шлюза с hint downstream-сервиса, не теряя последний.
+
+    Строковый hint сервиса дописывается после hint шлюза; нестроковый
+    (не потерять структуру) переносится в ``service_hint``.
+    """
+    if downstream_hint in (None, "", [], {}):
+        return gateway_hint
+    if isinstance(downstream_hint, str):
+        if downstream_hint == gateway_hint:
+            return gateway_hint
+        return f"{gateway_hint} Подсказка сервиса: {downstream_hint}"
+    result["service_hint"] = downstream_hint
+    return gateway_hint
+
+
 def shape_payload(
     payload: Any,
     *,
@@ -123,8 +139,9 @@ def shape_payload(
 
     # FIX(N18): hint добавляем ДО проверки капа — иначе при переполнении капа
     # подсказка о truncation списка терялась (возвращался только char-cap hint).
-    if hint or wrapper_hint:
-        result["hint"] = hint or wrapper_hint
+    gateway_hint = hint or wrapper_hint
+    if gateway_hint:
+        result["hint"] = _merge_hints(gateway_hint, result.get("hint"), result)
 
     serialized = json.dumps(result, ensure_ascii=False)
     if len(serialized) > max_chars:

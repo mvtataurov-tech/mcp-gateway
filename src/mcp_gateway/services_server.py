@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-import httpx  # noqa: F401 — тесты патчат services_server.httpx.AsyncClient
+import httpx  # тесты патчат services_server.httpx.AsyncClient
 from fastmcp import FastMCP
 
 from .downstream import make_service_client
@@ -85,6 +85,7 @@ def create_service_server(
     breaker_registry: CircuitBreakerRegistry | None = None,
     require_auth: bool = False,
     forbidden_headers: Sequence[str] = (),
+    limits: httpx.Limits | None = None,
 ) -> FastMCP:
     """FastMCP-сервер одного сервиса: from_openapi + per-service auth-hook.
 
@@ -117,6 +118,7 @@ def create_service_server(
         http_breaker=http_breaker,
         required_scopes=required_scopes,
         require_auth=require_auth,
+        limits=limits,
     )
     # FIX(N7): per-service httpx-клиент — в cleanup-стек приложения.
     if cleanup is not None:
@@ -143,6 +145,7 @@ async def mount_services(
     require_auth: bool = False,
     failed: list[ServicePolicy] | None = None,
     forbidden_headers: Sequence[str] = (),
+    limits: httpx.Limits | None = None,
 ) -> list[FastMCP]:
     """Строит per-service серверы и монтирует их в root по ``/<name>``.
 
@@ -182,6 +185,7 @@ async def mount_services(
             breaker_registry=breaker_registry,
             require_auth=require_auth,
             forbidden_headers=forbidden_headers,
+            limits=limits,
         )
         # FIX: fastmcp 2.14+ сменил сигнатуру mount(prefix, server) на
         # mount(server, namespace=...) — старый порядок аргументов передавал
