@@ -16,7 +16,6 @@ cd "$(dirname "$0")"
 COMPOSE_FILE="docker-compose.e2e.yml"
 if docker compose version >/dev/null 2>&1; then
   COMPOSE=(docker compose -f "$COMPOSE_FILE")
-elib_placeholder=1
 else
   COMPOSE=(docker-compose -f "$COMPOSE_FILE")
 fi
