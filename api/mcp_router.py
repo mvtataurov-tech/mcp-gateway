@@ -2,7 +2,9 @@
 
 Special methods handled by the gateway itself:
   * ``tools/list``  — fan-out aggregation across all enabled servers with
-    graceful degradation (see :mod:`services.aggregator`);
+    graceful degradation (see :mod:`services.aggregator`); week 11: served from
+    the in-process :class:`~services.tool_cache.ToolRegistryCache` when present
+    (TTL snapshot + background refresh), falling back to a live aggregation;
   * ``tools/call``  — routed through the namespace map built during the last
     aggregation; falls back to header/params-based routing when no route is
     known yet.
@@ -125,22 +127,41 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
             content=jsonrpc_error_response(request.state.jsonrpc_id, ErrorCode.INVALID_REQUEST, "Invalid JSON-RPC request envelope")
         )
 
-    # --- 2. tools/list: fan-out aggregation with graceful degradation ----------
+    # --- 2. tools/list: cache-first (week 11), fan-out fallback -----------------
     if rpc_request.method == "tools/list":
-        aggregated = await aggregator.aggregate()
-        result: dict[str, Any] = {"tools": aggregated.tools}
-        if aggregated.servers_failed:
-            # degraded mode: tell the agent which servers did not contribute
-            result["_gateway_meta"] = {
-                "servers_ok": aggregated.servers_ok,
-                "degraded_servers": aggregated.servers_failed,
-            }
-        logger.info(
-            "mcp.tools_list",
-            tools=len(aggregated.tools),
-            servers_ok=aggregated.servers_ok,
-            degraded=list(aggregated.servers_failed),
-        )
+        cache = getattr(request.app.state, "tool_cache", None)
+        if cache is not None:
+            snapshot = await cache.get()
+            result: dict[str, Any] = {"tools": snapshot.tools}
+            if snapshot.servers_failed:
+                # degraded mode: tell the agent which servers did not contribute
+                result["_gateway_meta"] = {
+                    "servers_ok": snapshot.servers_ok,
+                    "degraded_servers": snapshot.servers_failed,
+                }
+            logger.info(
+                "mcp.tools_list",
+                tools=len(snapshot.tools),
+                servers_ok=snapshot.servers_ok,
+                degraded=list(snapshot.servers_failed),
+                cached=True,
+            )
+        else:
+            aggregated = await aggregator.aggregate()
+            result = {"tools": aggregated.tools}
+            if aggregated.servers_failed:
+                # degraded mode: tell the agent which servers did not contribute
+                result["_gateway_meta"] = {
+                    "servers_ok": aggregated.servers_ok,
+                    "degraded_servers": aggregated.servers_failed,
+                }
+            logger.info(
+                "mcp.tools_list",
+                tools=len(aggregated.tools),
+                servers_ok=aggregated.servers_ok,
+                degraded=list(aggregated.servers_failed),
+                cached=False,
+            )
         return JSONResponse(content=jsonrpc_success_response(rpc_request.id, result))
 
     # --- 3. tools/call: route via the namespace map -----------------------------
@@ -162,9 +183,7 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
         if server_name is None:
             return JSONResponse(
                 content=jsonrpc_error_response(
-                    rpc_request.id,
-                    ErrorCode.INVALID_REQUEST,
-                    f"No target MCP server specified (set the {SERVER_HEADER} header or params.server)",
+                    rpc_request.id, ErrorCode.INVALID_REQUEST, f"No target MCP server specified (set the {SERVER_HEADER} header or params.server)"
                 )
             )
         server = registry.get(server_name)
@@ -177,7 +196,7 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
     request.state.target_server = server.name
     structlog.contextvars.bind_contextvars(target_server=server.name)
 
-    # --- 5. token exchange (RFC 8693): per-service audience + scopes ------------
+    # --- 5. token exchange (RFC 8693): per-service audience + scopes --------------
     extra_headers: dict[str, str] | None = None
     exchanger: TokenExchangeService | None = getattr(request.app.state, "token_exchange", None)
     if exchanger is not None and exchanger.configured and server.audience:
@@ -186,9 +205,7 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
             # exchange required but the request carried no bearer token at all
             logger.warning("authz.subject_token_missing", target_server=server.name)
             return JSONResponse(
-                content=jsonrpc_error_response(
-                    rpc_request.id, ErrorCode.INVALID_REQUEST, "Subject token required for token exchange"
-                )
+                content=jsonrpc_error_response(rpc_request.id, ErrorCode.INVALID_REQUEST, "Subject token required for token exchange")
             )
 
         http_method = effective_http_method(rpc_request.method)
