@@ -9,6 +9,7 @@ from services.downstream_client import DownstreamClient
 
 FS_SERVER = MCPServerConfig(name="fs", url="http://fs-mcp.internal/mcp")
 GIT_SERVER = MCPServerConfig(name="git", url="http://git-mcp.internal/mcp")
+DB_SERVER = MCPServerConfig(name="db", url="http://db-mcp.internal/mcp")
 
 
 def make_settings(**overrides) -> Settings:

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-gateway"
-version = "0.1.0"
+version = "0.2.0"
 description = "Reliable Streamable-HTTP gateway in front of downstream MCP servers (FastAPI + asyncio + httpx)"
 requires-python = ">=3.11"
 dependencies = [
@@ -14,6 +14,7 @@ dependencies = [
     "pydantic>=2.8",
     "pydantic-settings>=2.4",
     "structlog>=24.1",
+    "PyYAML>=6.0",
 ]
 
 [project.optional-dependencies]

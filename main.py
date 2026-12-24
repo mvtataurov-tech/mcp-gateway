@@ -19,14 +19,15 @@ from api.mcp_router import TRACE_HEADER, router as mcp_router
 from core.config import Settings, get_settings
 from core.logging import configure_logging, trace_id_ctx_var
 from models.jsonrpc import ErrorCode, jsonrpc_error_response
+from services.aggregator import ToolsAggregator
 from services.downstream_client import (
     DownstreamClient,
     UpstreamBadResponseError,
     UpstreamError,
     UpstreamNetworkError,
     UpstreamTimeoutError,
-    build_server_registry,
 )
+from services.registry import ServiceRegistry
 
 logger = structlog.get_logger("mcp_gateway")
 
@@ -36,9 +37,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
     client = DownstreamClient(settings)
     app.state.downstream_client = client
+    app.state.aggregator = ToolsAggregator(app.state.registry, client)
     logger.info(
         "gateway.startup",
-        servers=[s.name for s in settings.mcp_servers],
+        servers=[s.name for s in app.state.registry.snapshot()],
         connect_timeout_s=settings.downstream_connect_timeout_s,
         read_timeout_s=settings.downstream_read_timeout_s,
         max_payload_bytes=settings.max_payload_bytes,
@@ -77,9 +79,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(level=settings.log_level)
 
-    app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version="0.2.0", lifespan=lifespan)
     app.state.settings = settings
-    app.state.server_registry = build_server_registry(settings)
+    app.state.registry = ServiceRegistry.from_settings(settings)
 
     @app.middleware("http")
     async def trace_context(request: Request, call_next):
@@ -103,7 +105,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> dict:
-        return {"status": "ok", "servers": list(app.state.server_registry)}
+        registry: ServiceRegistry = app.state.registry
+        return {
+            "status": "ok",
+            "servers": [
+                {"name": s.name, "enabled": s.enabled, "consecutive_failures": s.consecutive_failures}
+                for s in registry.snapshot()
+            ],
+        }
 
     app.include_router(mcp_router)
     return app
