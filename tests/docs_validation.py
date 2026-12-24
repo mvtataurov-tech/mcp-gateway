@@ -203,6 +203,7 @@ class IdPClientRegistration(_Strict):
 class OpenAPIInfo(_Strict):
     title: str = Field(min_length=1)
     version: str = Field(min_length=1)
+    description: str | None = None  # в реальных спеках почти всегда присутствует
 
 
 class OpenAPISpec(_Strict):
@@ -230,7 +231,7 @@ _MODELS: dict[BlockKind, type[BaseModel]] = {
 
 
 def _load(block: CodeBlock) -> Any:
-    """Парсит тело блока (json/yaml); кидает DocsValidationError на синеаксисе."""
+    """Парсит тело блока (json/yaml); кидает DocsValidationError на синтаксисе."""
     try:
         data = json.loads(block.content) if block.lang == "json" else yaml.safe_load(block.content)
     except (json.JSONDecodeError, yaml.YAMLError) as exc:
