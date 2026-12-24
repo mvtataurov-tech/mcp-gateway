@@ -8,11 +8,21 @@ Design notes:
     ``cachetools.TTLCache`` whose default timer is monotonic);
   * rate limiting is a sliding window: a deque of timestamps per key,
     pruned on every check;
-  * locks are one ``asyncio.Lock`` per name — ``acquire_lock`` is the
-    non-blocking variant (``locked()`` probe + acquire, no await in between,
-    hence race-free under a single loop);
+  * locks are one ``asyncio.Lock`` per name with token/expiry bookkeeping:
+    - ``acquire_lock`` is non-blocking (probe + acquire, no await in between —
+      race-free under a single loop); a lock whose TTL elapsed without
+      renewal is treated as orphaned and force-released for the taker-over;
+    - ``renew_lock`` extends the expiry while the token is held (leader
+      heartbeat); unknown/expired tokens return False;
   * pub/sub degrades to local :class:`asyncio.Queue` pump tasks purely for
     interface parity with the Redis store — messages never leave the process.
+    This also makes multi-pod election tests possible in-process: N electors
+    sharing one store instance coordinate through the same lock table.
+
+Known limitation (protocol-inherent): ``release_lock(name)`` is name-scoped,
+so a *zombie* leader that resumes after its TTL-steal could release the new
+holder's lock. Mitigated in practice: a steal only happens after ``ttl``
+seconds without renewal, i.e. the holder was already declared dead.
 """
 
 from __future__ import annotations
@@ -20,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
+import uuid
 from collections import deque
 
 import structlog
@@ -29,12 +40,16 @@ from core.state_store.base import Service, ToolList
 
 logger = structlog.get_logger("mcp_gateway.state_store.memory")
 
+_DEFAULT_PREFIX = "mcp-gw:"
+
 
 class InMemoryStateStore:
     """Process-local state store for single-pod deployments."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings
+        prefix = settings.redis_key_prefix if settings is not None else _DEFAULT_PREFIX
+        self._events_channel = f"{prefix}events"
         # registry -----------------------------------------------------------------
         self._registry_lock = asyncio.Lock()
         self._registry: dict[str, Service] = {}
@@ -42,12 +57,17 @@ class InMemoryStateStore:
         self._tool_cache: dict[str, tuple[float, ToolList]] = {}
         # rate limiting: key -> deque of hit timestamps (epoch seconds)
         self._rate_windows: dict[str, deque[float]] = {}
-        # locks: name -> asyncio.Lock (+ guard for lazy creation)
+        # locks: name -> asyncio.Lock + owner token + expiry (guard for lazy creation)
         self._locks: dict[str, asyncio.Lock] = {}
+        self._lock_tokens: dict[str, str] = {}
+        self._lock_expiry: dict[str, float] = {}
         self._lock_guard = asyncio.Lock()
         # pub/sub: channel -> subscriber queues + pump tasks
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         self._pump_tasks: list[asyncio.Task[None]] = []
+
+    def events_channel(self) -> str:
+        return self._events_channel
 
     # ------------------------------------------------------------- registry --
     async def get_registry(self) -> dict[str, Service]:
@@ -97,24 +117,36 @@ class InMemoryStateStore:
 
     # ----------------------------------------------------------------- locks --
     async def acquire_lock(self, name: str, ttl: int) -> bool:
+        now = time.time()
         async with self._lock_guard:
             lock = self._locks.get(name)
+            if lock is not None and lock.locked():
+                if self._lock_expiry.get(name, 0.0) > now:
+                    return False  # held by a live holder (renewing within TTL)
+                # TTL elapsed without renewal → the holder is dead; force-release
+                # the orphan on this single event loop and take it over.
+                lock.release()
             if lock is None:
                 lock = self._locks[name] = asyncio.Lock()
-        # No await between the probe and the acquire → race-free on one loop.
-        if lock.locked():
-            return False
-        await lock.acquire()
-        logger.debug("state_store.memory.lock_acquired", lock=name, ttl=ttl)
-        return True
+            await lock.acquire()  # fast path: no suspension when unlocked
+            self._lock_tokens[name] = uuid.uuid4().hex
+            self._lock_expiry[name] = now + ttl
+            return True
+
+    async def renew_lock(self, name: str, ttl: int) -> bool:
+        async with self._lock_guard:
+            if name not in self._lock_tokens:
+                return False  # never held here (or already released/stolen)
+            self._lock_expiry[name] = time.time() + ttl
+            return True
 
     async def release_lock(self, name: str) -> None:
         async with self._lock_guard:
+            token = self._lock_tokens.pop(name, None)
+            self._lock_expiry.pop(name, None)
             lock = self._locks.get(name)
-            if lock is not None:
-                if lock.locked():
-                    lock.release()
-                    logger.debug("state_store.memory.lock_released", lock=name)
+            if token is not None and lock is not None and lock.locked():
+                lock.release()
 
     # --------------------------------------------------------------- pub/sub --
     async def publish(self, channel: str, message: str) -> None:

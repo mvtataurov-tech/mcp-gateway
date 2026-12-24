@@ -1,4 +1,4 @@
-""":class:`RedisStateStore` — multi-pod StateStore implementation (weeks 12–13).
+""":class:`RedisStateStore` — multi-pod StateStore implementation (weeks 12–14).
 
 Key layout (all namespaced under ``settings.redis_key_prefix``)::
 
@@ -27,17 +27,18 @@ Degradation matrix when Redis is unreachable (the gateway must not fall over):
   rate limit                    **fail-open** + ERROR alert (a limiter outage
                                 must not brown out the gateway)
   locks                         **fail-closed** → False (background tasks
-                                skip the round instead of double-running)
+                                skip the round instead of double-running);
+                                ``renew_lock`` → False demotes the leader
   ============================  ==========================================
 
 Every failure is logged at ERROR and counted in ``redis_errors_total{operation}``.
 
-Atomicity:
-  * rate limiting runs :mod:`lua_scripts/rate_limit.lua` — prune + add + count
-    in one EVALSHA round-trip;
-  * lock release runs :mod:`lua_scripts/release_lock.lua` — compare-and-delete
-    on the owner token, so a pod can never release someone else's (expired and
-    re-acquired) lock. The token is remembered per lock name locally.
+Atomicity (Lua, EVALSHA with transparent EVAL fallback):
+  * rate limiting — :mod:`lua_scripts/rate_limit.lua`: prune + add + count;
+  * lock release — :mod:`lua_scripts/release_lock.lua`: compare-and-delete on
+    the owner token (a pod can never release a re-acquired foreign lock);
+  * lock renewal — :mod:`lua_scripts/renew_lock.lua`: compare-token + EXPIRE
+    (leader heartbeat; returns 0 once ownership is lost).
 """
 
 from __future__ import annotations
@@ -63,6 +64,7 @@ logger = structlog.get_logger("mcp_gateway.state_store.redis")
 _LUA_DIR = Path(__file__).parent / "lua_scripts"
 RATE_LIMIT_LUA = (_LUA_DIR / "rate_limit.lua").read_text(encoding="utf-8")
 RELEASE_LOCK_LUA = (_LUA_DIR / "release_lock.lua").read_text(encoding="utf-8")
+RENEW_LOCK_LUA = (_LUA_DIR / "renew_lock.lua").read_text(encoding="utf-8")
 
 Sleeper = Callable[[float], Awaitable[None]]
 
@@ -95,6 +97,7 @@ class RedisStateStore:
         # Lua scripts — redis-py handles EVALSHA→EVAL fallback after SCRIPT FLUSH
         self._rate_limit_script = redis_client.register_script(RATE_LIMIT_LUA)
         self._release_lock_script = redis_client.register_script(RELEASE_LOCK_LUA)
+        self._renew_lock_script = redis_client.register_script(RENEW_LOCK_LUA)
 
     @classmethod
     async def create(cls, settings: Settings) -> "RedisStateStore":
@@ -225,7 +228,26 @@ class RedisStateStore:
             return False  # background tasks skip the round instead of double-running
         if not acquired:
             return False
-        self._lock_tokens[name] = token  # remember ownership for compare-and-delete release
+        self._lock_tokens[name] = token  # remember ownership for renew/release
+        return True
+
+    async def renew_lock(self, name: str, ttl: int) -> bool:
+        """Heartbeat: extend the TTL while our token still owns the lock."""
+        token = self._lock_tokens.get(name)
+        if token is None:
+            logger.debug("state_store.redis.renew_without_token", lock=name)
+            return False
+        try:
+            renewed = await self._renew_lock_script(keys=[self._lock_key(name)], args=[token, ttl])
+        except Exception as exc:  # noqa: BLE001 — Redis down → ownership unverifiable
+            self._fail("renew_lock", exc)
+            return False
+        if not renewed:
+            # TTL expired or the lock was stolen → drop the stale token so the
+            # next acquire starts from a clean slate.
+            self._lock_tokens.pop(name, None)
+            logger.warning("state_store.redis.lock_renewal_lost", lock=name)
+            return False
         return True
 
     async def release_lock(self, name: str) -> None:
@@ -241,6 +263,9 @@ class RedisStateStore:
             self._fail("release_lock", exc)
 
     # --------------------------------------------------------------- pub/sub --
+    def events_channel(self) -> str:
+        return self._events_channel
+
     async def publish(self, channel: str, message: str) -> None:
         try:
             await self._redis.publish(channel, message)
