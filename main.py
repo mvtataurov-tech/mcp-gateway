@@ -3,21 +3,37 @@
 Run locally::
 
     uvicorn main:app --host 0.0.0.0 --port 8080
+
+Middleware stack (outermost → innermost): metrics → trace/span → JWT auth →
+payload guard. This ordering means 401/413 responses are still counted by
+Prometheus, the request span covers auth + routing, and unauthenticated
+requests are rejected before their body is buffered.
 """
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from api.mcp_router import TRACE_HEADER, router as mcp_router
+from core.auth import JwksCache, JWTAuthenticator, install_auth_middleware
 from core.config import Settings, get_settings
 from core.logging import configure_logging, trace_id_ctx_var
+from core.observability import (
+    REQUEST_COUNT,
+    REQUEST_DURATION,
+    get_tracer,
+    metrics_response,
+    register_circuit_breaker_source,
+    setup_telemetry,
+)
 from models.jsonrpc import ErrorCode, jsonrpc_error_response
 from services.aggregator import ToolsAggregator
 from services.downstream_client import (
@@ -39,9 +55,17 @@ _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
-    client = DownstreamClient(settings)
+
+    # Warm the JWKS cache (best effort) so /readyz can gate on it immediately.
+    if settings.auth_enabled and app.state.jwks_cache.configured:
+        warmed = await app.state.jwks_cache.warm()
+        logger.info("gateway.jwks_warmed", loaded=warmed)
+
+    client = DownstreamClient(settings, header_provider=app.state.header_provider)
     app.state.downstream_client = client
     app.state.aggregator = ToolsAggregator(app.state.registry, client)
+    register_circuit_breaker_source(client.breaker_states)
+
     logger.info(
         "gateway.startup",
         servers=[s.name for s in app.state.registry.snapshot()],
@@ -50,6 +74,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         max_payload_bytes=settings.max_payload_bytes,
         circuit_failure_threshold=settings.circuit_failure_threshold,
         circuit_recovery_timeout_s=settings.circuit_recovery_timeout_s,
+        auth_enabled=settings.auth_enabled,
     )
     try:
         yield
@@ -85,16 +110,32 @@ def _upstream_error_response(request: Request, exc: UpstreamError) -> JSONRespon
     )
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    jwks_fetcher=None,
+    header_provider=None,
+    span_processor=None,
+) -> FastAPI:
+    """App factory. ``jwks_fetcher`` / ``header_provider`` / ``span_processor``
+    are injection points used by tests and alternative deployments."""
     settings = settings or get_settings()
     configure_logging(level=settings.log_level)
+    setup_telemetry(settings.app_name, service_version="0.4.0", span_processor=span_processor)
 
-    app = FastAPI(title=settings.app_name, version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version="0.4.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.registry = ServiceRegistry.from_settings(settings)
+    app.state.jwks_cache = JwksCache(
+        settings.jwks_url or None,
+        ttl_s=settings.jwks_cache_ttl_s,
+        fetcher=jwks_fetcher,
+    )
+    app.state.header_provider = header_provider
 
-    # --- payload guard (DoS protection): registered first so the trace middleware
-    # (registered second) stays outermost and 413s still carry X-Trace-ID.
+    # --- middleware registration order (outermost registered last) -------------
+
+    # 1. payload guard (innermost of the four): hard body cap, DoS protection.
     @app.middleware("http")
     async def payload_guard(request: Request, call_next):
         if request.method not in _BODY_METHODS:
@@ -124,38 +165,103 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request.state.raw_body = bytes(buf)
         return await call_next(request)
 
+    # 2. JWT auth (OAuth 2.1 resource server): rejects before body buffering.
+    install_auth_middleware(app, JWTAuthenticator(settings, app.state.jwks_cache))
+
+    # 3. trace context + OTel span around the whole request.
+    tracer = get_tracer()
+
     @app.middleware("http")
     async def trace_context(request: Request, call_next):
         trace_id = request.headers.get(TRACE_HEADER) or uuid.uuid4().hex
         token = trace_id_ctx_var.set(trace_id)
         structlog.contextvars.bind_contextvars(trace_id=trace_id)
         request.state.trace_id = trace_id
-        try:
-            response = await call_next(request)
-        finally:
-            trace_id_ctx_var.reset(token)
-            structlog.contextvars.clear_contextvars()
+        with tracer.start_as_current_span(
+            "mcp.request",
+            attributes={"url.path": request.url.path, "http.request.method": request.method},
+        ) as span:
+            try:
+                response = await call_next(request)
+            finally:
+                trace_id_ctx_var.reset(token)
+                structlog.contextvars.clear_contextvars()
+            span.set_attribute("http.response.status_code", response.status_code)
         response.headers[TRACE_HEADER] = trace_id
         return response
 
-    # Global handler: any UpstreamError raised inside a route becomes a
-    # JSON-RPC error -32000 with a sanitized message (no internal topology).
+    # 4. metrics (outermost): counts every status incl. 401/413 short-circuits.
+    @app.middleware("http")
+    async def metrics_middleware(request: Request, call_next):
+        started = time.perf_counter()
+        response = await call_next(request)
+        duration_s = time.perf_counter() - started
+        path = request.url.path
+        REQUEST_COUNT.labels(path=path, status_code=response.status_code).inc()
+        REQUEST_DURATION.labels(path=path).observe(duration_s)
+        return response
+
+    # --- global exception handlers ----------------------------------------------
     app.add_exception_handler(UpstreamTimeoutError, _upstream_error_response)  # type: ignore[arg-type]
     app.add_exception_handler(UpstreamNetworkError, _upstream_error_response)  # type: ignore[arg-type]
     app.add_exception_handler(UpstreamBadResponseError, _upstream_error_response)  # type: ignore[arg-type]
     app.add_exception_handler(CircuitOpenError, _upstream_error_response)  # type: ignore[arg-type]
     app.add_exception_handler(BulkheadExhaustedError, _upstream_error_response)  # type: ignore[arg-type]
 
+    # --- health / readiness / metrics -------------------------------------------
+    readiness_cache: dict[str, Any] = {"checked_at": 0.0, "healthy": []}
+
+    async def _probe_healthy_servers() -> list[str]:
+        client: DownstreamClient = app.state.downstream_client
+        servers = app.state.registry.enabled_servers()
+        results = await asyncio.gather(
+            *(client.call(s, {"jsonrpc": "2.0", "id": "readyz", "method": "tools/list"}) for s in servers),
+            return_exceptions=True,
+        )
+        return [s.name for s, r in zip(servers, results) if not isinstance(r, BaseException)]
+
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> dict:
-        registry: ServiceRegistry = app.state.registry
-        return {
-            "status": "ok",
-            "servers": [
-                {"name": s.name, "enabled": s.enabled, "consecutive_failures": s.consecutive_failures}
-                for s in registry.snapshot()
-            ],
-        }
+        """Liveness: the process is up."""
+        return {"status": "ok"}
+
+    @app.get("/readyz", include_in_schema=False)
+    async def readyz():
+        """Readiness: JWKS loaded (when auth on) + at least one MCP server reachable."""
+        reasons: list[str] = []
+
+        if settings.auth_enabled and not app.state.jwks_cache.loaded:
+            reasons.append("jwks_not_loaded")
+
+        enabled = app.state.registry.enabled_servers()
+        healthy: list[str] = []
+        client: DownstreamClient | None = getattr(app.state, "downstream_client", None)
+        if not enabled:
+            reasons.append("no_servers_registered")
+        elif client is None:
+            reasons.append("client_not_ready")
+        else:
+            now = time.monotonic()
+            if now - readiness_cache["checked_at"] >= settings.readiness_probe_ttl_s:
+                readiness_cache["healthy"] = await _probe_healthy_servers()
+                readiness_cache["checked_at"] = now
+            healthy = readiness_cache["healthy"]
+            if not healthy:
+                reasons.append("no_reachable_server")
+
+        ready = not reasons
+        return JSONResponse(
+            status_code=200 if ready else 503,
+            content={
+                "status": "ready" if ready else "not_ready",
+                "reasons": reasons,
+                "healthy_servers": healthy,
+            },
+        )
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics():
+        return metrics_response()
 
     app.include_router(mcp_router)
     return app

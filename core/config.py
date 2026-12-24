@@ -72,6 +72,21 @@ class Settings(BaseSettings):
         description="Max accepted JSON-RPC request body size (DoS guard, enforced in middleware)",
     )
 
+    # --- auth (OAuth 2.1 resource server) ---------------------------------------
+    auth_enabled: bool = True
+    jwt_issuer: str = Field(default="", description="Expected JWT 'iss' claim (empty disables the check)")
+    jwt_audience: str = Field(default="mcp-gateway", description="Expected JWT 'aud' claim")
+    jwks_url: str = Field(default="", description="JWKS endpoint of the authorization server")
+    jwks_cache_ttl_s: float = Field(default=300.0, gt=0)
+    jwt_algorithms: list[str] = Field(default_factory=lambda: ["RS256"])
+
+    # --- readiness ---------------------------------------------------------------
+    readiness_probe_ttl_s: float = Field(
+        default=5.0,
+        ge=0,
+        description="Cache TTL for the /readyz downstream probe",
+    )
+
     # --- initial MCP servers registry ------------------------------------------
     mcp_servers: list[MCPServerConfig] = Field(
         default_factory=list,
