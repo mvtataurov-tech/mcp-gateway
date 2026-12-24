@@ -162,11 +162,13 @@ class TestSSEDisconnectHandling:
         resp = tc.post("/mcp", json=rpc("tools/list"))
 
         result = resp.json()["result"]
-        # healthy crm still contributes; broken billing is reported as degraded
+        # healthy crm still contributes; broken billing is reported as degraded.
+        # Namespacing applies only among successful servers — with billing down
+        # there are no collisions, so crm tools keep their original names.
         assert {t["name"] for t in result["tools"]} == {
-            "crm_search_operations",
-            "crm_describe_operation",
-            "crm_invoke_operation",
+            "search_operations",
+            "describe_operation",
+            "invoke_operation",
         }
         assert set(result["_gateway_meta"]["degraded_servers"]) == {"billing"}
 
@@ -278,7 +280,11 @@ class TestNamespacedToolRouting:
 
         resp = tc.post(
             "/mcp",
-            json=rpc("tools/call", req_id=2, params={"name": "crm_invoke_operation", "arguments": {"operation_id": "list_orders"}}),
+            json=rpc(
+                "tools/call",
+                req_id=2,
+                params={"name": "crm_invoke_operation", "arguments": {"operation_id": "list_orders"}},
+            ),
         )
 
         assert resp.status_code == 200
