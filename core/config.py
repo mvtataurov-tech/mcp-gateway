@@ -132,6 +132,30 @@ class Settings(BaseSettings):
         description="Optional X-Admin-Token guard for POST /admin/invalidate-cache (empty → open)",
     )
 
+    # --- state store (week 12: multi-pod shared state) -----------------------------
+    state_store_mode: Literal["memory", "redis"] = Field(
+        default="memory",
+        description="'memory' for single-pod deployments, 'redis' for multi-pod shared state",
+    )
+    redis_url: str | None = Field(
+        default=None,
+        description="Redis connection URL; required when state_store_mode='redis'",
+    )
+    redis_key_prefix: str = Field(
+        default="mcp-gw:",
+        description="Namespace prefix for every Redis key owned by the gateway",
+    )
+    redis_lock_ttl: int = Field(
+        default=30,
+        gt=0,
+        description="Default TTL (seconds) of distributed locks — crash-safety net",
+    )
+    tool_cache_ttl: int = Field(
+        default=300,
+        gt=0,
+        description="TTL (seconds) of per-server tool lists stored in the state store",
+    )
+
     # --- initial MCP servers registry ------------------------------------------
     mcp_servers: list[MCPServerConfig] = Field(
         default_factory=list,
