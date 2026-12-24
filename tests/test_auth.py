@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import jwt as pyjwt
+import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
