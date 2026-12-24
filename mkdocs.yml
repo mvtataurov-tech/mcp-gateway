@@ -32,10 +32,17 @@ markdown_extensions:
   - codehilite
   - tables
   - pymdownx.details
+  # Mermaid-диаграммы (sequence/flowchart) в ARCHITECTURE.md.
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
 
 nav:
   - Главная: index.md
-  - Архитектура: architecture.md
+  - Требования: REQUIREMENTS.md
+  - Архитектура: ARCHITECTURE.md
   - Конфигурация: configuration.md
   - Troubleshooting: troubleshooting.md
   - Reference:
