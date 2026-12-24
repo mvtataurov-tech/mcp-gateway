@@ -35,14 +35,13 @@ redis://{{ include "mcp-gateway.name" . }}-redis.{{ .Release.Namespace }}.svc.cl
 {{- end }}
 
 {{/* --- Warning для helm lint / install ----------------------------------------
-    replicaCount > 1 при stateStore.mode=memory → у каждого пода свой реестр:
-    регистрации и рестарты разъезжаются. Печатается через sprig `warn` —
-    не валит рендер, но виден в выводе helm lint / helm install. */}}
+    replicaCount > 1 (или HPA minReplicas > 1) при stateStore.mode=memory →
+    у каждого пода свой реестр: регистрации и рестарты разъезжаются.
+    Печатается через sprig `warn` — не валит рендер, но виден в выводе
+    helm lint / helm install. */}}
 {{- define "mcp-gateway.multiPodWarning" -}}
 {{- if and (gt (int .Values.replicaCount) 1) (eq (.Values.stateStore.mode | toString) "memory") }}
 {{- warn (printf "[mcp-gateway] stateStore.mode=memory при replicaCount=%d: каждый под держит собственный реестр — поды разъедутся после регистрации/рестарта. Для многоподового режима используйте stateStore.mode=redis (см. docs/ADMIN_GUIDE.md §8)." (int .Values.replicaCount)) }}
-{{- end }}
-{{- if and (gt (int .Values.autoscaling.minReplicas) 1) (eq (.Values.stateStore.mode | toString) "memory") (not (eq (.Values.replicaCount | toString) (.Values.autoscaling.minReplicas | toString))) }}
 {{- end }}
 {{- if and .Values.autoscaling.enabled (gt (int .Values.autoscaling.minReplicas) 1) (eq (.Values.stateStore.mode | toString) "memory") }}
 {{- warn (printf "[mcp-gateway] autoscaling.minReplicas=%d при stateStore.mode=memory — HPA разведёт реплики с независимыми реестрами. Включите redis-режим." (int .Values.autoscaling.minReplicas)) }}

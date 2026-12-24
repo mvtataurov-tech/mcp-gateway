@@ -376,7 +376,7 @@ helm upgrade mcp-gateway ./helm/mcp-gateway \
 
 Порядок переключения:
 
-1. **Сеть先行**: убедитесь, что NetworkPolicy разрешает egress к Redis:6379
+1. **Сначала сеть**: убедитесь, что NetworkPolicy разрешает egress к Redis:6379
    (`networkPolicy.redisExternalCidr` или podSelector встроенного Redis) и DNS —
    иначе readiness exec-проба будет падать в цикле;
 2. `helm upgrade` с `stateStore.mode=redis` → rolling restart (env меняется);
@@ -391,7 +391,7 @@ kubectl -n mcp-system exec deploy/mcp-gateway-redis -- redis-cli GET mcp-gateway
 
 **Откат** на memory: тот же `helm upgrade` с `--set stateStore.mode=memory` —
 реестр снова строится из ConfigMap, Redis-ключи можно удалить (`DEL mcp-gateway:servers`,
-Unsubscribe чистится сам).
+подписки на канал чистятся сами при остановке подов).
 
 ### 8.3 Как проверить, что поды синхронизированы
 
@@ -405,16 +405,13 @@ print(json.load(urllib.request.urlopen('http://127.0.0.1:8080/readyz'))['healthy
 done
 # все строки должны совпадать
 
-# 2. Одинаковый fingerprint агрегированного реестра (tools/list на каждом поде)
-for pod in $(kubectl -n mcp-system get pods -l app.kubernetes.io/name=mcp-gateway \
-    -o jsonpath='{.items[*].metadata.name}'); do
-  kubectl -n mcp-system exec "$pod" -- python -c "...POST /mcp tools/list..." | sha256sum
-done
-# хэши должны совпадать (допускается расхождение ≤ toolCacheRefreshIntervalS)
+# 2. Одинаковый fingerprint агрегированного реестра (tools/list на каждом поде):
+#    POST /mcp {"method":"tools/list"} → sha256sum result.tools на каждом поде.
+#    Хэши должны совпадать (допускается расхождение ≤ toolCacheRefreshIntervalS).
 
 # 3. Состояние Redis-стораджа
-redis-cli HKEYS mcp-gateway:servers        # ожидаем полный список серверов
-redis-cli PUBSUB NUMSUB mcp-gateway:registry   # ≥ числа подов (каждый подписан)
+redis-cli HKEYS mcp-gateway:servers           # ожидаем полный список серверов
+redis-cli PUBSUB NUMSUB mcp-gateway:registry  # ≥ числа подов (каждый подписан)
 ```
 
 По метрикам/логам:
@@ -451,12 +448,12 @@ kubectl -n mcp-system logs deploy/mcp-gateway | grep -E 'registry.upsert|registr
    ```
 3. **События вообще публикуются?** Регистрация на одном поде должна давать
    `registry.upsert` в логах **всех** подов. Нет → проверьте, что регистратор пишет
-   и в hash, и в канал (см. `tests/e2e/pod_entrypoint.py` — эталон контракта);
+   и в hash, и в канал (эталон контракта — `tests/e2e/pod_entrypoint.py`).
    Pub/Sub — fire-and-forget: событие, опубликованное до подписки нового пода,
-   его не догонит — нового пода спасает только стартová синхронизация из hash.
+   его не догонит — нового пода спасает только стартовая синхронизация из hash.
 4. **Рассинхрон кэша, а не реестра**: расхождение в пределах
    `MCP_GW_TOOL_CACHE_REFRESH_INTERVAL_S` (60s по умолчанию) — норма. Форсировать:
    `POST /admin/invalidate-cache` на лидере (или на всех подах, если токен не задан).
 5. **Лидер «залип»**: `redis-cli GET mcp-gateway:leader` возвращает имя мёртвого
-   пода дольше ~3s → у умершего пода не сработал cleanup/истёк TTL-продление;
+  пода дольше ~3s → у умершего пода не сработал cleanup/истёк TTL-продление;
    ключ истечёт сам (TTL 3s), либо `DEL mcp-gateway:leader` вручную.
