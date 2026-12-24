@@ -12,8 +12,10 @@ Design notes:
     - ``acquire_lock`` is non-blocking (probe + acquire, no await in between —
       race-free under a single loop); a lock whose TTL elapsed without
       renewal is treated as orphaned and force-released for the taker-over;
-    - ``renew_lock`` extends the expiry while the token is held (leader
-      heartbeat); unknown/expired tokens return False;
+    - ``renew_lock`` extends the expiry while the token is held AND the lease
+      has not elapsed (leader heartbeat) — an expired lease fails renewal,
+      mirroring the Redis compare-token script where an expired key no longer
+      matches; unknown tokens return False;
   * pub/sub degrades to local :class:`asyncio.Queue` pump tasks purely for
     interface parity with the Redis store — messages never leave the process.
     This also makes multi-pod election tests possible in-process: N electors
@@ -137,6 +139,8 @@ class InMemoryStateStore:
         async with self._lock_guard:
             if name not in self._lock_tokens:
                 return False  # never held here (or already released/stolen)
+            if self._lock_expiry.get(name, 0.0) <= time.time():
+                return False  # lease elapsed — ownership is no longer verifiable
             self._lock_expiry[name] = time.time() + ttl
             return True
 

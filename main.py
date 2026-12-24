@@ -114,7 +114,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await refresher.start()
 
     # --- week 14: leader-only background jobs ------------------------------------
-    runner_owned = False
     if getattr(app.state, "task_runner", None) is None and settings.background_jobs_enabled:
         app.state.task_runner = BackgroundTaskRunner(
             elector,
@@ -130,7 +129,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 RegistryCleanupJob(state_store),
             ],
         )
-        runner_owned = True
     runner: BackgroundTaskRunner | None = app.state.task_runner
     if runner is not None:
         runner.start()
