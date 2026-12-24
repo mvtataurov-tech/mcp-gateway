@@ -1,9 +1,10 @@
 # mcp-gateway — Архитектура
 
-> Версия документа: 1.0 · Статус: утверждено для релиза v0.1.0
+> Версия документа: 1.1 · Статус: утверждено для релиза v0.7.0 (multi-pod режим)
 >
 > Смежные документы: [REQUIREMENTS.md](REQUIREMENTS.md) (требования),
-> [configuration.md](configuration.md) (справочник конфигурации).
+> [configuration.md](configuration.md) (справочник конфигурации),
+> [ADMIN_GUIDE.md §8](ADMIN_GUIDE.md) (операции многоподового режима).
 
 ---
 
@@ -20,7 +21,8 @@ mcp-gateway — stateless-прокси между ИИ-агентами и downs
    каждого бэкенда перед форвардом.
 
 Поперечные слои: resilience (retry / bulkhead / circuit breaker), observability
-(metrics / OTel / structlog) и payload guard.
+(metrics / OTel / structlog) и payload guard. С v0.7.0 шлюз дополнительно работает
+в **многоподовом режиме** с общим стораджем состояния на Redis (§5).
 
 ---
 
@@ -150,7 +152,7 @@ flowchart TB
 |-----------|-----------------|
 | **Middleware stack** | Порядок обёрток важен: metrics считает 401/413; span покрывает auth+роутинг; payload guard режет тело до буферизации; auth отклоняет до чтения body. |
 | **API Router** (`api/mcp_router.py`) | Разбор JSON-RPC, ветки `tools/list` / `tools/call`, resolution цели, запуск обмена, форвард, нормализация ответа. |
-| **Registry** (`services/registry.py`) | Реестр серверов из `MCP_GW_MCP_SERVERS`; snapshot/enabled/get; источник per-service политик обмена. |
+| **Registry** (`services/registry.py`) | Реестр серверов из `MCP_GW_MCP_SERVERS`; snapshot/enabled/get; источник per-service политик обмена. Async `upsert`/`remove`/`replace_all` — примитивы hot-регистрации, на них опирается Pub/Sub-синхронизация (§5). |
 | **Aggregator** (`services/aggregator.py`) | Параллельный fan-out `tools/list`, построение namespace-карты, изоляция отказов серверов. |
 | **Resilience Layer** | Retry (backoff+jitter, идемпотентные методы), bulkhead per-server, circuit breaker с экспортом состояний в `/metrics`. |
 | **Downstream Client** (`services/downstream_client.py`) | httpx-пул с keep-alive, hard timeouts, применение resilience-слоя, типизированные ошибки upstream. |
@@ -219,9 +221,9 @@ mcp-server (он же выполняет HTTP-вызов во внутренни
   │                     │ registry: сервер "billing"    │                        │
   │                     │ exchange → api://billing      │                        │
   │                      ├─────────────────────────────▶│ tools/call             │
-  │                      │   Bearer <token billing>     │ invoke_operation       │
-  │                      │                              ├── GET /pets/1 ────────▶│
-  │                      │                              │◀──── 200 {…} ──────────┤
+  │                     │   Bearer <token billing>     │ invoke_operation       │
+  │                     │                              ├── GET /pets/1 ────────▶│
+  │                     │                              │◀──── 200 {…} ──────────┤
   │◀─────────────────────┤◀──────── JSON-RPC result ────┤                        │
 ```
 
@@ -263,3 +265,54 @@ services:
   имя сервера и причина — в логах шлюза (`target_server=…`).
 - Спека сервиса не загрузилась на стороне mcp-server → сервис пропускается при монтировании
   (graceful), шлюз об этом узнаёт по пустому/усечённому `tools/list` этого сервера.
+
+---
+
+## 5. Многоподовой режим
+
+> Операционная часть (переключение режима, проверка синхронизации, troubleshooting)
+> — [ADMIN_GUIDE.md §8](ADMIN_GUIDE.md#8-многоподовой-режим-memory-vs-redis).
+
+### 5.1 Топология
+
+```mermaid
+graph TB
+    Agent[ИИ-агент] --> LB[Load Balancer]
+    LB --> P1[Pod 1 Leader]
+    LB --> P2[Pod 2]
+    LB --> P3[Pod 3]
+    P1 --> Redis[(Redis)]
+    P2 --> Redis
+    P3 --> Redis
+    P1 -.Pub/Sub.-> P2
+    P1 -.Pub/Sub.-> P3
+    P1 --> S1[MCP Server 1]
+    P2 --> S2[MCP Server 2]
+```
+
+Все поды равноправно обслуживают `POST /mcp` (Load Balancer → Service → Endpoints);
+лидер нужен только для serial-ных admin-операций. Отказоустойчивость на уровне K8s:
+PodDisruptionBudget (`minAvailable: 2`), podAntiAffinity по `kubernetes.io/hostname`,
+preStop `sleep 10` + `terminationGracePeriodSeconds: 60` (время на обновление
+Endpoints до остановки), readiness-гейт с проверкой Redis в redis-режиме.
+
+### 5.2 Протокол состояния (контракт Redis)
+
+| Ключ / канал | Тип | Назначение |
+|--------------|-----|------------|
+| `mcp-gateway:servers` | Hash (`name → JSON ServerConfig`) | Durable-снапшот реестра. Новый под при старте восстанавливает из него состояние **до** приёма трафика (readiness). |
+| `mcp-gateway:registry` | Pub/Sub канал | События `{op: upsert\|remove, source: <pod>, server/name}`. Каждый под применяет события к локальному `ServiceRegistry` через async `upsert`/`remove`. Fire-and-forget: пропущенное событие догоняется только стартовой синхронизацией из hash. |
+| `mcp-gateway:leader` | String (имя пода), TTL 3s | Leader election: `SET NX PX 3000` + продление раз в секунду. Потеря лидера = истечение TTL → следующий под захватывает ключ. При graceful shutdown лидер освобождает ключ сам (быстрый failover). |
+
+Эталонная реализация контракта — `tests/e2e/pod_entrypoint.py`; сценарий
+синхронизации + SIGTERM-лидера + старт нового пода покрыт E2E-тестом
+`tests/e2e/test_multi_pod.py` (`make test-e2e`, бюджет < 60s).
+
+### 5.3 Поведение при отказах
+
+| Отказ | Поведение |
+|-------|-----------|
+| Умер лидер | Ключ `mcp-gateway:leader` истекает за ≤ 3s, следующий под захватывает лидерство; маршрутизация `tools/call` не зависит от лидера. |
+| Недоступен Redis | Поды продолжают обслуживать из последнего снапшота; readiness exec-проба (redis-режим) выводит pod из Endpoints, пока TCP к Redis не восстановится. |
+| Новый под / HPA scale-up | Стартová синхронизация из hash → подписка на канал → readiness. Гонки нет: hash — источник истины, Pub/Sub — только дельта. |
+| Поды в memory-режиме с replicaCount > 1 | Независимые реестры → рассинхрон после рестартов/HPA. Чарт печатает warning при `helm lint` (`_helpers.tpl: mcp-gateway.multiPodWarning`). |
