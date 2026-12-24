@@ -8,11 +8,16 @@ Middleware stack (outermost → innermost): metrics → trace/span → JWT auth 
 payload guard. This ordering means 401/413 responses are still counted by
 Prometheus, the request span covers auth + routing, and unauthenticated
 requests are rejected before their body is buffered.
+
+Week 11: ``tools/list`` is served from an in-process :class:`ToolRegistryCache`
+(TTL snapshot + background refresh) instead of a per-request fan-out; manual
+invalidation via ``POST /admin/invalidate-cache`` (optional ``X-Admin-Token``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -47,6 +52,7 @@ from services.downstream_client import (
 )
 from services.registry import ServiceRegistry
 from services.token_exchange import TokenExchangeService
+from services.tool_cache import ToolRegistryCache
 
 logger = structlog.get_logger("mcp_gateway")
 
@@ -67,6 +73,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.aggregator = ToolsAggregator(app.state.registry, client)
     register_circuit_breaker_source(client.breaker_states)
 
+    # --- week 11: tool registry cache ------------------------------------------
+    # An injected cache (tests / alternative deployments) is owned by the caller;
+    # otherwise the lifespan owns it when the feature flag is on.
+    cache_owned = False
+    if app.state.tool_cache is None and settings.tool_cache_enabled:
+        app.state.tool_cache = ToolRegistryCache(
+            app.state.registry,
+            app.state.aggregator,
+            ttl_s=settings.tool_cache_ttl_s,
+            refresh_interval_s=settings.tool_cache_refresh_interval_s,
+        )
+        cache_owned = True
+    cache: ToolRegistryCache | None = app.state.tool_cache
+    if cache is not None:
+        try:
+            await cache.refresh()  # best-effort warm start (не гейтит readiness)
+        except Exception as exc:  # noqa: BLE001 — старт без кэша допустим
+            logger.warning("gateway.tool_cache_warmup_failed", reason=str(exc))
+        if cache_owned:
+            cache.start()
+
     logger.info(
         "gateway.startup",
         servers=[s.name for s in app.state.registry.snapshot()],
@@ -77,10 +104,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         circuit_recovery_timeout_s=settings.circuit_recovery_timeout_s,
         auth_enabled=settings.auth_enabled,
         token_exchange_enabled=app.state.token_exchange.configured,
+        tool_cache_enabled=cache is not None,
     )
     try:
         yield
     finally:
+        if cache_owned and cache is not None:
+            await cache.aclose()
         await client.aclose()
         await app.state.token_exchange.aclose()
         logger.info("gateway.shutdown")
@@ -120,14 +150,16 @@ def create_app(
     header_provider=None,
     span_processor=None,
     token_exchanger: TokenExchangeService | None = None,
+    tool_cache: ToolRegistryCache | None = None,
 ) -> FastAPI:
     """App factory. ``jwks_fetcher`` / ``header_provider`` / ``span_processor`` /
-    ``token_exchanger`` are injection points used by tests and alternative deployments."""
+    ``token_exchanger`` / ``tool_cache`` are injection points used by tests and
+    alternative deployments (an injected cache is not started/stopped by lifespan)."""
     settings = settings or get_settings()
     configure_logging(level=settings.log_level)
-    setup_telemetry(settings.app_name, service_version="0.6.0", span_processor=span_processor)
+    setup_telemetry(settings.app_name, service_version="0.7.0", span_processor=span_processor)
 
-    app = FastAPI(title=settings.app_name, version="0.6.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version="0.7.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.registry = ServiceRegistry.from_settings(settings)
     app.state.jwks_cache = JwksCache(
@@ -138,6 +170,8 @@ def create_app(
     app.state.header_provider = header_provider
     # RFC 8693 token exchange (week 6); injectable for tests via ``token_exchanger``.
     app.state.token_exchange = token_exchanger or TokenExchangeService(settings)
+    # Tool registry cache (week 11); None → lifespan создаёт при tool_cache_enabled.
+    app.state.tool_cache = tool_cache
 
     # --- middleware registration order (outermost registered last) -------------
 
@@ -268,6 +302,25 @@ def create_app(
     @app.get("/metrics", include_in_schema=False)
     async def metrics():
         return metrics_response()
+
+    # --- admin (week 11) ----------------------------------------------------------
+    @app.post("/admin/invalidate-cache", include_in_schema=False)
+    async def invalidate_cache(request: Request):
+        """Manual invalidation of the tools/list cache.
+
+        Guard: when ``MCP_GW_ADMIN_TOKEN`` is set, the request must carry a matching
+        ``X-Admin-Token`` header (constant-time compare); empty token → open endpoint
+        (cluster-internal only — не публиковать через Ingress).
+        """
+        if settings.admin_token:
+            supplied = request.headers.get("x-admin-token", "")
+            if not hmac.compare_digest(supplied, settings.admin_token):
+                return JSONResponse(status_code=401, content={"status": "unauthorized"})
+
+        cache: ToolRegistryCache | None = getattr(app.state, "tool_cache", None)
+        cleared = cache.invalidate() if cache is not None else 0
+        logger.info("admin.cache_invalidated", entries_cleared=cleared)
+        return {"status": "invalidated", "entries_cleared": cleared}
 
     app.include_router(mcp_router)
     return app

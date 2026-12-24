@@ -118,6 +118,20 @@ class Settings(BaseSettings):
         description="Cache TTL for the /readyz downstream probe",
     )
 
+    # --- tool registry cache (week 11) --------------------------------------------
+    tool_cache_enabled: bool = Field(
+        default=True,
+        description="Serve tools/list from an in-process TTL snapshot instead of per-request fan-out",
+    )
+    tool_cache_ttl_s: float = Field(default=300.0, gt=0, description="TTL of the cached tools/list snapshot")
+    tool_cache_refresh_interval_s: float = Field(
+        default=60.0, gt=0, description="Background refresh period of the tool registry cache"
+    )
+    admin_token: str = Field(
+        default="",
+        description="Optional X-Admin-Token guard for POST /admin/invalidate-cache (empty → open)",
+    )
+
     # --- initial MCP servers registry ------------------------------------------
     mcp_servers: list[MCPServerConfig] = Field(
         default_factory=list,

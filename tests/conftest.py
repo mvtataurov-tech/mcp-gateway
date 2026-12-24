@@ -19,6 +19,10 @@ def make_settings(**overrides) -> Settings:
         # week 7: gateway-level tests from weeks 1-3 post without a bearer token;
         # auth-specific suites (test_auth / test_token_exchange) opt in explicitly.
         "auth_enabled": False,
+        # week 11: the tool registry cache is OFF by default for gateway-level
+        # tests — suites exercising it inject app.state.tool_cache explicitly or
+        # enable the flag via overrides (production default remains True).
+        "tool_cache_enabled": False,
     }
     return Settings(**{**defaults, **overrides})
 

@@ -72,6 +72,7 @@ secret:
   teClientSecret: "change-me"
   # Имя существующего Secret с ключом `te-client-secret` (+ опционально файлы
   # клиентских ключей из extraData — монтируются в /etc/mcp-gateway/secrets).
+  # Опциональный ключ `admin-token` → MCP_GW_ADMIN_TOKEN (гард админ-эндпоинта).
   existingSecret: ""
   # Дополнительные ключи Secret (например private_key_jwt-ключи; forward-compat):
   # client-key.pem: |
@@ -100,6 +101,9 @@ config:
     clientId: mcp-gateway
     cacheTtlS: "60"
     timeoutS: "5.0"
+  # Tool registry cache (week 11): tools/list из TTL-снапшота + фоновый refresh.
+  toolCacheTtlS: "300"
+  toolCacheRefreshIntervalS: "60"
   # Реестр downstream MCP-серверов (→ MCP_GW_MCP_SERVERS и ConfigMap services.yaml).
   # Per-server политика обмена зеркалит services.yaml mcp-server:
   #   audience — '' отключает обмен для сервера; scopes_read/write — по типу операции.
