@@ -1,0 +1,39 @@
+{{- /* ConfigMap с services.yaml: per-service auth-политики обмена токенами.
+      Источник — либо raw .Values.config.servicesYaml, либо генерация из
+      .Values.config.mcpServers (единый источник истины с MCP_GW_MCP_SERVERS).
+      Монтируется в /etc/mcp-gateway/services.yaml (read-only). */}}
+{{- if or .Values.config.servicesYaml .Values.config.mcpServers }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Chart.Name }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/component: gateway
+data:
+  {{- if .Values.config.servicesYaml }}
+  services.yaml: |
+    {{- .Values.config.servicesYaml | nindent 4 }}
+  {{- else }}
+  # Сгенерировано из helm values (.Values.config.mcpServers).
+  # Зеркало per-service политик token exchange (RFC 8693). Секретов здесь нет
+  # по определению: client secret живёт в Secret, audience/scopes — публичны.
+  services:
+    {{- range .Values.config.mcpServers }}
+    - name: {{ .name }}
+      url: {{ .url }}
+      enabled: {{ .enabled | default true }}
+      {{- if .audience }}
+      audience: {{ .audience | quote }}
+      {{- end }}
+      {{- with .scopesRead }}
+      scopes_read:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .scopesWrite }}
+      scopes_write:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}

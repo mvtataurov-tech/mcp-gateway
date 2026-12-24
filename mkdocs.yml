@@ -1,0 +1,43 @@
+# MkDocs — пользовательская документация mcp-gateway.
+# Сборка: pip install mkdocs-material && mkdocs serve | mkdocs build
+site_name: mcp-gateway
+site_description: MCP-шлюз: агрегация инструментов, маршрутизация и token exchange для ИИ-агентов
+site_url: https://mvtataurov-tech.github.io/mcp-gateway/
+repo_url: https://github.com/mvtataurov-tech/mcp-gateway
+docs_dir: docs
+
+theme:
+  name: material
+  language: ru
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+  palette:
+    - scheme: default
+      primary: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Тёмная тема
+    - scheme: slate
+      primary: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Светлая тема
+
+markdown_extensions:
+  - admonition
+  - toc:
+      permalink: true
+  - codehilite
+  - tables
+  - pymdownx.details
+
+nav:
+  - Главная: index.md
+  - Архитектура: architecture.md
+  - Конфигурация: configuration.md
+  - Troubleshooting: troubleshooting.md
+  - Reference:
+      - Совместимость: COMPATIBILITY.md
+      - Безопасность: SECURITY.md

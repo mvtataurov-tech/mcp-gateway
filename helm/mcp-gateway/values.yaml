@@ -42,10 +42,41 @@ autoscaling:
   maxReplicas: 10
   targetCPUUtilizationPercentage: 70
   targetMemoryUtilizationPercentage: 80
+  # Поведение масштабирования: быстрый scale-up, консервативный scale-down
+  # (защита от flapping при пиках агрегации tools/list).
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
 
 podSecurityContext:
   runAsUser: 10001
   runAsGroup: 10001
+
+# --- Secret: client secret token exchange + клиентские ключи -------------------
+secret:
+  # create=true — чарт создаёт Secret из values (teClientSecret).
+  # Для прода предпочтителен existingSecret (External Secrets / Sealed Secrets),
+  # тогда secret.create=false, а Secret заводится вне чарта.
+  create: true
+  # Значение MCP_GW_TE_CLIENT_SECRET (обязательно при create=true и пустом existingSecret).
+  teClientSecret: "change-me"
+  # Имя существующего Secret с ключом `te-client-secret` (+ опционально файлы
+  # клиентских ключей из extraData — монтируются в /etc/mcp-gateway/secrets).
+  existingSecret: ""
+  # Дополнительные ключи Secret (например private_key_jwt-ключи; forward-compat):
+  # client-key.pem: |
+  #   -----BEGIN PRIVATE KEY-----...
+  extraData: {}
 
 # --- gateway configuration (rendered into MCP_GW_* env vars) -------------------
 config:
@@ -63,8 +94,23 @@ config:
     audience: mcp-gateway
     jwksUrl: https://auth.example.com/.well-known/jwks.json
     cacheTtlS: "300"
+  tokenExchange:
+    enabled: true
+    idpTokenUrl: https://auth.example.com/oauth2/token
+    clientId: mcp-gateway
+    cacheTtlS: "60"
+    timeoutS: "5.0"
+  # Реестр downstream MCP-серверов (→ MCP_GW_MCP_SERVERS и ConfigMap services.yaml).
+  # Per-server политика обмена зеркалит services.yaml mcp-server:
+  #   audience — '' отключает обмен для сервера; scopes_read/write — по типу операции.
   mcpServers:
     - name: fs
       url: http://fs-mcp.mcp-system.svc.cluster.local:8080/mcp
+      audience: api://fs
+      scopesRead: ["fs.read"]
+      scopesWrite: ["fs.write"]
     - name: git
       url: http://git-mcp.mcp-system.svc.cluster.local:8080/mcp
+  # Raw-переопределение ConfigMap services.yaml (если задано — генерация из
+  # mcpServers отключается; удобно для полного паритета с политиками mcp-server).
+  servicesYaml: ""
