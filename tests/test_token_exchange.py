@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 import httpx
+import pytest
 import structlog
 from fastapi.testclient import TestClient
 from structlog.testing import CaptureLogs
