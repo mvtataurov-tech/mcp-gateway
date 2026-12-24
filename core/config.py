@@ -49,8 +49,28 @@ class Settings(BaseSettings):
     downstream_pool_max_connections: int = Field(default=100, gt=0)
     downstream_pool_max_keepalive: int = Field(default=20, ge=0)
 
+    # --- bulkhead (per-server concurrency isolation) ---------------------------
+    downstream_max_concurrency_per_server: int = Field(
+        default=32,
+        ge=1,
+        description="Max in-flight requests per MCP server; excess is shed locally",
+    )
+
+    # --- retry (idempotent operations only) -------------------------------------
+    retry_max_attempts: int = Field(default=3, ge=1, description="Total attempts incl. the first one")
+    retry_base_delay_s: float = Field(default=0.25, gt=0)
+    retry_max_delay_s: float = Field(default=2.0, gt=0)
+
+    # --- circuit breaker (per downstream server) --------------------------------
+    circuit_failure_threshold: int = Field(default=5, ge=1)
+    circuit_recovery_timeout_s: float = Field(default=30.0, gt=0)
+
     # --- payload limits --------------------------------------------------------
-    max_payload_bytes: int = Field(default=4 * 1024 * 1024, gt=0, description="Max accepted JSON-RPC request body size")
+    max_payload_bytes: int = Field(
+        default=1 * 1024 * 1024,
+        gt=0,
+        description="Max accepted JSON-RPC request body size (DoS guard, enforced in middleware)",
+    )
 
     # --- initial MCP servers registry ------------------------------------------
     mcp_servers: list[MCPServerConfig] = Field(

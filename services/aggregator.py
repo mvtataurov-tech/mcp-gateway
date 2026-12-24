@@ -3,9 +3,9 @@
 Reliability model (graceful degradation):
   * every enabled server is polled in parallel via
     ``asyncio.gather(..., return_exceptions=True)``;
-  * a failing/slow/dead server never breaks the whole request — its error is
-    logged with ``target_server`` and reported in ``servers_failed``, while
-    healthy servers contribute their tools to the merged result;
+  * a failing/slow/dead/open-circuit server never breaks the whole request —
+    its error is logged with ``target_server`` and reported in
+    ``servers_failed``, while healthy servers contribute their tools;
   * name collisions between servers are resolved by namespacing:
     colliding tools are exposed as ``<server_name>_<tool_name>`` and a route
     map (exposed name -> server + original tool name) is kept for later
@@ -22,6 +22,8 @@ import structlog
 from pydantic import BaseModel
 
 from services.downstream_client import (
+    BulkheadExhaustedError,
+    CircuitOpenError,
     DownstreamClient,
     UpstreamBadResponseError,
     UpstreamNetworkError,
@@ -101,9 +103,9 @@ class ToolsAggregator:
 
     # --------------------------------------------------------------- internals --
     async def _fetch_tools(self, server: ServerRecord) -> list[dict[str, Any]]:
-        """Fetch ``tools/list`` from one server. UpstreamError propagates to gather."""
+        """Fetch ``tools/list`` from one server (idempotent → retry allowed)."""
         payload = {"jsonrpc": "2.0", "id": f"agg-{server.name}", "method": "tools/list"}
-        data = await self._client.call(server, payload)  # raises typed Upstream* errors
+        data = await self._client.call(server, payload, allow_retry=True)
 
         if not isinstance(data, dict):
             raise UpstreamBadResponseError(
@@ -151,6 +153,10 @@ class ToolsAggregator:
             return "timed out"
         if isinstance(exc, UpstreamNetworkError):
             return "unreachable"
+        if isinstance(exc, CircuitOpenError):
+            return "temporarily unavailable"
+        if isinstance(exc, BulkheadExhaustedError):
+            return "at capacity"
         if isinstance(exc, UpstreamBadResponseError):
             return exc.message
         return "aggregation error"

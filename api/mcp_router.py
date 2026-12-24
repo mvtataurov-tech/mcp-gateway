@@ -6,6 +6,9 @@ Special methods handled by the gateway itself:
   * ``tools/call``  — routed through the namespace map built during the last
     aggregation; falls back to header/params-based routing when no route is
     known yet.
+
+The request body is buffered (size-capped) by the payload-guard middleware in
+``main.py`` and read from ``request.state.raw_body``.
 """
 
 from __future__ import annotations
@@ -35,6 +38,9 @@ logger = structlog.get_logger("mcp_gateway.api")
 SERVER_HEADER = "x-mcp-server"
 TRACE_HEADER = "x-trace-id"
 
+# Methods safe to retry on transient failures (no side effects → no duplicates).
+IDEMPOTENT_METHODS = frozenset({"tools/list", "resources/list", "prompts/list", "ping"})
+
 
 def _resolve_server_name(request: Request, rpc_request: JSONRPCRequest, registry: ServiceRegistry) -> str | None:
     """Resolution order: ``X-MCP-Server`` header > ``params.server`` > single enabled server."""
@@ -61,21 +67,11 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
     registry: ServiceRegistry = request.app.state.registry
     aggregator: ToolsAggregator = request.app.state.aggregator
 
-    # --- 1. payload size limit (enforced while streaming the body) ------------
-    max_bytes = settings.max_payload_bytes
-    buf = bytearray()
-    async for chunk in request.stream():
-        buf.extend(chunk)
-        if len(buf) > max_bytes:
-            logger.warning("payload.too_large", limit=max_bytes, observed=len(buf))
-            return JSONResponse(
-                status_code=413,
-                content=jsonrpc_error_response(None, ErrorCode.INVALID_REQUEST, "Request payload too large"),
-            )
+    # --- 1. body (buffered & size-capped by the payload-guard middleware) ------
+    raw_bytes: bytes = getattr(request.state, "raw_body", b"") or b""
 
-    # --- 2. parse --------------------------------------------------------------
     try:
-        raw = json.loads(buf.decode("utf-8"))
+        raw = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return JSONResponse(
             content=jsonrpc_error_response(None, ErrorCode.PARSE_ERROR, "Body is not valid JSON")
@@ -96,7 +92,7 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
             content=jsonrpc_error_response(request.state.jsonrpc_id, ErrorCode.INVALID_REQUEST, "Invalid JSON-RPC request envelope")
         )
 
-    # --- 3. tools/list: fan-out aggregation with graceful degradation ----------
+    # --- 2. tools/list: fan-out aggregation with graceful degradation ----------
     if rpc_request.method == "tools/list":
         aggregated = await aggregator.aggregate()
         result: dict[str, Any] = {"tools": aggregated.tools}
@@ -114,7 +110,7 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
         )
         return JSONResponse(content=jsonrpc_success_response(rpc_request.id, result))
 
-    # --- 4. tools/call: route via the namespace map -----------------------------
+    # --- 3. tools/call: route via the namespace map -----------------------------
     routed_server: ServerRecord | None = None
     params_override: dict[str, Any] | None = None
     if rpc_request.method == "tools/call" and isinstance(rpc_request.params, dict):
@@ -125,7 +121,7 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
             routed_server = registry.get(server_name)
             params_override = {**rpc_request.params, "name": original_tool}
 
-    # --- 5. resolve target server ----------------------------------------------
+    # --- 4. resolve target server ----------------------------------------------
     if routed_server is not None:
         server: ServerRecord | None = routed_server
     else:
@@ -148,7 +144,7 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
     request.state.target_server = server.name
     structlog.contextvars.bind_contextvars(target_server=server.name)
 
-    # --- 6. forward downstream (UpstreamError propagates to the global handler) -
+    # --- 5. forward downstream (UpstreamError propagates to the global handler) -
     payload = rpc_request.model_dump(exclude_none=True)
     if params_override is not None:
         payload["params"] = params_override
@@ -157,9 +153,13 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
         if isinstance(params, dict):
             params.pop("server", None)  # routing hint must not leak upstream
 
-    data = await client.call(server, payload)
+    data = await client.call(
+        server,
+        payload,
+        allow_retry=rpc_request.method in IDEMPOTENT_METHODS,
+    )
 
-    # --- 7. shape the response ---------------------------------------------------
+    # --- 6. shape the response ---------------------------------------------------
     if isinstance(data, dict) and "error" in data and "result" not in data:
         return JSONResponse(content={"jsonrpc": "2.0", "id": rpc_request.id, "error": data["error"]})
 

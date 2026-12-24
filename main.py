@@ -21,6 +21,8 @@ from core.logging import configure_logging, trace_id_ctx_var
 from models.jsonrpc import ErrorCode, jsonrpc_error_response
 from services.aggregator import ToolsAggregator
 from services.downstream_client import (
+    BulkheadExhaustedError,
+    CircuitOpenError,
     DownstreamClient,
     UpstreamBadResponseError,
     UpstreamError,
@@ -30,6 +32,8 @@ from services.downstream_client import (
 from services.registry import ServiceRegistry
 
 logger = structlog.get_logger("mcp_gateway")
+
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 
 
 @asynccontextmanager
@@ -44,6 +48,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         connect_timeout_s=settings.downstream_connect_timeout_s,
         read_timeout_s=settings.downstream_read_timeout_s,
         max_payload_bytes=settings.max_payload_bytes,
+        circuit_failure_threshold=settings.circuit_failure_threshold,
+        circuit_recovery_timeout_s=settings.circuit_recovery_timeout_s,
     )
     try:
         yield
@@ -65,6 +71,10 @@ def _upstream_error_response(request: Request, exc: UpstreamError) -> JSONRespon
         log.error("gateway.upstream_timeout", url=exc.url)
     elif isinstance(exc, UpstreamNetworkError):
         log.error("gateway.upstream_network_error", url=exc.url)
+    elif isinstance(exc, CircuitOpenError):
+        log.warning("gateway.circuit_open")
+    elif isinstance(exc, BulkheadExhaustedError):
+        log.warning("gateway.bulkhead_exhausted")
     else:
         log.error("gateway.upstream_bad_response", url=exc.url)
 
@@ -79,9 +89,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(level=settings.log_level)
 
-    app = FastAPI(title=settings.app_name, version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version="0.3.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.registry = ServiceRegistry.from_settings(settings)
+
+    # --- payload guard (DoS protection): registered first so the trace middleware
+    # (registered second) stays outermost and 413s still carry X-Trace-ID.
+    @app.middleware("http")
+    async def payload_guard(request: Request, call_next):
+        if request.method not in _BODY_METHODS:
+            return await call_next(request)
+
+        max_bytes = settings.max_payload_bytes
+
+        # fast path: reject on declared Content-Length before reading anything
+        content_length = request.headers.get("content-length")
+        if content_length is not None and content_length.isdigit() and int(content_length) > max_bytes:
+            logger.warning("payload.too_large", limit=max_bytes, declared=int(content_length))
+            return JSONResponse(
+                status_code=413,
+                content=jsonrpc_error_response(None, ErrorCode.INVALID_REQUEST, "Request payload too large"),
+            )
+
+        # hard cap while streaming (protects against lying/missing Content-Length)
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                logger.warning("payload.too_large", limit=max_bytes, observed=len(buf))
+                return JSONResponse(
+                    status_code=413,
+                    content=jsonrpc_error_response(None, ErrorCode.INVALID_REQUEST, "Request payload too large"),
+                )
+        request.state.raw_body = bytes(buf)
+        return await call_next(request)
 
     @app.middleware("http")
     async def trace_context(request: Request, call_next):
@@ -102,6 +143,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_exception_handler(UpstreamTimeoutError, _upstream_error_response)  # type: ignore[arg-type]
     app.add_exception_handler(UpstreamNetworkError, _upstream_error_response)  # type: ignore[arg-type]
     app.add_exception_handler(UpstreamBadResponseError, _upstream_error_response)  # type: ignore[arg-type]
+    app.add_exception_handler(CircuitOpenError, _upstream_error_response)  # type: ignore[arg-type]
+    app.add_exception_handler(BulkheadExhaustedError, _upstream_error_response)  # type: ignore[arg-type]
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> dict:
