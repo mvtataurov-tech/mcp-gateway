@@ -26,6 +26,19 @@ class MCPServerConfig(BaseModel):
     url: HttpUrl = Field(description="Streamable HTTP endpoint of the downstream MCP server")
     headers: dict[str, str] = Field(default_factory=dict, description="Static headers forwarded to the upstream")
     enabled: bool = True
+    # --- week 6: per-service token-exchange policy (mirrors mcp-server services.yaml) --
+    audience: str = Field(
+        default="",
+        description="Token-exchange 'audience' for this server; empty disables exchange for it",
+    )
+    scopes_read: list[str] = Field(
+        default_factory=list,
+        description="Scopes requested for GET/HEAD-equivalent operations (services.yaml: scopes_read)",
+    )
+    scopes_write: list[str] = Field(
+        default_factory=list,
+        description="Scopes requested for all other operations (services.yaml: scopes_write)",
+    )
 
 
 class Settings(BaseSettings):
@@ -79,6 +92,24 @@ class Settings(BaseSettings):
     jwks_url: str = Field(default="", description="JWKS endpoint of the authorization server")
     jwks_cache_ttl_s: float = Field(default=300.0, gt=0)
     jwt_algorithms: list[str] = Field(default_factory=lambda: ["RS256"])
+
+    # --- token exchange (RFC 8693) ----------------------------------------------
+    token_exchange_enabled: bool = True
+    idp_token_url: str = Field(
+        default="",
+        description="IdP token endpoint used for RFC 8693 exchanges (empty disables the service)",
+    )
+    te_client_id: str = Field(default="", description="Gateway client_id at the IdP (client-secret auth)")
+    te_client_secret: str = Field(
+        default="",
+        description="Gateway client secret — env/K8s Secret only, never logged",
+    )
+    te_cache_ttl_s: float = Field(
+        default=60.0,
+        gt=0,
+        description="Max in-process cache TTL for exchanged tokens (capped by expires_in - skew)",
+    )
+    te_timeout_s: float = Field(default=5.0, gt=0, description="HTTP timeout for the IdP token endpoint")
 
     # --- readiness ---------------------------------------------------------------
     readiness_probe_ttl_s: float = Field(

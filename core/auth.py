@@ -6,8 +6,12 @@ Design:
     concurrent refreshes single-flight; the fetcher is injectable for tests;
   * ``JWTAuthenticator.validate`` checks signature + ``iss``/``aud``/``exp``
     via PyJWT (``exp`` is additionally required explicitly);
-  * ``install_auth_middleware`` rejects unauthenticated requests with 401
-    before the body is even buffered; probes and metrics are public.
+  * ``install_auth_middleware`` rejects unauthenticated requests with a strict
+    JSON-RPC error envelope (-32001 Unauthorized, HTTP 401) before the body is
+    even buffered; probes and metrics are public;
+  * week 6: on success the validated bearer token is stashed as
+    ``request.state.bearer_token`` — it becomes the RFC 8693 ``subject_token``
+    for per-service exchanges in :mod:`services.token_exchange`.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from core.config import Settings
+from models.jsonrpc import ErrorCode, jsonrpc_error_response
 
 logger = structlog.get_logger("mcp_gateway.auth")
 
@@ -35,7 +40,7 @@ PUBLIC_PATHS = frozenset({"/healthz", "/readyz", "/metrics"})
 class AuthError(Exception):
     """Token/JWKS validation failed.
 
-    ``reason`` is for logs; clients always see a generic 401 (no claim details).
+    ``reason`` is for logs; clients always see a generic -32001 (no claim details).
     """
 
     def __init__(self, reason: str) -> None:
@@ -173,9 +178,14 @@ class JWTAuthenticator:
 
 
 def _unauthorized() -> JSONResponse:
+    """Strict JSON-RPC error envelope (-32001) with HTTP 401 + WWW-Authenticate.
+
+    The body carries no claim details (no reason, no kid, no path) — the reason
+    code stays in structured logs only.
+    """
     return JSONResponse(
         status_code=401,
-        content={"error": "unauthorized", "message": "Invalid or missing bearer token"},
+        content=jsonrpc_error_response(None, ErrorCode.UNAUTHORIZED, "Unauthorized"),
         headers={"WWW-Authenticate": "Bearer"},
     )
 
@@ -198,8 +208,11 @@ def install_auth_middleware(app: FastAPI, authenticator: JWTAuthenticator) -> No
         try:
             claims = await authenticator.validate(token.strip())
         except AuthError as exc:
+            # reason is log-only; the client sees the strict -32001 envelope
             logger.bind(target_server=None).warning("auth.rejected", reason=exc.reason, path=request.url.path)
             return _unauthorized()
 
         request.state.claims = claims
+        # RFC 8693 subject_token for per-service exchanges (week 6)
+        request.state.bearer_token = token.strip()
         return await call_next(request)

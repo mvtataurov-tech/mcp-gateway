@@ -14,7 +14,10 @@ Reliability model:
     ``message`` is sanitized for clients while ``url``/``target_server`` go
     to logs only;
   * optional ``header_provider`` injects per-request headers (W3C traceparent)
-    into every downstream call.
+    into every downstream call;
+  * week 6: optional per-call ``extra_headers`` override static/server headers
+    last — the token-exchange flow uses this to inject the exchanged bearer
+    token without mutating shared server config.
 
 Streamable HTTP contract (mcp-server compatibility, week 5):
   * requests declare ``Accept: application/json, text/event-stream`` and the
@@ -185,12 +188,15 @@ class DownstreamClient:
         payload: dict[str, Any],
         *,
         allow_retry: bool = False,
+        extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """POST a JSON-RPC envelope to the downstream MCP server.
 
         ``allow_retry=True`` enables retry with exponential backoff + jitter —
-        pass it only for idempotent operations (``tools/list``, ``ping\", ...).
-        Raises typed :class:`UpstreamError` subclasses on failure.
+        pass it only for idempotent operations (``tools/list``, ``ping\\", ...).
+        ``extra_headers`` override static/server headers for this call only
+        (week 6: the exchanged bearer token). Raises typed :class:`UpstreamError`
+        subclasses on failure.
         """
         log = logger.bind(target_server=server.name)
         url = str(server.url)
@@ -217,7 +223,7 @@ class DownstreamClient:
 
             async with bulkhead:
                 try:
-                    data = await self._post(server, payload)
+                    data = await self._post(server, payload, extra_headers)
                 except UpstreamNetworkError as exc:
                     breaker.record_failure()
                     log.error("upstream.network_error", url=url, error_type=type(exc).__name__)
@@ -246,8 +252,12 @@ class DownstreamClient:
         raise AssertionError("unreachable")  # pragma: no cover
 
     # ------------------------------------------------------------- internals --
-    def _outbound_headers(self, server: MCPServerConfig) -> dict[str, str]:
-        """Static headers + traceparent + captured session id + Accept default."""
+    def _outbound_headers(
+        self,
+        server: MCPServerConfig,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Static headers + traceparent + session id + Accept; overrides last."""
         headers = dict(server.headers)
         if self._header_provider is not None:
             headers.update(self._header_provider())
@@ -258,12 +268,22 @@ class DownstreamClient:
             headers[SESSION_HEADER_MCP] = session
             headers[SESSION_HEADER_X] = session
         headers.setdefault("accept", DEFAULT_ACCEPT)
+        if extra_headers:
+            # per-request overrides win — e.g. the exchanged bearer token (week 6)
+            headers.update(extra_headers)
         return headers
 
-    async def _post(self, server: MCPServerConfig, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self,
+        server: MCPServerConfig,
+        payload: dict[str, Any],
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Single transport attempt; raises typed errors (raw, pre-retry)."""
         url = str(server.url)
-        request = self._client.build_request("POST", url, json=payload, headers=self._outbound_headers(server))
+        request = self._client.build_request(
+            "POST", url, json=payload, headers=self._outbound_headers(server, extra_headers)
+        )
         try:
             response = await self._client.send(request, stream=True)
         except httpx.TimeoutException as exc:
