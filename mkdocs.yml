@@ -45,6 +45,9 @@ nav:
   - Архитектура: ARCHITECTURE.md
   - Конфигурация: configuration.md
   - Troubleshooting: troubleshooting.md
+  - Руководства:
+      - Администратора: ADMIN_GUIDE.md
+      - Регистрация MCP-сервера: REGISTRATION_GUIDE.md
   - Reference:
       - Совместимость: COMPATIBILITY.md
       - Безопасность: SECURITY.md
