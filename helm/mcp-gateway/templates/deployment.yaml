@@ -124,7 +124,7 @@ spec:
             - name: services-config
               mountPath: /etc/mcp-gateway
               readOnly: true
-            {{- if or .Values.secret.create .Values.existingSecret }}
+            {{- if or .Values.secret.create .Values.secret.existingSecret }}
             - name: gateway-secrets
               mountPath: /etc/mcp-gateway/secrets
               readOnly: true
