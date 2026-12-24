@@ -31,6 +31,7 @@ spec:
               containerPort: 8080
               protocol: TCP
           env:
+            # --- app / downstream resilience ---
             - name: MCP_GW_LOG_LEVEL
               value: {{ .Values.config.logLevel | quote }}
             - name: MCP_GW_DOWNSTREAM_CONNECT_TIMEOUT_S
@@ -47,6 +48,7 @@ spec:
               value: {{ .Values.config.circuitRecoveryTimeoutS | quote }}
             - name: MCP_GW_MAX_PAYLOAD_BYTES
               value: {{ .Values.config.maxPayloadBytes | quote }}
+            # --- auth (OAuth 2.1 resource server) ---
             - name: MCP_GW_AUTH_ENABLED
               value: {{ .Values.config.auth.enabled | quote }}
             - name: MCP_GW_JWT_ISSUER
@@ -57,6 +59,26 @@ spec:
               value: {{ .Values.config.auth.jwksUrl | quote }}
             - name: MCP_GW_JWKS_CACHE_TTL_S
               value: {{ .Values.config.auth.cacheTtlS | quote }}
+            # --- token exchange (RFC 8693) ---
+            - name: MCP_GW_TOKEN_EXCHANGE_ENABLED
+              value: {{ .Values.config.tokenExchange.enabled | quote }}
+            - name: MCP_GW_IDP_TOKEN_URL
+              value: {{ .Values.config.tokenExchange.idpTokenUrl | quote }}
+            - name: MCP_GW_TE_CLIENT_ID
+              value: {{ .Values.config.tokenExchange.clientId | quote }}
+            - name: MCP_GW_TE_CACHE_TTL_S
+              value: {{ .Values.config.tokenExchange.cacheTtlS | quote }}
+            - name: MCP_GW_TE_TIMEOUT_S
+              value: {{ .Values.config.tokenExchange.timeoutS | quote }}
+            {{- if or .Values.secret.create .Values.secret.existingSecret }}
+            # Client secret — только из Secret, никогда не рендерится в ConfigMap.
+            - name: MCP_GW_TE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secret.existingSecret | default .Chart.Name }}
+                  key: te-client-secret
+            {{- end }}
+            # --- реестр downstream MCP-серверов ---
             - name: MCP_GW_MCP_SERVERS
               value: {{ .Values.config.mcpServers | toJson | quote }}
           livenessProbe:
@@ -86,6 +108,26 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: services-config
+              mountPath: /etc/mcp-gateway
+              readOnly: true
+            {{- if or .Values.secret.create .Values.secret.existingSecret }}
+            - name: gateway-secrets
+              mountPath: /etc/mcp-gateway/secrets
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: services-config
+          configMap:
+            name: {{ .Chart.Name }}
+            items:
+              - key: services.yaml
+                path: services.yaml
+        {{- if or .Values.secret.create .Values.secret.existingSecret }}
+        - name: gateway-secrets
+          secret:
+            secretName: {{ .Values.secret.existingSecret | default .Chart.Name }}
+            optional: true
+        {{- end }}

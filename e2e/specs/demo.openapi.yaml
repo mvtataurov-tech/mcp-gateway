@@ -1,0 +1,62 @@
+# Тестовая OpenAPI-спека для E2E-стенда: описывает demo-backend.
+# Операции помечены тегом `agent` — только они публикуются прямыми MCP-инструментами
+# (длинный хвост остаётся доступен через meta-tools search/describe/invoke).
+openapi: "3.1.0"
+info:
+  title: Demo Pets API
+  version: "1.0.0"
+  description: Внутренний сервис питомцев для E2E-проверки mcp-gateway.
+servers:
+  - url: http://demo-backend:8080
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      summary: Список питомцев
+      tags: [agent]
+      responses:
+        "200":
+          description: Список питомцев
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pets:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Pet"
+  /pets/{pet_id}:
+    get:
+      operationId: getPet
+      summary: Один питомец по id
+      tags: [agent]
+      parameters:
+        - name: pet_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: Питомец найден
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Pet"
+        "404":
+          description: Не найден
+components:
+  schemas:
+    Pet:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        species:
+          type: string
+        age:
+          type: integer

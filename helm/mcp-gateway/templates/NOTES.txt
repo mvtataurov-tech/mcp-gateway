@@ -1,0 +1,22 @@
+mcp-gateway {{ .Chart.Name }} установлен в namespace: {{ .Release.Namespace }}
+
+Проверка:
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ .Chart.Name }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Chart.Name }} 8080:{{ .Values.service.port }}
+  curl -s localhost:8080/readyz | jq .
+
+Автоскейлинг:
+{{- if .Values.autoscaling.enabled }}
+  kubectl -n {{ .Release.Namespace }} get hpa {{ .Chart.Name }}
+{{- else }}
+  HPA выключен (autoscaling.enabled=false), реплик: {{ .Values.replicaCount }}
+{{- end }}
+
+Конфигурация:
+  ConfigMap {{ .Chart.Name }} → /etc/mcp-gateway/services.yaml (per-service политики обмена)
+{{- if or .Values.secret.create .Values.secret.existingSecret }}
+  Secret    {{ .Values.secret.existingSecret | default .Chart.Name }} → MCP_GW_TE_CLIENT_SECRET
+{{- else }}
+  ВНИМАНИЕ: secret выключен и MCP_GW_TE_CLIENT_SECRET не задан — token exchange
+  с client-secret auth будет падать. Задайте secret.existingSecret или создайте Secret вручную.
+{{- end }}

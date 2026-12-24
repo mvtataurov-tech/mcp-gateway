@@ -1,0 +1,103 @@
+# ---------------------------------------------------------------------------
+# E2E-стенд mcp-gateway: Mock IdP + demo-backend + mcp-server + mcp-gateway.
+# Запуск: ./run_e2e.sh  (или docker compose -f docker-compose.e2e.yml up -d)
+#
+# Контексты сборок переопределяются переменными окружения:
+#   MCP_GATEWAY_CONTEXT  — каталог репозитория mcp-gateway (по умолчанию ../..)
+#   MCP_SERVER_CONTEXT   — каталог репозитория mcp-server  (по умолчанию ../../mcp-server)
+#   MCP_GATEWAY_IMAGE / MCP_SERVER_IMAGE — готовые образы вместо сборки.
+# ---------------------------------------------------------------------------
+name: mcp-gateway-e2e
+
+services:
+  # --- Mock IdP: JWKS + token endpoint + журнал обменов ----------------------
+  mock-idp:
+    build: ./mock-idp
+    container_name: e2e-mock-idp
+    ports:
+      - "8081:8080"
+    environment:
+      MOCK_IDP_ISSUER: https://idp.e2e.local
+      MOCK_IDP_CLIENT_ID: e2e-client
+      MOCK_IDP_CLIENT_SECRET: e2e-secret
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 3s
+
+  # --- Внутренний REST-сервис под тестовую OpenAPI-спеку ----------------------
+  demo-backend:
+    build: ./demo-backend
+    container_name: e2e-demo-backend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 2s
+
+  # --- mcp-server (legacy single-spec режим) ----------------------------------
+  mcp-server:
+    build:
+      context: ${MCP_SERVER_CONTEXT:-../../mcp-server}
+    image: ${MCP_SERVER_IMAGE:-mcp-gateway-e2e/mcp-server:local}
+    container_name: e2e-mcp-server
+    ports:
+      - "8082:8080"
+    environment:
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8080"
+      MCP_LOG_LEVEL: INFO
+      # Legacy single-spec путь: тестовая спека + адрес внутреннего сервиса.
+      MCP_OPENAPI_SPEC_PATH: /specs/demo.openapi.yaml
+      MCP_LEGACY_BASE_URL: http://demo-backend:8080
+      # Auth проверяет шлюз; mcp-server в E2E принимает токен как есть (passthrough).
+      MCP_AUTH_ENABLED: "false"
+      # http-URL'ы mock-idp/demo-backend разрешены только в dev-режиме.
+      MCP_ALLOW_INSECURE_URLS: "true"
+    volumes:
+      - ./specs:/specs:ro
+    depends_on:
+      demo-backend:
+        condition: service_healthy
+
+  # --- mcp-gateway -------------------------------------------------------------
+  mcp-gateway:
+    build:
+      context: ${MCP_GATEWAY_CONTEXT:-../..}
+    image: ${MCP_GATEWAY_IMAGE:-mcp-gateway-e2e/mcp-gateway:local}
+    container_name: e2e-mcp-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      MCP_GW_LOG_LEVEL: INFO
+      # --- auth (OAuth 2.1 resource server) ---
+      MCP_GW_AUTH_ENABLED: "true"
+      MCP_GW_JWT_ISSUER: https://idp.e2e.local
+      MCP_GW_JWT_AUDIENCE: mcp-gateway
+      MCP_GW_JWKS_URL: http://mock-idp:8080/.well-known/jwks.json
+      # --- token exchange (RFC 8693) ---
+      MCP_GW_TOKEN_EXCHANGE_ENABLED: "true"
+      MCP_GW_IDP_TOKEN_URL: http://mock-idp:8080/oauth2/token
+      MCP_GW_TE_CLIENT_ID: e2e-client
+      MCP_GW_TE_CLIENT_SECRET: e2e-secret
+      # --- реестр downstream-серверов ---
+      MCP_GW_MCP_SERVERS: >-
+        [{"name": "demo",
+          "url": "http://mcp-server:8080/mcp",
+          "audience": "api://demo",
+          "scopes_read": ["demo.read"],
+          "scopes_write": ["demo.write"]}]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 5s
+    depends_on:
+      mock-idp:
+        condition: service_healthy
+      mcp-server:
+        condition: service_started
