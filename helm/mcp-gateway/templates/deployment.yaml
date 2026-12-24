@@ -77,7 +77,20 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secret.existingSecret | default .Chart.Name }}
                   key: te-client-secret
+            # Гард POST /admin/invalidate-cache (week 11): optional — без ключа
+            # эндпоинт открыт (cluster-internal), с ключом требует X-Admin-Token.
+            - name: MCP_GW_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secret.existingSecret | default .Chart.Name }}
+                  key: admin-token
+                  optional: true
             {{- end }}
+            # --- tool registry cache (week 11) ---
+            - name: MCP_GW_TOOL_CACHE_TTL_S
+              value: {{ .Values.config.toolCacheTtlS | quote }}
+            - name: MCP_GW_TOOL_CACHE_REFRESH_INTERVAL_S
+              value: {{ .Values.config.toolCacheRefreshIntervalS | quote }}
             # --- реестр downstream MCP-серверов ---
             - name: MCP_GW_MCP_SERVERS
               value: {{ .Values.config.mcpServers | toJson | quote }}
@@ -111,7 +124,7 @@ spec:
             - name: services-config
               mountPath: /etc/mcp-gateway
               readOnly: true
-            {{- if or .Values.secret.create .Values.secret.existingSecret }}
+            {{- if or .Values.secret.create .Values.existingSecret }}
             - name: gateway-secrets
               mountPath: /etc/mcp-gateway/secrets
               readOnly: true
