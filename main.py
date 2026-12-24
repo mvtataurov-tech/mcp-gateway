@@ -16,6 +16,10 @@ invalidation via ``POST /admin/invalidate-cache`` (optional ``X-Admin-Token``).
 Week 12: shared gateway state (registry, tool cache, rate limits, locks,
 pub/sub) moves behind the :class:`StateStore` abstraction — in-process for
 single-pod deployments, Redis-backed when running multiple pods.
+
+Week 13: the Redis store degrades gracefully on outage (mirror fallback,
+fail-open rate limit, fail-closed locks); ``/readyz`` additionally gates on
+``RedisStateStore.is_healthy()`` when ``state_store_mode='redis'``.
 """
 
 from __future__ import annotations
@@ -290,6 +294,13 @@ def create_app(
 
         if settings.auth_enabled and not app.state.jwks_cache.loaded:
             reasons.append("jwks_not_loaded")
+
+        # week 13: in redis mode the shared state store must answer PING — a pod
+        # without Redis cannot serve consistent registry/cache/rate-limit state.
+        if settings.state_store_mode == "redis":
+            is_healthy = getattr(getattr(app.state, "state_store", None), "is_healthy", None)
+            if is_healthy is not None and not await is_healthy():
+                reasons.append("redis_unavailable")
 
         enabled = app.state.registry.enabled_servers()
         healthy: list[str] = []

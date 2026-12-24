@@ -13,7 +13,10 @@ Metrics (Prometheus text format on ``/metrics``):
   * ``mcp_gateway_request_duration_seconds{path}`` — latency histogram
     (p95/p99 via ``histogram_quantile`` in PromQL);
   * ``mcp_gateway_circuit_breaker_state{server,state}`` — per-server CB state,
-    fed by a callback collector reading :meth:`DownstreamClient.breaker_states`.
+    fed by a callback collector reading :meth:`DownstreamClient.breaker_states`;
+  * ``redis_errors_total{operation}`` — Redis failures of the state store
+    (week 13): alert on any sustained non-zero rate — every operation degrades
+    gracefully, so silent errors would otherwise go unnoticed.
 """
 
 from __future__ import annotations
@@ -45,6 +48,12 @@ REQUEST_DURATION = Histogram(
     "Request latency in seconds (compute p95/p99 with histogram_quantile)",
     ["path"],
     buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+    registry=REGISTRY,
+)
+REDIS_ERRORS_TOTAL = Counter(
+    "redis_errors_total",
+    "Redis failures by operation (state-store degradation alerts)",
+    ["operation"],
     registry=REGISTRY,
 )
 
