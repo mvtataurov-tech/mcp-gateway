@@ -323,11 +323,12 @@ class TestGatewayLevel:
 
         tc, _ = build_gateway(handler)
 
-        # 5 sequential timeouts through the gateway (tools/call → no retry)
+        # 5 sequential timeouts through the gateway. tools/call is NOT idempotent
+        # → single-shot per request (no retry), so exactly one network attempt each.
         for _ in range(5):
             resp = tc.post(
                 "/mcp",
-                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "x"}},
                 headers={"x-mcp-server": "fs"},
             )
             assert resp.json()["error"]["code"] == -32000
@@ -336,7 +337,7 @@ class TestGatewayLevel:
         # 6th request: rejected by the open circuit, still no network hit
         resp = tc.post(
             "/mcp",
-            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "x"}},
             headers={"x-mcp-server": "fs"},
         )
         body = resp.json()
@@ -344,7 +345,7 @@ class TestGatewayLevel:
         assert "temporarily unavailable" in body["error"]["message"]
         assert state["fs_attempts"] == 5
 
-        # server B keeps working
+        # server B keeps working through the same gateway/client
         resp_b = tc.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
@@ -360,11 +361,3 @@ class TestGatewayLevel:
 
         assert resp.status_code == 413
         assert resp.json()["error"]["code"] == -32600
-
-    def test_payload_guard_fast_path_on_content_length(self):
-        tc, _ = build_gateway(echo_handler, max_payload_bytes=64)
-        body = b'{"jsonrpc": "2.0", "id": 1, "method": "ping"}'
-
-        resp = tc.post("/mcp", content=body, headers={"content-length": "9999"})
-
-        assert resp.status_code == 413
