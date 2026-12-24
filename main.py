@@ -46,6 +46,7 @@ from services.downstream_client import (
     UpstreamTimeoutError,
 )
 from services.registry import ServiceRegistry
+from services.token_exchange import TokenExchangeService
 
 logger = structlog.get_logger("mcp_gateway")
 
@@ -75,11 +76,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         circuit_failure_threshold=settings.circuit_failure_threshold,
         circuit_recovery_timeout_s=settings.circuit_recovery_timeout_s,
         auth_enabled=settings.auth_enabled,
+        token_exchange_enabled=app.state.token_exchange.configured,
     )
     try:
         yield
     finally:
         await client.aclose()
+        await app.state.token_exchange.aclose()
         logger.info("gateway.shutdown")
 
 
@@ -116,14 +119,15 @@ def create_app(
     jwks_fetcher=None,
     header_provider=None,
     span_processor=None,
+    token_exchanger: TokenExchangeService | None = None,
 ) -> FastAPI:
-    """App factory. ``jwks_fetcher`` / ``header_provider`` / ``span_processor``
-    are injection points used by tests and alternative deployments."""
+    """App factory. ``jwks_fetcher`` / ``header_provider`` / ``span_processor`` /
+    ``token_exchanger`` are injection points used by tests and alternative deployments."""
     settings = settings or get_settings()
     configure_logging(level=settings.log_level)
-    setup_telemetry(settings.app_name, service_version="0.4.0", span_processor=span_processor)
+    setup_telemetry(settings.app_name, service_version="0.6.0", span_processor=span_processor)
 
-    app = FastAPI(title=settings.app_name, version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version="0.6.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.registry = ServiceRegistry.from_settings(settings)
     app.state.jwks_cache = JwksCache(
@@ -132,6 +136,8 @@ def create_app(
         fetcher=jwks_fetcher,
     )
     app.state.header_provider = header_provider
+    # RFC 8693 token exchange (week 6); injectable for tests via ``token_exchanger``.
+    app.state.token_exchange = token_exchanger or TokenExchangeService(settings)
 
     # --- middleware registration order (outermost registered last) -------------
 

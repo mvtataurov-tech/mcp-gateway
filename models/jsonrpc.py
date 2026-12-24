@@ -21,6 +21,11 @@ class ErrorCode(IntEnum):
     # --- gateway extensions -----------------------------------------------------
     SERVER_ERROR = -32000  # upstream timeout / network failure (sanitized message)
     UNKNOWN_SERVER = -32001  # target MCP server not present in the registry
+    # Week 6: the extension code -32001 is now semantically "Unauthorized" —
+    # JWT validation failures, missing agent scopes and IdP exchange rejections.
+    # Declared after UNKNOWN_SERVER it becomes an enum *alias* (same value), so
+    # both names stay valid and existing unknown-server responses are unchanged.
+    UNAUTHORIZED = -32001
 
 
 class JSONRPCRequest(BaseModel):
