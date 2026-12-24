@@ -1,11 +1,15 @@
 # --------------------------------------------------------------------------- #
-# mcp-gateway CI (week 7)
+# mcp-gateway CI
 #
-#   lint job : ruff check + mypy type-check over the shipped packages
-#   test job : pytest with a HARD coverage gate — --cov-fail-under=100
+#   lint job            : ruff check + mypy type-check over the shipped packages
+#   test job            : pytest with a HARD coverage gate — --cov-fail-under=100
+#   helm job            : helm lint + template (оба режима state store) +
+#                         kubeconform -strict по рендеру манифестов
+#   e2e job             : make test-e2e — многоподовой сценарий на testcontainers
 #
 # Coverage scope comes from [tool.coverage.run].source in pyproject.toml:
 # core / api / models / services (main.py is exercised through app-level tests).
+# E2E-тесты помечены маркером `e2e` и в unit-прогоне пропускаются (conftest hook).
 # --------------------------------------------------------------------------- #
 name: CI
 
@@ -71,3 +75,48 @@ jobs:
         with:
           name: coverage-xml
           path: coverage.xml
+
+  helm:
+    name: Helm chart (lint + template + kubeconform)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.15.2
+
+      - name: Install kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar xz kubeconform
+          sudo mv kubeconform /usr/local/bin/kubeconform
+
+      # memory-режим (дефолт values) + redis-режим (встроенный и внешний Redis)
+      - name: Helm lint (both state store modes)
+        run: make lint-helm
+
+      - name: Helm template (both state store modes)
+        run: make template-helm
+
+      - name: Kubeconform (-strict, rendered manifests)
+        run: make validate-manifests
+
+  e2e:
+    name: E2E multi-pod (testcontainers)
+    runs-on: ubuntu-latest # Docker preinstalled на GitHub-hosted runner'ах
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies (incl. e2e extras)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,e2e]"
+
+      - name: E2E multi-pod scenario (< 60s budget asserted in-test)
+        run: make test-e2e

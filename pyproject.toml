@@ -41,6 +41,11 @@ dev = [
     # week 13: real Redis in integration tests (no mocks)
     "testcontainers[redis]>=4.7",
 ]
+# E2E многоподового сценария (tests/e2e): testcontainers-Redis + redis-py
+e2e = [
+    "testcontainers[redis]>=4.7",
+    "redis>=5.0",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["core", "api", "models", "services"]
@@ -50,12 +55,15 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+markers = [
+    "e2e: multi-pod E2E scenario (testcontainers; requires Docker). В обычном прогоне pytest пропускается — гейт в tests/conftest.py; запуск через `make test-e2e`.",
+]
 
 # --- coverage -----------------------------------------------------------------
 # Contract requirement (week 5): 100% branch coverage for the routing and
 # MCP-protocol parsing modules. Week 7: the gate is enforced in CI for ALL
 # shipped packages via `pytest --cov --cov-fail-under=100` — see CONTRIBUTING.md
-# §3 ("Как достичь 100% покрытия") and .github/workflows/ci.yml.
+# §3 ("Как достичь 100% покрытия") и .github/workflows/ci.yml.
 [tool.coverage.run]
 branch = true
 source = ["api", "models", "services", "core"]
@@ -80,7 +88,9 @@ warn_unused_ignores = false
 follow_imports = "silent"
 
 [[tool.mypy.overrides]]
-module = ["tests.*"]
+module = [
+    "tests.*",
+]
 ignore_errors = true
 
 [tool.ruff]

@@ -1,0 +1,16 @@
+{{- /* PodDisruptionBudget: при voluntary disruption (drain/upgrade) всегда
+    остаётся ≥ minAvailable подов — лидер не теряется, трафик не проседает. */}}
+{{- if .Values.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Chart.Name }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/component: gateway
+spec:
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Chart.Name }}
+{{- end }}

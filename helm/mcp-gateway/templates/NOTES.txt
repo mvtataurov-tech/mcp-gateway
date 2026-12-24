@@ -1,4 +1,26 @@
+{{- /* multiPodWarning печатается через sprig `warn` при helm lint/install. */}}
+{{- include "mcp-gateway.multiPodWarning" . }}
 mcp-gateway {{ .Chart.Name }} установлен в namespace: {{ .Release.Namespace }}
+
+Сторадж состояния (multi-pod режим):
+  mode: {{ .Values.stateStore.mode | upper }}
+{{- if eq .Values.stateStore.mode "redis" }}
+  Redis URL: {{ include "mcp-gateway.redisUrl" . }}
+{{- if .Values.redis.enabled }}
+  Встроенный Redis: deploy/{{ .Chart.Name }}-redis
+{{- end }}
+{{- if .Values.leaderElection.enabled }}
+  Leader election: включена (identity из metadata.name пода)
+{{- else }}
+  Leader election: выключена
+{{- end }}
+{{- else }}
+{{- if gt (int .Values.replicaCount) 1 }}
+  ВНИМАНИЕ: memory-режим при replicaCount={{ .Values.replicaCount }} — поды держат
+  независимые реестры. Для production включите stateStore.mode=redis
+  (docs/ADMIN_GUIDE.md §8 «Многоподовой режим»). helm lint печатает тот же warning.
+{{- end }}
+{{- end }}
 
 Проверка:
   kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ .Chart.Name }}

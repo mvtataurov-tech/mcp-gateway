@@ -13,7 +13,7 @@
 ### Инфраструктура
 
 - [ ] **Kubernetes ≥ 1.27** с работающим `metrics-server` (требование HPA);
-- [ ] **Helm ≥ 3.12**;
+- [ ] **Helm ≥ 3.12** (`warn` в `_helpers.tpl` требует Helm ≥ 3.9);
 - [ ] Namespace для шлюза (далее — `mcp-system`) и права на него;
 - [ ] Pull-доступ к `ghcr.io/mvtataurov-tech/mcp-gateway` (imagePullSecret при приватном registry);
 - [ ] **Egress из кластера к IdP**: JWKS-эндпоинт (`/.well-known/jwks.json`) и token
@@ -93,7 +93,7 @@ kubectl -n mcp-system get hpa mcp-gateway
 Ключевые поля чарта (полный список — `helm/mcp-gateway/values.yaml`):
 
 ```yaml
-replicaCount: 2
+replicaCount: 3
 
 image:
   repository: ghcr.io/mvtataurov-tech/mcp-gateway
@@ -103,6 +103,29 @@ image:
 service:
   type: ClusterIP
   port: 8080
+
+# --- state store (multi-pod mode) — подробнее §8 ---
+stateStore:
+  mode: memory                # "memory" | "redis"
+redis:
+  enabled: false              # true → встроенный Redis чарта (dev/test)
+  externalUrl: ""             # prod: redis://<host>:<port>/0
+leaderElection:
+  enabled: true               # имеет смысл только при replicaCount > 1
+
+pdb:
+  enabled: true
+  minAvailable: 2
+
+terminationGracePeriodSeconds: 60
+preStopSleepSeconds: 10
+
+networkPolicy:
+  enabled: true
+  ingressFromNamespaces: ["mcp-agents"]     # namespace'ы с ИИ-агентами
+  egressMcpServerNamespaces: ["mcp-system"]
+  egressIdpCidrs: []                        # CIDR infra-подсетей IdP
+  redisExternalCidr: ""                     # CIDR внешнего Redis (prod)
 
 resources:
   requests:
@@ -117,11 +140,12 @@ probes:
     path: /healthz            # процесс жив
   readiness:
     path: /readyz             # JWKS загружен + ≥1 достижимый сервер
+                             # (redis-режим: exec-проба /readyz + TCP к Redis)
 
 autoscaling:
   enabled: true
-  minReplicas: 2
-  maxReplicas: 10
+  minReplicas: 3
+  maxReplicas: 20
   targetCPUUtilizationPercentage: 70
   targetMemoryUtilizationPercentage: 80
 
@@ -227,7 +251,7 @@ mcp_gateway_circuit_breaker_state{state="open"} == 1
 | `HighLatencyP95` | p95 > 2s дольше 10 мин | Приближение к read-timeout (10s). Кандидаты: медленный mcp-server, деградация IdP (обмен перед каждым вызовом), bulkhead-очередь. |
 | `AuthFailuresSpike` | всплеск `status_code="401"` | Ротация JWKS без обновления кэша, истёкшие токены агентов или рассинхрон `iss`/`aud`. Проверяем `/readyz` (reason `jwks_not_loaded`) и kid в заголовке JWT. |
 | `PayloadTooLarge` | рост `status_code="413"` | Аргументы инструментов больше 1 MiB (`MCP_GW_MAX_PAYLOAD_BYTES`). Пагинация/проекция полей на стороне агента либо осознанное поднятие лимита. |
-| `GatewayNotReady` | `/readyz` 503 дольше 2 мин | Reasons в теле ответа: `jwks_not_loaded` / `no_servers_registered` (битый JSON реестра) / `no_reachable_server`. |
+| `GatewayNotReady` | `/readyz` 503 дольше 2 мин | Reasons в теле ответа: `jwks_not_loaded` / `no_servers_registered` (битый JSON реестра) / `no_reachable_server`. В redis-режиме exec-проба дополнительно падает при недоступном Redis. |
 
 > **Нюанс алертинга:** upstream-ошибки (`-32000`) возвращаются с HTTP 200 —
 > алертить только по HTTP-кодам недостаточно. Дублируйте ключевые сигналы по логам
@@ -305,3 +329,131 @@ kubectl -n mcp-system rollout restart deploy/mcp-gateway
 2. `mcp_gateway_circuit_breaker_state{state="open"}` → какой сервер отвалился;
 3. Логи pod'а: `kubectl logs deploy/mcp-gateway --tail=200 | grep -E 'circuit|exchange|bulkhead'`;
 4. Детальные сценарии — [troubleshooting.md](troubleshooting.md).
+
+---
+
+## 8. Многоподовой режим (memory vs redis)
+
+> Диаграмма топологии и протокол синхронизации — [ARCHITECTURE.md §5](ARCHITECTURE.md#5-многоподовой-режим).
+> E2E-сценарий (Redis + 2 пода + failover) — `tests/e2e/test_multi_pod.py`, запуск `make test-e2e`.
+
+### 8.1 Когда использовать memory, а когда redis
+
+| Критерий | `stateStore.mode: memory` | `stateStore.mode: redis` |
+|----------|---------------------------------------------------|
+| Реплики | effectively 1 (dev, CI, стенд) | ≥ 2 (prod с HPA) |
+| Реестр MCP-серверов | in-process у каждого пода (`MCP_GW_MCP_SERVERS` + ConfigMap) | общий снапшот в Redis hash `mcp-gateway:servers` + Pub/Sub-синхронизация канала `mcp-gateway:registry` |
+| Hot-регистрация / удаление сервера | только через rolling restart (env/ConfigMap) | через API любого пода → мгновенно во всех подах |
+| Leader election | не нужна | ключ `mcp-gateway:leader` (SET NX PX, TTL 3s): лидер выполняет admin-операции (invalidate-cache и т.п.) |
+| Зависимости | нет | Redis + egress к нему (NetworkPolicy port 6379) |
+| Отказ Redis | — | поды продолжают обслуживать из последнего синхронизированного снапшота (readiness exec-проба начнёт падать → трафик уйдёт живым репликам) |
+
+**Правило:** `replicaCount > 1` (или включённый HPA с `minReplicas > 1`) при memory-режиме —
+почти всегда ошибка: поды агрегируют независимо, а после рестарта/HPA-scale каждый
+пересобирает реестр только из своего ConfigMap. Чарт печатает **warning при `helm lint`**
+и `helm install` (sprig `warn` в `_helpers.tpl`):
+
+```
+[WARNING] [mcp-gateway] stateStore.mode=memory при replicaCount=3: каждый под держит
+собственный реестр — поды разъедутся после регистрации/рестарта...
+```
+
+### 8.2 Переключение режима в production
+
+```bash
+# 1. Redis (предпочтительно — managed/Sentinel вне чарта)
+helm upgrade mcp-gateway ./helm/mcp-gateway \
+  --namespace mcp-system \
+  --set stateStore.mode=redis \
+  --set redis.externalUrl="redis://redis-cache.mcp-system.svc.cluster.local:6379/0" \
+  --set leaderElection.enabled=true \
+  --set networkPolicy.redisExternalCidr="10.30.0.0/16" \
+  --wait --timeout 300s
+
+# dev/test-вариант: встроенный single-node Redis (redis.enabled=true) —
+# чарт деплоит deploy/mcp-gateway-redis и подставляет его ClusterIP в MCP_GW_REDIS_URL.
+```
+
+Порядок переключения:
+
+1. **Сначала сеть**: убедитесь, что NetworkPolicy разрешает egress к Redis:6379
+   (`networkPolicy.redisExternalCidr` или podSelector встроенного Redis) и DNS —
+   иначе readiness exec-проба будет падать в цикле;
+2. `helm upgrade` с `stateStore.mode=redis` → rolling restart (env меняется);
+3. Новые поды стартуют, восстанавливают реестр из Redis hash (при пустом hash —
+   из `MCP_GW_MCP_SERVERS`) и подключаются к Pub/Sub;
+4. Проверка синхронизации (§8.3) и лидер-ключа:
+
+```bash
+kubectl -n mcp-system exec deploy/mcp-gateway-redis -- redis-cli GET mcp-gateway:leader
+# → имя pod'а-лидера; TTL ключа ≤ 3s (продление раз в секунду)
+```
+
+**Откат** на memory: тот же `helm upgrade` с `--set stateStore.mode=memory` —
+реестр снова строится из ConfigMap, Redis-ключи можно удалить (`DEL mcp-gateway:servers`,
+подписки на канал чистятся сами при остановке подов).
+
+### 8.3 Как проверить, что поды синхронизированы
+
+```bash
+# 1. Одинаковый набор healthy-серверов на всех подах (единый источник — /readyz)
+for pod in $(kubectl -n mcp-system get pods -l app.kubernetes.io/name=mcp-gateway \
+    -o jsonpath='{.items[*].metadata.name}'); do
+  echo -n "$pod: "
+  kubectl -n mcp-system exec "$pod" -- python -c "import urllib.request,json;\
+print(json.load(urllib.request.urlopen('http://127.0.0.1:8080/readyz'))['healthy_servers'])"
+done
+# все строки должны совпадать
+
+# 2. Одинаковый fingerprint агрегированного реестра (tools/list на каждом поде):
+#    POST /mcp {"method":"tools/list"} → sha256sum result.tools на каждом поде.
+#    Хэши должны совпадать (допускается расхождение ≤ toolCacheRefreshIntervalS).
+
+# 3. Состояние Redis-стораджа
+redis-cli HKEYS mcp-gateway:servers           # ожидаем полный список серверов
+redis-cli PUBSUB NUMSUB mcp-gateway:registry  # ≥ числа подов (каждый подписан)
+```
+
+По метрикам/логам:
+
+```promql
+# все поды получают трафик и не сыпят 5xx (рассинхрон часто виден как
+# расхождение mcp_gateway_requests_total по pod'ам при равном LB-весе)
+sum(rate(mcp_gateway_requests_total[5m])) by (pod)
+```
+
+```bash
+# журнал синхронизации: каждый под должен логировать применённые события
+kubectl -n mcp-system logs deploy/mcp-gateway | grep -E 'registry.upsert|registry.remove'
+```
+
+### 8.4 Troubleshooting: «поды видят разные реестры»
+
+Симптом: `tools/list` на одном поде отдаёт инструменты сервера A, на другом — B.
+
+1. **Pub/Sub жив?**
+
+   ```bash
+   redis-cli PUBSUB CHANNELS 'mcp-gateway:*'      # канал mcp-gateway:registry существует
+   redis-cli PUBSUB NUMSUB mcp-gateway:registry   # ≥ N подов; меньше → часть подписчиков отвалилась
+   ```
+
+   `NUMSUB = 0` при живых подах → подписчик упал: смотрим логи пода на предмет
+   reconnect-ошибок Redis.
+2. **NetworkPolicy**: egress к Redis:6379 разрешён? (`redisExternalCidr` / podSelector
+   встроенного Redis), DNS (53) разрешён? Проверка из пода:
+
+   ```bash
+   kubectl -n mcp-system exec deploy/mcp-gateway -- python -c "import socket,os;from urllib.parse import urlparse;u=urlparse(os.environ['MCP_GW_REDIS_URL']);print(socket.create_connection((u.hostname,u.port),timeout=2))"
+   ```
+3. **События вообще публикуются?** Регистрация на одном поде должна давать
+   `registry.upsert` в логах **всех** подов. Нет → проверьте, что регистратор пишет
+   и в hash, и в канал (эталон контракта — `tests/e2e/pod_entrypoint.py`).
+   Pub/Sub — fire-and-forget: событие, опубликованное до подписки нового пода,
+   его не догонит — нового пода спасает только стартовая синхронизация из hash.
+4. **Рассинхрон кэша, а не реестра**: расхождение в пределах
+   `MCP_GW_TOOL_CACHE_REFRESH_INTERVAL_S` (60s по умолчанию) — норма. Форсировать:
+   `POST /admin/invalidate-cache` на лидере (или на всех подах, если токен не задан).
+5. **Лидер «залип»**: `redis-cli GET mcp-gateway:leader` возвращает имя мёртвого
+  пода дольше ~3s → у умершего пода не сработал cleanup/истёк TTL-продление;
+   ключ истечёт сам (TTL 3s), либо `DEL mcp-gateway:leader` вручную.
