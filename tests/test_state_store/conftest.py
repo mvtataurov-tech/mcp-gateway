@@ -7,10 +7,10 @@ by :class:`~core.state_store.redis.RedisStateStore`, injected by monkeypatching
 ``redis.asyncio.from_url``. TTL expiry in the fake is evaluated against
 ``time.time()`` so freezegun controls it identically to the memory store.
 
-Week 13: the double also understands ``SETEX``, ``HGET`` and
-``register_script`` — :class:`_FakeScript` implements the semantics of the two
-Lua scripts (sliding-window rate limit, compare-and-delete lock release)
-natively in Python. Real-Redis validation lives in ``test_redis.py``
+Week 13: the double learned ``SETEX``, ``HGET`` and ``register_script`` —
+:class:`_FakeScript` implements the Lua scripts natively. Week 14 adds the
+third script (``renew_lock.lua`` → compare-token + EXPIRE).
+Real-Redis validation lives in ``test_redis.py`` / ``tests/test_distributed/``
 (testcontainers).
 """
 
@@ -67,9 +67,9 @@ class _FakePipeline:
 class _FakeScript:
     """Stand-in for ``redis.asyncio.client.Script``.
 
-    Dispatches on the script source: the rate limiter (contains ZADD) is
-    emulated with the fake's sorted sets; anything else is treated as the
-    compare-and-delete lock release.
+    Dispatches on the script source: ZADD → rate limiter, DEL → lock release,
+    otherwise (EXPIRE-only) → lock renewal. Semantics are emulated natively
+    against the fake's data structures.
     """
 
     def __init__(self, server: "FakeRedis", lua: str) -> None:
@@ -87,11 +87,17 @@ class _FakeScript:
             count = await self._server.zcard(key)
             await self._server.expire(key, int(window) + 1)
             return [count, 1 if count <= limit else 0]
-        # release_lock.lua → compare-and-delete on the owner token
         key, token = keys[0], str(args[0])
         current = await self._server.get(key)
+        if "DEL" in self._lua:  # release_lock.lua → compare-and-delete
+            if current == token:
+                await self._server.delete(key)
+                return 1
+            return 0
+        # renew_lock.lua → compare-token + EXPIRE (leader heartbeat)
+        ttl = int(args[1])
         if current == token:
-            await self._server.delete(key)
+            self._server.strings[key] = (current, time.time() + ttl)
             return 1
         return 0
 
