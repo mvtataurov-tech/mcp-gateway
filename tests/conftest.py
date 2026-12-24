@@ -20,6 +20,25 @@ def make_settings(**overrides) -> Settings:
     return Settings(**{**defaults, **overrides})
 
 
-def make_client(handler, settings: Settings | None = None) -> DownstreamClient:
-    """DownstreamClient wired to an httpx.MockTransport for deterministic tests."""
-    return DownstreamClient(settings or make_settings(), transport=httpx.MockTransport(handler))
+async def _noop_sleep(delay: float) -> None:
+    """No-op sleeper so retry backoff never costs real time in tests."""
+
+
+def _top_rng(lo: float, hi: float) -> float:
+    """Deterministic full-jitter rng returning the cap (stable assertions)."""
+    return hi
+
+
+def make_client(handler, settings: Settings | None = None, **client_kwargs) -> DownstreamClient:
+    """DownstreamClient wired to an httpx.MockTransport for deterministic tests.
+
+    Retry backoff is neutralized by default (no-op sleep, cap-returning rng);
+    override via ``sleep=`` / ``rng=`` kwargs when testing the policy itself.
+    """
+    client_kwargs.setdefault("sleep", _noop_sleep)
+    client_kwargs.setdefault("rng", _top_rng)
+    return DownstreamClient(
+        settings or make_settings(),
+        transport=httpx.MockTransport(handler),
+        **client_kwargs,
+    )
