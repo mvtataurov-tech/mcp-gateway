@@ -35,8 +35,8 @@ redis:
   externalUrl: ""
 
 leaderElection:
-  # Лидер выбирает пода для admin-операций (invalidate-cache, hot-registration).
-  # Имеет смысл только при replicaCount > 1 / включённом HPA.
+  # Лидер выбирается для serial-ных admin-операций (invalidate-cache,
+  # hot-registration). Имеет смысл только при replicaCount > 1 / HPA.
   enabled: true
 
 # --- graceful shutdown ----------------------------------------------------------
@@ -58,13 +58,13 @@ networkPolicy:
   egressMcpServerNamespaces:
     - mcp-system
   mcpServerPort: 8080
-  # Egress к IdP (JWKS + token endpoint): CIDR-и infra-подсети.
+  # Egress к IdP (JWKS + token endpoint): CIDR-и infra-подсетей.
   egressIdpCidrs: [] # например ["10.20.0.0/16"]
   idpPort: 443
   # Egress к внешнему Redis (prod, когда redis.externalUrl задан):
   redisExternalCidr: ""
 
-# --- resources (requests/limits) --------------------------------------------------
+# --- resources (requests/limits) ---------------------------------------------
 resources:
   requests:
     cpu: 250m
@@ -73,7 +73,7 @@ resources:
     cpu: "1"
     memory: 512Mi
 
-# --- probes ------------------------------------------------------------------------
+# --- probes -------------------------------------------------------------------
 probes:
   liveness:
     path: /healthz
@@ -91,7 +91,7 @@ probes:
     successThreshold: 1
     failureThreshold: 3
 
-# --- HPA (CPU + memory) -------------------------------------------------------------
+# --- HPA (CPU + memory) --------------------------------------------------------
 autoscaling:
   enabled: true
   minReplicas: 3
@@ -118,14 +118,24 @@ podSecurityContext:
   runAsUser: 10001
   runAsGroup: 10001
 
-# --- Secret: client secret token exchange + клиентские ключи ------------------------
+# --- Secret: client secret token exchange + клиентские ключи -------------------
 secret:
+  # create=true — чарт создаёт Secret из values (teClientSecret).
+  # Для прода предпочтителен existingSecret (External Secrets / Sealed Secrets),
+  # тогда secret.create=false, а Secret заводится вне чарта.
   create: true
+  # Значение MCP_GW_TE_CLIENT_SECRET (обязательно при create=true и пустом existingSecret).
   teClientSecret: "change-me"
+  # Имя существующего Secret с ключом `te-client-secret` (+ опционально файлы
+  # клиентских ключей из extraData — монтируются в /etc/mcp-gateway/secrets).
+  # Опциональный ключ `admin-token` → MCP_GW_ADMIN_TOKEN (гард админ-эндпоинта).
   existingSecret: ""
+  # Дополнительные ключи Secret (например private_key_jwt-ключи; forward-compat):
+  # client-key.pem: |
+  #   -----BEGIN PRIVATE KEY-----...
   extraData: {}
 
-# --- gateway configuration (rendered into MCP_GW_* env vars) ------------------------
+# --- gateway configuration (rendered into MCP_GW_* env vars) -------------------
 config:
   logLevel: INFO
   downstreamConnectTimeoutS: "2.0"
@@ -147,8 +157,12 @@ config:
     clientId: mcp-gateway
     cacheTtlS: "60"
     timeoutS: "5.0"
+  # Tool registry cache (week 11): tools/list из TTL-снапшота + фоновый refresh.
   toolCacheTtlS: "300"
   toolCacheRefreshIntervalS: "60"
+  # Реестр downstream MCP-серверов (→ MCP_GW_MCP_SERVERS и ConfigMap services.yaml).
+  # Per-server политика обмена зеркалит services.yaml mcp-server:
+  #   audience — '' отключает обмен для сервера; scopes_read/write — по типу операции.
   mcpServers:
     - name: fs
       url: http://fs-mcp.mcp-system.svc.cluster.local:8080/mcp
@@ -157,4 +171,6 @@ config:
       scopesWrite: ["fs.write"]
     - name: git
       url: http://git-mcp.mcp-system.svc.cluster.local:8080/mcp
+  # Raw-переопределение ConfigMap services.yaml (если задано — генерация из
+  # mcpServers отключается; удобно для полного паритета с политиками mcp-server).
   servicesYaml: ""
