@@ -12,6 +12,10 @@ requests are rejected before their body is buffered.
 Week 11: ``tools/list`` is served from an in-process :class:`ToolRegistryCache`
 (TTL snapshot + background refresh) instead of a per-request fan-out; manual
 invalidation via ``POST /admin/invalidate-cache`` (optional ``X-Admin-Token``).
+
+Week 12: shared gateway state (registry, tool cache, rate limits, locks,
+pub/sub) moves behind the :class:`StateStore` abstraction — in-process for
+single-pod deployments, Redis-backed when running multiple pods.
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ from core.observability import (
     register_circuit_breaker_source,
     setup_telemetry,
 )
+from core.state_store import StateStore, create_state_store
 from models.jsonrpc import ErrorCode, jsonrpc_error_response
 from services.aggregator import ToolsAggregator
 from services.downstream_client import (
@@ -67,6 +72,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if settings.auth_enabled and app.state.jwks_cache.configured:
         warmed = await app.state.jwks_cache.warm()
         logger.info("gateway.jwks_warmed", loaded=warmed)
+
+    # --- week 12: shared state store (memory | redis) ---------------------------
+    # An injected store (tests / alternative deployments) is owned by the caller;
+    # otherwise the lifespan owns it and closes it on graceful shutdown.
+    if getattr(app.state, "state_store", None) is None:
+        app.state.state_store = await create_state_store(settings)
+    state_store: StateStore = app.state.state_store
 
     client = DownstreamClient(settings, header_provider=app.state.header_provider)
     app.state.downstream_client = client
@@ -105,12 +117,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         auth_enabled=settings.auth_enabled,
         token_exchange_enabled=app.state.token_exchange.configured,
         tool_cache_enabled=cache is not None,
+        state_store_mode=settings.state_store_mode,
     )
     try:
         yield
     finally:
         if cache_owned and cache is not None:
             await cache.aclose()
+        await state_store.close()  # graceful shutdown: pump tasks + connections
         await client.aclose()
         await app.state.token_exchange.aclose()
         logger.info("gateway.shutdown")
@@ -151,10 +165,12 @@ def create_app(
     span_processor=None,
     token_exchanger: TokenExchangeService | None = None,
     tool_cache: ToolRegistryCache | None = None,
+    state_store: StateStore | None = None,
 ) -> FastAPI:
     """App factory. ``jwks_fetcher`` / ``header_provider`` / ``span_processor`` /
-    ``token_exchanger`` / ``tool_cache`` are injection points used by tests and
-    alternative deployments (an injected cache is not started/stopped by lifespan)."""
+    ``token_exchanger`` / ``tool_cache`` / ``state_store`` are injection points
+    used by tests and alternative deployments (an injected cache/store is not
+    created by the lifespan; it is still closed on shutdown)."""
     settings = settings or get_settings()
     configure_logging(level=settings.log_level)
     setup_telemetry(settings.app_name, service_version="0.7.0", span_processor=span_processor)
@@ -172,6 +188,8 @@ def create_app(
     app.state.token_exchange = token_exchanger or TokenExchangeService(settings)
     # Tool registry cache (week 11); None → lifespan создаёт при tool_cache_enabled.
     app.state.tool_cache = tool_cache
+    # Shared state store (week 12); None → lifespan создаёт по state_store_mode.
+    app.state.state_store = state_store
 
     # --- middleware registration order (outermost registered last) -------------
 
