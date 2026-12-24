@@ -198,7 +198,7 @@ def _upstream_error_response(request: Request, exc: UpstreamError) -> JSONRespon
     log = logger.bind(target_server=exc.target_server)
     if isinstance(exc, UpstreamTimeoutError):
         log.error("gateway.upstream_timeout", url=exc.url)
- elif isinstance(exc, UpstreamNetworkError):
+    elif isinstance(exc, UpstreamNetworkError):
         log.error("gateway.upstream_network_error", url=exc.url)
     elif isinstance(exc, CircuitOpenError):
         log.warning("gateway.circuit_open")
