@@ -14,57 +14,42 @@ mcp-gateway/
 │   ├── logging.py              # structlog JSON logging (trace_id / event / level / target_server)
 │   ├── resilience.py           # CircuitBreaker, RetryPolicy (full jitter), Bulkhead
 │   ├── auth.py                 # JWT validation middleware + cached JWKS (OAuth 2.1 RS)
-│   └── observability.py        # OTel tracing setup + Prometheus registry & /metrics
+│   ├── observability.py        # OTel tracing setup + Prometheus registry & /metrics
+│   └── sse.py                  # incremental SSE frame parser (Streamable HTTP responses)
 ├── api/mcp_router.py           # POST /mcp — JSON-RPC 2.0 entrypoint
 ├── models/jsonrpc.py           # JSON-RPC envelope models + error codes
 ├── services/
-│   ├── downstream_client.py    # httpx client + CB/retry/bulkhead, traceparent injection
+│   ├── downstream_client.py    # httpx client: CB/retry/bulkhead, SSE parsing, session ids
 │   ├── registry.py             # dynamic ServiceRegistry (hot reload from ConfigMap)
 │   └── aggregator.py           # fan-out tools/list aggregation, namespacing, route map
 ├── tests/
+│   └── mock_mcp_server.py      # FastMCP-compatible mcp-server emulation (contract mock)
+├── docs/COMPATIBILITY.md       # MCP method matrix + Streamable HTTP contract details
 ├── Dockerfile                  # multi-stage build, non-root (uid 10001)
 └── helm/mcp-gateway/           # chart: deployment + HPA + service, probes & resources
 ```
 
-## Middleware stack (outermost → innermost)
+## Contract compatibility with mcp-server (week 5)
 
-`metrics → trace/span → JWT auth → payload guard`. Consequences: every status
-(incl. 401/413) is counted by Prometheus; the OTel request span covers auth and
-routing; unauthenticated requests are rejected before their body is buffered.
+The gateway speaks the exact Streamable HTTP dialect of
+[mvtataurov-tech/mcp-server](https://github.com/mvtataurov-tech/mcp-server):
 
-## Security (OAuth 2.1 Resource Server)
+- responses parsed from **both** `application/json` and `text/event-stream`
+  (incremental SSE parser; mid-stream disconnect keeps complete frames);
+- session ids captured from `Mcp-Session-Id` / `X-MCP-Session-Id` and echoed
+  back per server under both header names;
+- `tools/list` fan-out aggregation with `<server>_<tool>` namespacing —
+  e.g. `billing_invoke_operation` routes to the billing server's base_url
+  with `params.name = invoke_operation` restored.
 
-- Bearer JWT validated on `/mcp`: signature + `iss` / `aud` / `exp` (`exp` required).
-- JWKS cached with TTL (`MCP_GW_JWKS_CACHE_TTL_S`, default 300s) and force-refreshed
-  on unknown `kid` (key rotation). Warmed at startup.
-- Public paths: `/healthz`, `/readyz`, `/metrics`. Failures → generic **401** +
-  `WWW-Authenticate: Bearer` (reason goes to logs only).
+Full matrix, error mapping and known limitations: **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
 
-## Observability
+## Resilience & security recap (weeks 2–4)
 
-- **Tracing**: OTel span `mcp.request` per request; W3C `traceparent` is injected
-  into every downstream MCP call. Set `OTEL_EXPORTER_OTLP_ENDPOINT` + install
-  `opentelemetry-exporter-otlp-proto-http` to export.
-- **Metrics** (`GET /metrics`, Prometheus text format):
-  - `mcp_gateway_requests_total{path,status_code}`
-  - `mcp_gateway_request_duration_seconds{path}` — p95/p99 via
-    `histogram_quantile(0.95, sum(rate(mcp_gateway_request_duration_seconds_bucket[5m])) by (le))`
-  - `mcp_gateway_circuit_breaker_state{server,state}`
-- **Logs**: structlog JSON on stdout (`trace_id`, `event`, `level`, `target_server`).
-
-## Health checks
-
-| Endpoint | Type | Condition |
-|---|---|---|
-| `/healthz` | Liveness | process is up → always 200 |
-| `/readyz` | Readiness | JWKS loaded (when auth on) **and** ≥1 MCP server answers `tools/list` (probe cached for `MCP_GW_READINESS_PROBE_TTL_S`) → else 503 with `reasons` |
-
-## Resilience recap (weeks 2–3)
-
-Per-server circuit breaker (5 failures / 30s recovery, local rejection),
-idempotent-only retry with full jitter (timeouts + 502/503/504), per-server
-bulkhead (32 in-flight), fan-out `tools/list` aggregation with graceful
-degradation and `<server>_<tool>` namespacing.
+Per-server circuit breaker (5 failures / 30s), idempotent-only retry with full
+jitter, per-server bulkhead, fan-out aggregation with graceful degradation,
+JWT/JWKS auth middleware, OTel traceparent propagation, Prometheus `/metrics`,
+liveness/readiness probes, Docker + helm chart.
 
 ## Run & verify locally
 
@@ -73,45 +58,35 @@ pip install -e ".[dev]"
 cp .env.example .env   # adjust MCP_GW_MCP_SERVERS / JWKS settings
 uvicorn main:app --port 8080
 
-# smoke checks
 curl -s localhost:8080/healthz                 # {"status":"ok"}
 curl -si localhost:8080/readyz | head -1       # 200 ready / 503 not_ready + reasons
 curl -s localhost:8080/metrics | grep mcp_gateway_requests_total
 
-# authenticated request (mint a dev token with your auth server, or disable auth)
 curl -s localhost:8080/mcp \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-## Docker
+## Tests & coverage
 
 ```bash
-docker build -t mcp-gateway:0.4.0 .
-docker run --rm -p 8080:8080 --env-file .env mcp-gateway:0.4.0
-curl -s localhost:8080/healthz
+pytest                                          # full suite (~95 tests)
+pytest tests/test_contract_mcp.py -v            # contract tests vs the mock mcp-server
+
+# 100% branch coverage for routing + protocol parsing modules:
+pytest --cov=api --cov=models \
+       --cov=services.downstream_client --cov=core.sse \
+       --cov-report=term-missing
 ```
 
-## Kubernetes (helm)
+## Docker & Kubernetes
 
 ```bash
-helm lint helm/mcp-gateway
+docker build -t mcp-gateway:0.5.0 .
+docker run --rm -p 8080:8080 --env-file .env mcp-gateway:0.5.0
+
 helm install mcp-gateway ./helm/mcp-gateway \
-  --set config.auth.jwksUrl=https://auth.internal/.well-known/jwks.json \
-  --set 'config.mcpServers[0].url=http://fs-mcp.mcp-system.svc.cluster.local:8080/mcp'
-
-kubectl -n mcp-system rollout status deploy/mcp-gateway
+  --set config.auth.jwksUrl=https://auth.internal/.well-known/jwks.json
 kubectl -n mcp-system port-forward svc/mcp-gateway 8080:8080
-curl -s localhost:8080/readyz    # expect {"status":"ready", ...}
-kubectl -n mcp-system get hpa    # HPA on CPU 70% / memory 80%
-```
-
-Chart highlights: multi-stage image running as uid 10001, `readOnlyRootFilesystem`,
-dropped capabilities, liveness `/healthz` + readiness `/readyz` probes,
-resources requests/limits, HPA (2–10 replicas) by CPU and memory.
-
-## Test
-
-```bash
-pytest        # ~70 tests: routing, registry, aggregation, resilience, auth, observability
+curl -s localhost:8080/readyz
 ```
