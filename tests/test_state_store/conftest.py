@@ -6,6 +6,12 @@ The same scenario set runs against both implementations via the parameterized
 by :class:`~core.state_store.redis.RedisStateStore`, injected by monkeypatching
 ``redis.asyncio.from_url``. TTL expiry in the fake is evaluated against
 ``time.time()`` so freezegun controls it identically to the memory store.
+
+Week 13: the double also understands ``SETEX``, ``HGET`` and
+``register_script`` — :class:`_FakeScript` implements the semantics of the two
+Lua scripts (sliding-window rate limit, compare-and-delete lock release)
+natively in Python. Real-Redis validation lives in ``test_redis.py``
+(testcontainers).
 """
 
 from __future__ import annotations
@@ -56,6 +62,38 @@ class _FakePipeline:
             else:  # expire
                 results.append(await self._server.expire(op[1], op[2]))
         return results
+
+
+class _FakeScript:
+    """Stand-in for ``redis.asyncio.client.Script``.
+
+    Dispatches on the script source: the rate limiter (contains ZADD) is
+    emulated with the fake's sorted sets; anything else is treated as the
+    compare-and-delete lock release.
+    """
+
+    def __init__(self, server: "FakeRedis", lua: str) -> None:
+        self._server = server
+        self._lua = lua
+
+    async def __call__(self, keys=None, args=None):
+        keys = list(keys or [])
+        args = list(args or [])
+        if "ZADD" in self._lua:  # rate_limit.lua → {count, allowed}
+            key = keys[0]
+            now, window, limit, member = float(args[0]), float(args[1]), int(args[2]), str(args[3])
+            await self._server.zremrangebyscore(key, "-inf", now - window)
+            await self._server.zadd(key, {member: now})
+            count = await self._server.zcard(key)
+            await self._server.expire(key, int(window) + 1)
+            return [count, 1 if count <= limit else 0]
+        # release_lock.lua → compare-and-delete on the owner token
+        key, token = keys[0], str(args[0])
+        current = await self._server.get(key)
+        if current == token:
+            await self._server.delete(key)
+            return 1
+        return 0
 
 
 class _FakePubSub:
@@ -109,6 +147,9 @@ class FakeRedis:
     def pubsub(self, ignore_subscribe_messages: bool = True) -> _FakePubSub:
         return _FakePubSub(self)
 
+    def register_script(self, lua: str) -> _FakeScript:
+        return _FakeScript(self, lua)
+
     # -- strings -------------------------------------------------------------
     def _live_value(self, key: str) -> str | None:
         entry = self.strings.get(key)
@@ -130,10 +171,17 @@ class FakeRedis:
         self.strings[key] = (value, expires_at)
         return True
 
+    async def setex(self, key: str, seconds: int, value: str) -> bool:
+        self.strings[key] = (value, time.time() + seconds)
+        return True
+
     # -- hashes ---------------------------------------------------------------
     async def hset(self, key: str, field: str, value: str) -> int:
         self.hashes.setdefault(key, {})[field] = value
         return 1
+
+    async def hget(self, key: str, field: str) -> str | None:
+        return self.hashes.get(key, {}).get(field)
 
     async def hgetall(self, key: str) -> dict[str, str]:
         return dict(self.hashes.get(key, {}))

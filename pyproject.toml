@@ -22,8 +22,9 @@ dependencies = [
     "prometheus-client>=0.20",
     # week 11: tool registry cache (TTL-кэш агрегации tools/list)
     "cachetools>=5.3",
-    # week 12: shared state store (multi-pod mode)
-    "redis>=5.0",
+    # week 12/13: shared state store (multi-pod mode); hiredis = C-парсер для
+    # pubsub/pipeline throughput
+    "redis[hiredis]>=5.0",
 ]
 
 [project.optional-dependencies]
@@ -37,6 +38,8 @@ dev = [
     "mypy>=1.10",
     # week 12: deterministic TTL tests for the state store contract suite
     "freezegun>=1.5",
+    # week 13: real Redis in integration tests (no mocks)
+    "testcontainers[redis]>=4.7",
 ]
 
 [tool.hatch.build.targets.wheel]
