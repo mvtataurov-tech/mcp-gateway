@@ -16,6 +16,9 @@ implementations ship with the gateway:
     infrastructure (pub/sub degrades to a local queue for interface parity);
   * :class:`~core.state_store.redis.RedisStateStore` — multi-pod shared state.
 
+Week 14 additions: :meth:`renew_lock` (leader-election heartbeat) and
+:meth:`events_channel` (the canonical cross-pod notification channel).
+
 Type aliases:
   * ``Service``  — a registry entry (:class:`services.registry.ServerRecord`);
   * ``ToolList`` — the wire-format ``tools/list`` payload for one server.
@@ -74,11 +77,23 @@ class StateStore(Protocol):
         """Non-blocking mutual exclusion across pods; True when acquired."""
         ...
 
+    async def renew_lock(self, name: str, ttl: int) -> bool:
+        """Extend a held lock (leader heartbeat); False when ownership is lost.
+
+        Ownership is verified against the token stored at acquire time, so a
+        lock that expired and was re-acquired by another pod does not renew.
+        """
+        ...
+
     async def release_lock(self, name: str) -> None:
         """Release a held lock; releasing an unheld/unknown lock is a no-op."""
         ...
 
     # --------------------------------------------------------------- pub/sub --
+    def events_channel(self) -> str:
+        """Canonical cross-pod notification channel (registry/cache/leader)."""
+        ...
+
     async def publish(self, channel: str, message: str) -> None:
         """Broadcast a message to all subscribers of the channel."""
         ...

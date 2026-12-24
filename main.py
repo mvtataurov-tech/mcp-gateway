@@ -13,13 +13,18 @@ Week 11: ``tools/list`` is served from an in-process :class:`ToolRegistryCache`
 (TTL snapshot + background refresh) instead of a per-request fan-out; manual
 invalidation via ``POST /admin/invalidate-cache`` (optional ``X-Admin-Token``).
 
-Week 12: shared gateway state (registry, tool cache, rate limits, locks,
-pub/sub) moves behind the :class:`StateStore` abstraction — in-process for
-single-pod deployments, Redis-backed when running multiple pods.
+Week 12/13: shared gateway state behind the :class:`StateStore` abstraction —
+in-process for single-pod, Redis-backed for multi-pod with graceful degradation.
 
-Week 13: the Redis store degrades gracefully on outage (mirror fallback,
-fail-open rate limit, fail-closed locks); ``/readyz`` additionally gates on
-``RedisStateStore.is_healthy()`` when ``state_store_mode='redis'``.
+Week 14: distributed runtime — :class:`LeaderElector` (lease-based election on
+the store lock), :class:`LocalCacheRefresher` (per-pod caches kept fresh by
+pub/sub) and leader-only background jobs. Task split:
+  * **leader only** — tools/list fan-out, JWKS refresh, stale-registry cleanup;
+  * **every pod**   — HTTP request handling, pub/sub subscriptions + local
+    cache refresh, health checks and metrics.
+SIGTERM path: uvicorn drains in-flight requests (graceful timeout) while the
+lifespan shutdown releases leadership immediately (:meth:`LeaderElector.stop`),
+so a standby campaigns within one heartbeat instead of waiting for the TTL.
 """
 
 from __future__ import annotations
@@ -37,7 +42,15 @@ from fastapi.responses import JSONResponse
 
 from api.mcp_router import TRACE_HEADER, router as mcp_router
 from core.auth import JwksCache, JWTAuthenticator, install_auth_middleware
+from core.background_tasks import (
+    BackgroundTaskRunner,
+    JwksRefreshJob,
+    RegistryCleanupJob,
+    ToolsRefreshJob,
+)
+from core.cache_refresher import LocalCacheRefresher
 from core.config import Settings, get_settings
+from core.leader import LeaderElector
 from core.logging import configure_logging, trace_id_ctx_var
 from core.observability import (
     REQUEST_COUNT,
@@ -89,6 +102,37 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.aggregator = ToolsAggregator(app.state.registry, client)
     register_circuit_breaker_source(client.breaker_states)
 
+    # --- week 14: leader election + local cache refresher ------------------------
+    if getattr(app.state, "elector", None) is None:
+        app.state.elector = LeaderElector(state_store, pod_id=settings.pod_id or None)
+    elector: LeaderElector = app.state.elector
+    elector.start()
+
+    if getattr(app.state, "cache_refresher", None) is None:
+        app.state.cache_refresher = LocalCacheRefresher(state_store)
+    refresher: LocalCacheRefresher = app.state.cache_refresher
+    await refresher.start()
+
+    # --- week 14: leader-only background jobs ------------------------------------
+    if getattr(app.state, "task_runner", None) is None and settings.background_jobs_enabled:
+        app.state.task_runner = BackgroundTaskRunner(
+            elector,
+            [
+                ToolsRefreshJob(
+                    state_store,
+                    app.state.registry,
+                    app.state.aggregator,
+                    interval_s=settings.tool_cache_refresh_interval_s,
+                    ttl=settings.tool_cache_ttl,
+                ),
+                JwksRefreshJob(state_store, app.state.jwks_cache),
+                RegistryCleanupJob(state_store),
+            ],
+        )
+    runner: BackgroundTaskRunner | None = app.state.task_runner
+    if runner is not None:
+        runner.start()
+
     # --- week 11: tool registry cache ------------------------------------------
     # An injected cache (tests / alternative deployments) is owned by the caller;
     # otherwise the lifespan owns it when the feature flag is on.
@@ -122,10 +166,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         token_exchange_enabled=app.state.token_exchange.configured,
         tool_cache_enabled=cache is not None,
         state_store_mode=settings.state_store_mode,
+        pod_id=elector.pod_id,
+        background_jobs_enabled=runner is not None,
     )
     try:
         yield
     finally:
+        # Shutdown order: stop producing (jobs) → hand off leadership → release
+        # caches/connections. Uvicorn already drained in-flight HTTP requests.
+        if runner is not None:
+            await runner.aclose()
+        await elector.stop()  # SIGTERM path: immediate leadership handoff
         if cache_owned and cache is not None:
             await cache.aclose()
         await state_store.close()  # graceful shutdown: pump tasks + connections
@@ -170,11 +221,15 @@ def create_app(
     token_exchanger: TokenExchangeService | None = None,
     tool_cache: ToolRegistryCache | None = None,
     state_store: StateStore | None = None,
+    elector: LeaderElector | None = None,
+    cache_refresher: LocalCacheRefresher | None = None,
+    task_runner: BackgroundTaskRunner | None = None,
 ) -> FastAPI:
     """App factory. ``jwks_fetcher`` / ``header_provider`` / ``span_processor`` /
-    ``token_exchanger`` / ``tool_cache`` / ``state_store`` are injection points
-    used by tests and alternative deployments (an injected cache/store is not
-    created by the lifespan; it is still closed on shutdown)."""
+    ``token_exchanger`` / ``tool_cache`` / ``state_store`` / ``elector`` /
+    ``cache_refresher`` / ``task_runner`` are injection points used by tests and
+    alternative deployments (injected components are not created by the lifespan;
+    they are still started/closed on shutdown)."""
     settings = settings or get_settings()
     configure_logging(level=settings.log_level)
     setup_telemetry(settings.app_name, service_version="0.7.0", span_processor=span_processor)
@@ -194,6 +249,10 @@ def create_app(
     app.state.tool_cache = tool_cache
     # Shared state store (week 12); None → lifespan создаёт по state_store_mode.
     app.state.state_store = state_store
+    # Distributed runtime (week 14); None → lifespan создаёт и запускает.
+    app.state.elector = elector
+    app.state.cache_refresher = cache_refresher
+    app.state.task_runner = task_runner
 
     # --- middleware registration order (outermost registered last) -------------
 

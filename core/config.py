@@ -156,6 +156,16 @@ class Settings(BaseSettings):
         description="TTL (seconds) of per-server tool lists stored in the state store",
     )
 
+    # --- distributed runtime (week 14: leader election + background jobs) ----------
+    pod_id: str = Field(
+        default="",
+        description="Pod identity for leader election and metrics; empty → hostname+uuid",
+    )
+    background_jobs_enabled: bool = Field(
+        default=True,
+        description="Run the leader-only background jobs (tools refresh, JWKS refresh, registry cleanup)",
+    )
+
     # --- initial MCP servers registry ------------------------------------------
     mcp_servers: list[MCPServerConfig] = Field(
         default_factory=list,
