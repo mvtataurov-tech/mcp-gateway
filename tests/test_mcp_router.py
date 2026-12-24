@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from main import create_app
 from services.aggregator import ToolsAggregator
 from services.downstream_client import DownstreamClient
-from tests.conftest import DB_SERVER, make_settings
+from tests.conftest import DB_SERVER, FS_SERVER, GIT_SERVER, make_settings
 
 
 def build_test_client(handler, **settings_overrides) -> tuple[TestClient, DownstreamClient]:
@@ -167,9 +167,10 @@ class TestAggregatedToolsList:
         )
 
     def test_tools_list_fans_out_and_degrades_gracefully(self):
-        tc, _ = build_test_client(self._handler, mcp_servers=[__import__("tests.conftest", fromlist=["FS_SERVER"]).FS_SERVER,
-                                                          __import__("tests.conftest", fromlist=["GIT_SERVER"]).GIT_SERVER,
-                                                          DB_SERVER])
+        tc, _ = build_test_client(
+            self._handler,
+            mcp_servers=[FS_SERVER, GIT_SERVER, DB_SERVER],
+        )
         resp = tc.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 
         assert resp.status_code == 200
