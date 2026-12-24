@@ -20,6 +20,8 @@ dependencies = [
     "opentelemetry-api>=1.25",
     "opentelemetry-sdk>=1.25",
     "prometheus-client>=0.20",
+    # week 11: tool registry cache (TTL-кэш агрегации tools/list)
+    "cachetools>=5.3",
 ]
 
 [project.optional-dependencies]
@@ -62,8 +64,8 @@ exclude_lines = [
 ]
 
 # --- mypy (week 7 CI gate) ------------------------------------------------------
-# Pragmatic profile for the shipped packages (core/api/models/services);
-# tests are exercised by pytest, not type-checked.
+# Pragmatic profile for the shipped packages (core/api/models/services); tests
+# are exercised by pytest, not type-checked.
 [tool.mypy]
 python_version = "3.11"
 ignore_missing_imports = true
