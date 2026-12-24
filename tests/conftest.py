@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+
 import httpx
+import pytest
 
 from core.config import MCPServerConfig, Settings
 from services.downstream_client import DownstreamClient
@@ -49,3 +52,27 @@ def make_client(handler, settings: Settings | None = None, **client_kwargs) -> D
         transport=httpx.MockTransport(handler),
         **client_kwargs,
     )
+
+
+# --- E2E gating ------------------------------------------------------------------
+# Тесты с маркером ``e2e`` (tests/e2e/) требуют Docker/testcontainers и в обычном
+# прогоне pytest пропускаются. Включается флагом --run-e2e или MCP_GW_RUN_E2E=1
+# (см. `make test-e2e` и .github/workflows/ci.yml).
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--run-e2e",
+        action="store_true",
+        default=False,
+        help="Run multi-pod E2E scenario (testcontainers; requires Docker)",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if config.getoption("--run-e2e") or os.environ.get("MCP_GW_RUN_E2E") == "1":
+        return
+    skip_e2e = pytest.mark.skip(reason="E2E: запустите `make test-e2e` (или --run-e2e)")
+    for item in items:
+        if "e2e" in item.keywords:
+            item.add_marker(skip_e2e)
