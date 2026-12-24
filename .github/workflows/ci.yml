@@ -1,0 +1,73 @@
+# --------------------------------------------------------------------------- #
+# mcp-gateway CI (week 7)
+#
+#   lint job : ruff check + mypy type-check over the shipped packages
+#   test job : pytest with a HARD coverage gate — --cov-fail-under=100
+#
+# Coverage scope comes from [tool.coverage.run].source in pyproject.toml:
+# core / api / models / services (main.py is exercised through app-level tests).
+# --------------------------------------------------------------------------- #
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint & type-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" mypy
+
+      - name: Ruff (lint)
+        run: ruff check .
+
+      - name: Mypy (type-check)
+        run: mypy core api models services
+
+  test:
+    name: Tests + coverage gate (100%)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Pytest (coverage gate: fail under 100%)
+        run: >-
+          pytest
+          --cov
+          --cov-report=term-missing
+          --cov-report=xml
+          --cov-fail-under=100
+
+      - name: Upload coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml

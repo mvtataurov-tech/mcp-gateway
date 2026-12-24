@@ -16,6 +16,9 @@ def make_settings(**overrides) -> Settings:
     defaults: dict = {
         "mcp_servers": [FS_SERVER, GIT_SERVER],
         "log_level": "WARNING",
+        # week 7: gateway-level tests from weeks 1-3 post without a bearer token;
+        # auth-specific suites (test_auth / test_token_exchange) opt in explicitly.
+        "auth_enabled": False,
     }
     return Settings(**{**defaults, **overrides})
 

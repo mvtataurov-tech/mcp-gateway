@@ -12,7 +12,9 @@ Reliability model:
     single-shot to avoid duplicated side effects);
   * every transport failure is translated into a typed gateway error whose
     ``message`` is sanitized for clients while ``url``/``target_server`` go
-    to logs only;
+    to logs only — including **mid-body disconnects** (week 7): a reset or
+    timeout while buffering an already-committed JSON response is translated
+    in ``_post`` instead of escaping as a raw HTTP 500;
   * optional ``header_provider`` injects per-request headers (W3C traceparent)
     into every downstream call;
   * week 6: optional per-call ``extra_headers`` override static/server headers
@@ -316,7 +318,23 @@ class DownstreamClient:
                     status_code=response.status_code,
                 )
 
-            await response.aread()
+            # week 7 (chaos-lite): the connection may die *while buffering* an
+            # already-committed JSON body — translate before it escapes as a 500.
+            try:
+                await response.aread()
+            except httpx.TimeoutException as exc:
+                raise UpstreamTimeoutError(
+                    "Upstream MCP server timed out",
+                    target_server=server.name,
+                    url=url,
+                ) from exc
+            except httpx.ReadError as exc:
+                raise UpstreamNetworkError(
+                    "Upstream MCP server unreachable",
+                    target_server=server.name,
+                    url=url,
+                ) from exc
+
             try:
                 return response.json()
             except ValueError as exc:
