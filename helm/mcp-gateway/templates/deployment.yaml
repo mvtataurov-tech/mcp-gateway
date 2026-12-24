@@ -1,0 +1,91 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Chart.Name }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/component: gateway
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Chart.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ .Chart.Name }}
+        app.kubernetes.io/component: gateway
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.podSecurityContext.runAsUser }}
+        runAsGroup: {{ .Values.podSecurityContext.runAsGroup }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mcp-gateway
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: MCP_GW_LOG_LEVEL
+              value: {{ .Values.config.logLevel | quote }}
+            - name: MCP_GW_DOWNSTREAM_CONNECT_TIMEOUT_S
+              value: {{ .Values.config.downstreamConnectTimeoutS | quote }}
+            - name: MCP_GW_DOWNSTREAM_READ_TIMEOUT_S
+              value: {{ .Values.config.downstreamReadTimeoutS | quote }}
+            - name: MCP_GW_DOWNSTREAM_MAX_CONCURRENCY_PER_SERVER
+              value: {{ .Values.config.downstreamMaxConcurrencyPerServer | quote }}
+            - name: MCP_GW_RETRY_MAX_ATTEMPTS
+              value: {{ .Values.config.retryMaxAttempts | quote }}
+            - name: MCP_GW_CIRCUIT_FAILURE_THRESHOLD
+              value: {{ .Values.config.circuitFailureThreshold | quote }}
+            - name: MCP_GW_CIRCUIT_RECOVERY_TIMEOUT_S
+              value: {{ .Values.config.circuitRecoveryTimeoutS | quote }}
+            - name: MCP_GW_MAX_PAYLOAD_BYTES
+              value: {{ .Values.config.maxPayloadBytes | quote }}
+            - name: MCP_GW_AUTH_ENABLED
+              value: {{ .Values.config.auth.enabled | quote }}
+            - name: MCP_GW_JWT_ISSUER
+              value: {{ .Values.config.auth.issuer | quote }}
+            - name: MCP_GW_JWT_AUDIENCE
+              value: {{ .Values.config.auth.audience | quote }}
+            - name: MCP_GW_JWKS_URL
+              value: {{ .Values.config.auth.jwksUrl | quote }}
+            - name: MCP_GW_JWKS_CACHE_TTL_S
+              value: {{ .Values.config.auth.cacheTtlS | quote }}
+            - name: MCP_GW_MCP_SERVERS
+              value: {{ .Values.config.mcpServers | toJson | quote }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.liveness.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readiness.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

@@ -1,0 +1,70 @@
+# Default values for mcp-gateway.
+replicaCount: 2
+
+image:
+  repository: ghcr.io/mvtataurov-tech/mcp-gateway
+  tag: "" # defaults to Chart.appVersion
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# --- resources (requests/limits) ---------------------------------------------
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+# --- probes -------------------------------------------------------------------
+probes:
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 2
+    periodSeconds: 5
+    timeoutSeconds: 3
+    successThreshold: 1
+    failureThreshold: 3
+
+# --- HPA (CPU + memory) --------------------------------------------------------
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+podSecurityContext:
+  runAsUser: 10001
+  runAsGroup: 10001
+
+# --- gateway configuration (rendered into MCP_GW_* env vars) -------------------
+config:
+  logLevel: INFO
+  downstreamConnectTimeoutS: "2.0"
+  downstreamReadTimeoutS: "10.0"
+  downstreamMaxConcurrencyPerServer: 32
+  retryMaxAttempts: 3
+  circuitFailureThreshold: 5
+  circuitRecoveryTimeoutS: "30.0"
+  maxPayloadBytes: 1048576 # 1 MiB
+  auth:
+    enabled: true
+    issuer: https://auth.example.com
+    audience: mcp-gateway
+    jwksUrl: https://auth.example.com/.well-known/jwks.json
+    cacheTtlS: "300"
+  mcpServers:
+    - name: fs
+      url: http://fs-mcp.mcp-system.svc.cluster.local:8080/mcp
+    - name: git
+      url: http://git-mcp.mcp-system.svc.cluster.local:8080/mcp

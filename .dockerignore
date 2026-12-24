@@ -1,0 +1,17 @@
+.git
+.github
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+tests/
+helm/
+.env
+.env.*
+!.env.example
+Dockerfile
+.dockerignore
