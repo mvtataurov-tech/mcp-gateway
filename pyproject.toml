@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-gateway"
-version = "0.8.0"
+version = "0.9.0"
 description = "Reliable Streamable-HTTP gateway in front of downstream MCP servers (FastAPI + asyncio + httpx)"
 requires-python = ">=3.11"
 dependencies = [

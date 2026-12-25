@@ -57,6 +57,7 @@ networkPolicy:
   # Egress к MCP-серверам: namespace'ы, где они запущены.
   egressMcpServerNamespaces:
     - mcp-system
+    - mcp-server
   mcpServerPort: 8080
   # Egress к IdP (JWKS + token endpoint): CIDR-и infra-подсетей.
   # Обязательно при включённой авторизации или обмене токенов.
@@ -153,6 +154,8 @@ config:
   logLevel: INFO
   downstreamConnectTimeoutS: "2.0"
   downstreamReadTimeoutS: "10.0"
+  # Таймаут tools/call; держите выше таймаута самого MCP-сервера (mcp-server — 30 c).
+  downstreamToolTimeoutS: "35.0"
   downstreamMaxConcurrencyPerServer: 32
   retryMaxAttempts: 3
   circuitFailureThreshold: 5
@@ -183,6 +186,8 @@ config:
   # Реестр downstream MCP-серверов (→ MCP_GW_MCP_SERVERS).
   # Per-server политика обмена зеркалит services.yaml mcp-server:
   #   audience — '' отключает обмен для сервера; scopes_read/write — по типу операции.
+  #   audience не должен совпадать с auth.audience (шлюз не стартует).
+  #   trustReadOnlyHints: true — инструментам с readOnlyHint хватает scopesRead.
   mcpServers:
     - name: fs
       url: http://fs-mcp.mcp-system.svc.cluster.local:8080/mcp

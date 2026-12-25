@@ -11,6 +11,22 @@
 - (заготовки следующих итераций: JSON-RPC batch, resources/prompts проксирование,
   private_key_jwt / mTLS client auth для token exchange)
 
+## [0.9.0] - 2026-12-25
+
+Совместимость с mcp-server.
+
+### Изменено (проверьте перед обновлением)
+
+- При включённом auth шлюз не стартует, если `audience` сервера совпадает с `MCP_GW_JWT_AUDIENCE`.
+- `tools/call` ждёт ответа `MCP_GW_DOWNSTREAM_TOOL_TIMEOUT_S` (35 c вместо 10 c).
+- Таймаут ответа на `tools/call` открывает circuit breaker инструмента, а не всего сервера.
+- Инструменты с тегом `gateway-internal` не попадают в `tools/list`.
+- Чарт 0.7.0: egress разрешён и в namespace `mcp-server`.
+
+### Добавлено
+
+- Настройка сервера `trust_read_only_hints`: для инструментов с `readOnlyHint` хватает `scopes_read`.
+
 ## [0.8.0] - 2026-12-25
 
 Исправления по результатам аудита. Есть изменения, ломающие совместимость.

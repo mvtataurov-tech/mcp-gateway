@@ -58,6 +58,8 @@ spec:
               value: {{ .Values.config.downstreamConnectTimeoutS | quote }}
             - name: MCP_GW_DOWNSTREAM_READ_TIMEOUT_S
               value: {{ .Values.config.downstreamReadTimeoutS | quote }}
+            - name: MCP_GW_DOWNSTREAM_TOOL_TIMEOUT_S
+              value: {{ .Values.config.downstreamToolTimeoutS | quote }}
             - name: MCP_GW_DOWNSTREAM_MAX_CONCURRENCY_PER_SERVER
               value: {{ .Values.config.downstreamMaxConcurrencyPerServer | int64 | quote }}
             - name: MCP_GW_RETRY_MAX_ATTEMPTS

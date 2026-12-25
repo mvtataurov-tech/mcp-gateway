@@ -19,6 +19,7 @@
 |------------|---------|----------|
 | `MCP_GW_DOWNSTREAM_CONNECT_TIMEOUT_S` | `2.0` | Hard timeout соединения с MCP-сервером. |
 | `MCP_GW_DOWNSTREAM_READ_TIMEOUT_S` | `10.0` | Hard timeout чтения ответа. |
+| `MCP_GW_DOWNSTREAM_TOOL_TIMEOUT_S` | `35.0` | Таймаут чтения для `tools/call`; должен быть выше таймаута самого MCP-сервера. Общий срок вызова инструмента — не меньше этого значения плюс таймаут соединения. |
 | `MCP_GW_DOWNSTREAM_POOL_MAX_CONNECTIONS` | `100` | Максимум соединений в общем пуле. |
 | `MCP_GW_DOWNSTREAM_POOL_MAX_KEEPALIVE` | `20` | Соединений в keep-alive. |
 
@@ -113,6 +114,7 @@
 | `headers` | map | Статические заголовки, форвардимые апстриму. |
 | `enabled` | bool | Флаг включения (default `true`). |
 | `audience` | str | Audience обменного токена; **пусто — exchange для сервера отключён**. |
+| `trust_read_only_hints` | bool | `true` — инструментам с аннотацией `readOnlyHint` хватает `scopes_read`. По умолчанию `false`: любой `tools/call` требует `scopes_write`. Включайте только для серверов, которым доверяете. |
 | `scopes_read` / `scopes_write` | list | Scopes обмена: GET/HEAD-эквивалент → read, остальное → write. Зеркалят `services.yaml` mcp-server. |
 
 ## services.yaml
@@ -144,3 +146,15 @@ kubectl create secret generic mcp-gateway-secrets \
   --from-literal=te-client-secret="$SECRET"
 helm install ... --set secret.create=false --set secret.existingSecret=mcp-gateway-secrets
 ```
+
+## Работа с mcp-server
+
+- **Audience.** `audience` сервера обязан отличаться от `MCP_GW_JWT_AUDIENCE`, иначе токен агента
+  подходит и самому серверу в обход шлюза; при включённом auth шлюз с таким значением не стартует.
+- **Чтение.** Включите `trust_read_only_hints`, чтобы GET-инструментам хватало `scopes_read`.
+  `invoke_operation` всегда требует `scopes_write`: метод операции шлюзу неизвестен.
+- **Служебные инструменты** с тегом `gateway-internal` в `tools/list` не попадают.
+- **Долгие вызовы.** Таймаут чтения `tools/call` открывает защиту только для этого инструмента
+  (для `invoke_operation` — для операции). Ошибки соединения и `5xx` учитываются для сервера.
+  Таймаут не отменяет операцию на стороне сервера: перед повтором проверьте результат.
+- **Загрузка файлов.** `/upload` сервера шлюз не проксирует.

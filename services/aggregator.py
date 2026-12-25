@@ -42,6 +42,25 @@ logger = structlog.get_logger("mcp_gateway.aggregator")
 
 Route = tuple[str, str]  # (server_name, original_tool_name)
 SERVICE_PRINCIPAL = "gateway-service"
+# mcp-server marks tools meant for the gateway, not for the agent, with this tag
+INTERNAL_TAG = "gateway-internal"
+
+
+def _is_internal(tool: dict[str, Any]) -> bool:
+    meta = tool.get("_meta")
+    if not isinstance(meta, dict):
+        return False
+    for key in ("fastmcp", "_fastmcp"):
+        section = meta.get(key)
+        tags = section.get("tags") if isinstance(section, dict) else None
+        if isinstance(tags, list) and INTERNAL_TAG in tags:
+            return True
+    return False
+
+
+def _is_read_only(tool: dict[str, Any]) -> bool:
+    annotations = tool.get("annotations")
+    return isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
 
 
 class AggregatedTools(BaseModel):
@@ -72,6 +91,7 @@ class ToolsAggregator:
         self._stale_max_age_s = stale_max_age_s
         self._time_func = time_func
         self._routes: dict[str, Route] = {}
+        self._read_only: frozenset[Route] = frozenset()
         self._last_tools: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     @property
@@ -90,6 +110,10 @@ class ToolsAggregator:
             return None
         token = await service.service_token(server.audience, list(server.scopes_read))
         return {"authorization": f"Bearer {token}"}
+
+    def is_read_only(self, server_name: str, tool_name: str) -> bool:
+        """True when the server annotated this tool ``readOnlyHint=true``."""
+        return (server_name, tool_name) in self._read_only
 
     # ------------------------------------------------------------------ public --
     async def aggregate(self) -> AggregatedTools:
@@ -145,6 +169,12 @@ class ToolsAggregator:
         tools_out, routes = self._build_namespaced_tools(pairs)
         # atomic swap of the route map (single rebind)
         self._routes = routes
+        self._read_only = frozenset(
+            (server.name, str(tool["name"]))
+            for server, tools in pairs
+            for tool in tools
+            if _is_read_only(tool)
+        )
 
         return AggregatedTools(
             tools=tools_out,
@@ -182,7 +212,12 @@ class ToolsAggregator:
                 url=str(server.url),
             )
         return [
-            t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]
+            t
+            for t in tools
+            if isinstance(t, dict)
+            and isinstance(t.get("name"), str)
+            and t["name"]
+            and not _is_internal(t)
         ]
 
     def _build_namespaced_tools(

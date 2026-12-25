@@ -134,10 +134,19 @@ def _claims(request: Request) -> dict[str, Any]:
     return getattr(request.state, "claims", None) or {}
 
 
-def _required_scopes(server: ServerRecord, rpc_method: str) -> list[str]:
-    return scopes_for_method(
-        effective_http_method(rpc_method), server.scopes_read, server.scopes_write
-    )
+def _required_scopes(server: ServerRecord, rpc_method: str, *, read_only: bool) -> list[str]:
+    method = "GET" if read_only else effective_http_method(rpc_method)
+    return scopes_for_method(method, server.scopes_read, server.scopes_write)
+
+
+def _is_read_only_call(
+    request: Request, server: ServerRecord, method: str, params: dict[str, Any] | None
+) -> bool:
+    """``tools/call`` of a tool a trusted server annotated as read-only."""
+    if method != "tools/call" or not server.trust_read_only_hints or params is None:
+        return False
+    aggregator: ToolsAggregator = request.app.state.aggregator
+    return aggregator.is_read_only(server.name, str(params.get("name")))
 
 
 async def _rate_limited(request: Request, target: str) -> JSONResponse | None:
@@ -255,8 +264,11 @@ async def _route_tool_call(
     # Names are only ever rewritten when there are several servers.
     several = len(registry.enabled_servers()) > 1
     explicit = _explicit_server_name(request, rpc_request)
-    # Before the first listing, load the map if the name may be a gateway alias.
-    if several and not aggregator.routes and (explicit is None or name.startswith(f"{explicit}_")):
+    # Before the first listing, load the map if the name may be a gateway alias
+    # or if a read-only hint may lower the required scopes.
+    alias = several and (explicit is None or name.startswith(f"{explicit}_"))
+    hints = any(server.trust_read_only_hints for server in registry.enabled_servers())
+    if not aggregator.routes and (alias or hints):
         cache = getattr(request.app.state, "tool_cache", None)
         if cache is not None:
             await cache.get()
@@ -303,7 +315,11 @@ async def _forward(
             request_id, ErrorCode.INVALID_REQUEST, "Subject token required for token exchange"
         )
 
-    scopes = _required_scopes(server, rpc_request.method)
+    call_params = params_override
+    if call_params is None and isinstance(rpc_request.params, dict):
+        call_params = rpc_request.params
+    read_only = _is_read_only_call(request, server, rpc_request.method, call_params)
+    scopes = _required_scopes(server, rpc_request.method, read_only=read_only)
     if settings.auth_enabled or needs_exchange:
         # pre-check: reject an under-scoped agent before any IdP round-trip
         missing = missing_required_scopes(_claims(request), scopes)

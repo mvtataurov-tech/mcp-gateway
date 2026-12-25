@@ -5,6 +5,9 @@ Reliability model:
     (connect: 2s, read/write/pool: 10s by default);
   * **per-server circuit breaker**: after N consecutive failures the server is
     marked OPEN and requests are rejected *before touching the network*;
+  * ``tools/call`` gets its own, longer read timeout, and a slow tool opens a
+    breaker for that tool only (connect failures and 5xx still count against
+    the server);
   * **per-server bulkhead**: bounded concurrency per MCP server so a storm
     against one slow server cannot exhaust shared pool resources;
   * **retry with exponential backoff + full jitter**, opt-in via
@@ -67,6 +70,7 @@ BREAKER_FAILURE_4XX = frozenset({408})
 # Stateful servers answer these when a session is missing or unknown.
 SESSION_STATUS_CODES = frozenset({400, 404})
 _MAX_MANAGED_SESSIONS = 10_000
+_MAX_TOOL_BREAKERS = 1_000
 
 HeaderProvider = Callable[[], dict[str, str]]
 
@@ -125,6 +129,23 @@ def _is_retryable(exc: UpstreamError) -> bool:
     )
 
 
+def _is_slow_response(exc: UpstreamTimeoutError) -> bool:
+    """The server accepted the request and is still busy (not a connect/pool timeout)."""
+    return not isinstance(exc.__cause__, (httpx.ConnectTimeout, httpx.PoolTimeout))
+
+
+def _tool_key(server_name: str, payload: dict[str, Any]) -> tuple[str, str] | None:
+    """Breaker key of a ``tools/call``; ``invoke_operation`` is split by operation."""
+    params = payload.get("params")
+    if payload.get("method") != "tools/call" or not isinstance(params, dict):
+        return None
+    name = str(params.get("name"))
+    arguments = params.get("arguments")
+    if name == "invoke_operation" and isinstance(arguments, dict):
+        name = f"{name}:{arguments.get('operation_id')}"
+    return server_name, name[:256]
+
+
 # --------------------------------------------------------------------------- #
 # Client
 # --------------------------------------------------------------------------- #
@@ -167,6 +188,9 @@ class DownstreamClient:
         )
         self._breakers: dict[str, CircuitBreaker] = {}
         self._bulkheads: dict[str, Bulkhead] = {}
+        self._tool_breakers: LRUCache[tuple[str, str], CircuitBreaker] = LRUCache(
+            maxsize=_MAX_TOOL_BREAKERS
+        )
         # sessions the gateway opened itself: (server, principal) -> session id
         self._sessions: LRUCache[tuple[str, str], str] = LRUCache(maxsize=_MAX_MANAGED_SESSIONS)
 
@@ -178,12 +202,24 @@ class DownstreamClient:
     def breaker(self, server_name: str) -> CircuitBreaker:
         """Lazily created per-server circuit breaker (also used by tests/ops)."""
         if server_name not in self._breakers:
-            self._breakers[server_name] = CircuitBreaker(
-                failure_threshold=self._settings.circuit_failure_threshold,
-                recovery_timeout_s=self._settings.circuit_recovery_timeout_s,
-                time_func=self._time_func,
-            )
+            self._breakers[server_name] = self._new_breaker()
         return self._breakers[server_name]
+
+    def _new_breaker(self) -> CircuitBreaker:
+        return CircuitBreaker(
+            failure_threshold=self._settings.circuit_failure_threshold,
+            recovery_timeout_s=self._settings.circuit_recovery_timeout_s,
+            time_func=self._time_func,
+        )
+
+    def _tool_breaker(self, server_name: str, payload: dict[str, Any]) -> CircuitBreaker | None:
+        key = _tool_key(server_name, payload)
+        if key is None:
+            return None
+        breaker: CircuitBreaker | None = self._tool_breakers.get(key)
+        if breaker is None:
+            breaker = self._tool_breakers[key] = self._new_breaker()
+        return breaker
 
     def bulkhead(self, server_name: str) -> Bulkhead:
         """Lazily created per-server bulkhead (bounded concurrency)."""
@@ -225,7 +261,14 @@ class DownstreamClient:
         :class:`UpstreamError` subclasses on failure.
         """
         url = str(server.url)
-        deadline = asyncio.get_running_loop().time() + self._settings.downstream_total_timeout_s
+        budget = self._settings.downstream_total_timeout_s
+        if payload.get("method") == "tools/call":
+            budget = max(
+                budget,
+                self._settings.downstream_tool_timeout_s
+                + self._settings.downstream_connect_timeout_s,
+            )
+        deadline = asyncio.get_running_loop().time() + budget
         # the gateway runs the handshake itself when the caller brought no session;
         # it is cached only for an identifiable caller, never shared by anonymous ones
         managed = session is None and payload.get("method") != "initialize"
@@ -285,7 +328,7 @@ class DownstreamClient:
             "params": {
                 "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[-1],
                 "capabilities": {},
-                "clientInfo": {"name": "mcp-gateway", "version": "0.8.0"},
+                "clientInfo": {"name": "mcp-gateway", "version": "0.9.0"},
             },
         }
         try:
@@ -328,6 +371,8 @@ class DownstreamClient:
         attempts = self._retry_policy.max_attempts if allow_retry else 1
         loop = asyncio.get_running_loop()
 
+        tool = self._tool_breaker(server.name, payload)
+
         for attempt in range(1, attempts + 1):
             # --- local rejections: no network I/O ------------------------------
             if not breaker.allow_request():
@@ -338,7 +383,17 @@ class DownstreamClient:
                     url=url,
                 )
             probing = breaker.state is CircuitState.HALF_OPEN
-            judged = False
+            if tool is not None and not tool.allow_request():
+                if probing:
+                    breaker.release_probe()
+                log.warning("client.tool_circuit_open", state=tool.state.value)
+                raise CircuitOpenError(
+                    "Upstream MCP tool temporarily unavailable",
+                    target_server=server.name,
+                    url=url,
+                )
+            tool_probing = tool is not None and tool.state is CircuitState.HALF_OPEN
+            judged = tool_judged = False
             retry_error: UpstreamError
             try:
                 if bulkhead.is_full():
@@ -355,8 +410,12 @@ class DownstreamClient:
                                 server, payload, extra_headers, session, on_session
                             )
                     except TimeoutError as exc:
-                        breaker.record_failure()
-                        judged = True
+                        if tool is None:
+                            breaker.record_failure()
+                            judged = True
+                        else:
+                            tool.record_failure()
+                            tool_judged = True
                         raise UpstreamTimeoutError(
                             "Upstream MCP server timed out", target_server=server.name, url=url
                         ) from exc
@@ -366,17 +425,30 @@ class DownstreamClient:
                         log.error("upstream.network_error", url=url)
                         raise
                     except (UpstreamTimeoutError, UpstreamBadResponseError) as exc:
-                        judged = self._judge(breaker, exc)
+                        if (
+                            tool is not None
+                            and isinstance(exc, UpstreamTimeoutError)
+                            and _is_slow_response(exc)
+                        ):
+                            tool.record_failure()
+                            tool_judged = True
+                        else:
+                            judged = self._judge(breaker, exc)
                         if not (allow_retry and attempt < attempts and _is_retryable(exc)):
                             raise
                         retry_error = exc
                     else:
                         breaker.record_success()
                         judged = True
+                        if tool is not None:
+                            tool.record_success()
+                            tool_judged = True
                         return data
             finally:
                 if probing and not judged:
                     breaker.release_probe()
+                if tool is not None and tool_probing and not tool_judged:
+                    tool.release_probe()
 
             # backoff happens outside the bulkhead: a sleeping retry holds no slot
             delay = self._retry_policy.delay_for(attempt)
@@ -446,6 +518,7 @@ class DownstreamClient:
             url,
             json=payload,
             headers=self._outbound_headers(server, extra_headers, session),
+            timeout=self._request_timeout(payload),
         )
         try:
             response = await self._client.send(request, stream=True)
@@ -474,6 +547,14 @@ class DownstreamClient:
                 target_server=server.name,
                 url=url,
             ) from exc
+
+    def _request_timeout(self, payload: dict[str, Any]) -> httpx.Timeout:
+        if payload.get("method") != "tools/call":
+            return self._client.timeout
+        return httpx.Timeout(
+            self._settings.downstream_tool_timeout_s,
+            connect=self._settings.downstream_connect_timeout_s,
+        )
 
     def _bad_response(
         self, message: str, server: MCPServerConfig, response: httpx.Response

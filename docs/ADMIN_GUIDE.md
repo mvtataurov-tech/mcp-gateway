@@ -64,7 +64,7 @@ kubectl -n mcp-system create secret generic mcp-gateway-secrets \
 ```bash
 helm install mcp-gateway ./helm/mcp-gateway \
   --namespace mcp-system \
-  --set image.tag=0.8.0 \
+  --set image.tag=0.9.0 \
   --set 'networkPolicy.egressIdpCidrs={10.20.0.0/16}' \
   --set config.auth.issuer=https://auth.example.com \
   --set config.auth.jwksUrl=https://auth.example.com/.well-known/jwks.json \
@@ -123,7 +123,7 @@ replicaCount: 3
 
 image:
   repository: ghcr.io/mvtataurov-tech/mcp-gateway
-  tag: "0.8.0"                # пусто → Chart.appVersion
+  tag: "0.9.0"                # пусто → Chart.appVersion
   pullPolicy: IfNotPresent
 
 service:
@@ -285,7 +285,7 @@ mcp_gateway_circuit_breaker_state{state="open"} == 1
 # 1. Обновление образа (+ при необходимости values)
 helm upgrade mcp-gateway ./helm/mcp-gateway \
   --namespace mcp-system \
-  --set image.tag=0.8.0 \
+  --set image.tag=0.9.0 \
   --wait --timeout 300s
 
 # 2. Контроль rollout'а (в отдельном терминале)
