@@ -11,8 +11,9 @@ service-scoped токен каждого бэкенда (RFC 8693 token exchange
   упавший сервер не ломает список, а помечается в `_gateway_meta.degraded_servers`.
 - **Маршрутизация `tools/call`** — по namespace-карте агрегации; fallback: заголовок
   `X-MCP-Server` или `params.server`.
+- **Защита** — scopes на каждый сервер, подписанные `Mcp-Session-Id`, опциональный rate limit.
 - **Auth (OAuth 2.1)** — JWKS-валидация JWT агента (iss/aud/exp, RS256), кэш JWKS с TTL.
-- **Token exchange (RFC 8693)** — до каждого вызова шлюз exchanging токен агента на токен
+- **Token exchange (RFC 8693)** — до каждого вызова шлюз обменивает токен агента на токен
   целевого сервиса (`audience` + scopes по типу операции: read/write).
 - **Устойчивость** — retry с jitter (только идемпотентные методы), bulkhead per-server,
   circuit breaker, hard timeouts.
@@ -36,13 +37,14 @@ uvicorn main:app --host 0.0.0.0 --port 8080
 ```bash
 helm install mcp-gateway ./helm/mcp-gateway \
   --namespace mcp-system --create-namespace \
+  --set config.auth.issuer=https://idp.internal \
   --set config.auth.jwksUrl=https://idp.internal/.well-known/jwks.json \
+  --set 'networkPolicy.egressIdpCidrs={10.20.0.0/16}' \
   --set config.tokenExchange.idpTokenUrl=https://idp.internal/oauth2/token \
   --set secret.existingSecret=mcp-gateway-secrets
 ```
 
-Чарт рендерит ConfigMap `services.yaml`, Secret с client secret, probes,
-resources и HPA (CPU+memory, с behavior-политиками).
+Чарт рендерит Deployment с probes и resources, NetworkPolicy, PDB и HPA (CPU+memory, с behavior-политиками).
 
 ### Проверка работоспособности
 

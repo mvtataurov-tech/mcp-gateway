@@ -17,8 +17,8 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 import structlog
 from pydantic import BaseModel
@@ -63,7 +63,7 @@ class ServiceRegistry:
             self._put(item)  # init-time fill; no concurrent access yet
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> "ServiceRegistry":
+    def from_settings(cls, settings: Settings) -> ServiceRegistry:
         return cls(settings.mcp_servers)
 
     # ------------------------------------------------------------------ reads --
@@ -94,7 +94,11 @@ class ServiceRegistry:
         async with self._lock:
             record = self._to_record(item)
             previous = self._servers.get(record.name)
-            if previous is not None and isinstance(item, MCPServerConfig) and not isinstance(item, ServerRecord):
+            if (
+                previous is not None
+                and isinstance(item, MCPServerConfig)
+                and not isinstance(item, ServerRecord)
+            ):
                 # preserve cached runtime metadata when only config changed
                 record.tools = previous.tools
                 record.last_success_at = previous.last_success_at
@@ -124,7 +128,11 @@ class ServiceRegistry:
                 raise ValueError(f"Duplicate MCP server name in config: {record.name!r}")
             # keep cached tool metadata for unchanged servers
             previous = self._servers.get(record.name)
-            if previous is not None and isinstance(item, MCPServerConfig) and not isinstance(item, ServerRecord):
+            if (
+                previous is not None
+                and isinstance(item, MCPServerConfig)
+                and not isinstance(item, ServerRecord)
+            ):
                 record.tools = previous.tools
                 record.last_success_at = previous.last_success_at
                 record.consecutive_failures = previous.consecutive_failures

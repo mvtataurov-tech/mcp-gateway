@@ -4,40 +4,51 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Chart.Name }}-redis
+  # имя отличается от прежнего `-redis`: selector Deployment неизменяем
+  name: {{ .Chart.Name }}-redis-store
   labels:
-    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/name: {{ .Chart.Name }}-redis
     app.kubernetes.io/component: redis
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ .Chart.Name }}
+      app.kubernetes.io/name: {{ .Chart.Name }}-redis
       app.kubernetes.io/component: redis
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ .Chart.Name }}
+        app.kubernetes.io/name: {{ .Chart.Name }}-redis
         app.kubernetes.io/component: redis
     spec:
       containers:
         - name: redis
           image: {{ .Values.redis.image }}
+          command: ["/bin/sh", "-c"]
           args:
-            - "--port"
-            - {{ .Values.redis.port | quote }}
+            - exec redis-server --port {{ int .Values.redis.port }} ${REDISCLI_AUTH:+--requirepass "$REDISCLI_AUTH"}
+          {{- if or .Values.secret.create .Values.secret.existingSecret }}
+          env:
+            # пароль из Secret (ключ redis-password); redis-cli берёт его сам
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mcp-gateway.secretName" . }}
+                  key: redis-password
+                  optional: true
+          {{- end }}
           ports:
             - name: redis
               containerPort: {{ .Values.redis.port }}
               protocol: TCP
           readinessProbe:
             exec:
-              command: ["redis-cli", "ping"]
+              command: ["/bin/sh", "-c", "redis-cli -p {{ int .Values.redis.port }} ping | grep -q PONG"]
             initialDelaySeconds: 2
             periodSeconds: 5
           livenessProbe:
             exec:
-              command: ["redis-cli", "ping"]
+              command: ["/bin/sh", "-c", "redis-cli -p {{ int .Values.redis.port }} ping | grep -q PONG"]
             initialDelaySeconds: 10
             periodSeconds: 10
           resources:
@@ -58,6 +69,34 @@ spec:
       targetPort: redis
       protocol: TCP
   selector:
-    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/name: {{ .Chart.Name }}-redis
     app.kubernetes.io/component: redis
+{{- if .Values.networkPolicy.enabled }}
+---
+# Redis принимает соединения только от подов шлюза; исходящие запрещены.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Chart.Name }}-redis
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}-redis
+    app.kubernetes.io/component: redis
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Chart.Name }}-redis
+      app.kubernetes.io/component: redis
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ .Chart.Name }}
+              app.kubernetes.io/component: gateway
+      ports:
+        - port: {{ .Values.redis.port }}
+          protocol: TCP
+{{- end }}
 {{- end }}

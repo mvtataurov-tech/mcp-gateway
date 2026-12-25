@@ -3,6 +3,13 @@
       Egress  — DNS, MCP-серверы, IdP (CIDR), Redis (встроенный или внешний).
       Валидация: make validate-manifests (kubeconform -strict). */}}
 {{- if .Values.networkPolicy.enabled }}
+{{- $needsIdp := or .Values.config.auth.enabled .Values.config.tokenExchange.enabled }}
+{{- if and $needsIdp (not .Values.networkPolicy.egressIdpCidrs) (not .Values.networkPolicy.extraEgress) }}
+{{- fail "networkPolicy: задайте egressIdpCidrs (или extraEgress) — без этого нет доступа к JWKS и token endpoint" }}
+{{- end }}
+{{- if and (eq .Values.stateStore.mode "redis") .Values.redis.externalUrl (not .Values.networkPolicy.redisExternalCidr) (not .Values.networkPolicy.extraEgress) }}
+{{- fail "networkPolicy: для внешнего Redis задайте redisExternalCidr (или extraEgress)" }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -14,6 +21,7 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: {{ .Chart.Name }}
+      app.kubernetes.io/component: gateway
   policyTypes:
     - Ingress
     - Egress
@@ -29,6 +37,19 @@ spec:
       ports:
         - port: 8080
           protocol: TCP
+    {{- with .Values.networkPolicy.metricsFromNamespaces }}
+    # Сбор метрик (/metrics) из namespace'ов мониторинга.
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  {{- toYaml . | nindent 18 }}
+      ports:
+        - port: 8080
+          protocol: TCP
+    {{- end }}
   egress:
     # DNS (CoreDNS/kube-dns) — обязателен для JWKS/IdP/Redis-резолва.
     - to:
@@ -62,24 +83,29 @@ spec:
           protocol: TCP
     {{- end }}
     {{- if eq .Values.stateStore.mode "redis" }}
-    {{- if .Values.redis.enabled }}
+    {{- if .Values.redis.externalUrl }}
+    {{- with .Values.networkPolicy.redisExternalCidr }}
+    # Внешний Redis (prod).
+    - to:
+        - ipBlock:
+            cidr: {{ . }}
+      ports:
+        - port: {{ $.Values.networkPolicy.redisExternalPort }}
+          protocol: TCP
+    {{- end }}
+    {{- else if .Values.redis.enabled }}
     # Встроенный Redis чарта (dev/test).
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: {{ .Chart.Name }}
+              app.kubernetes.io/name: {{ .Chart.Name }}-redis
               app.kubernetes.io/component: redis
       ports:
-        - port: {{ $.Values.redis.port }}
-          protocol: TCP
-    {{- else if $.Values.networkPolicy.redisExternalCidr }}
-    # Внешний Redis (prod).
-    - to:
-        - ipBlock:
-            cidr: {{ .Values.networkPolicy.redisExternalCidr }}
-      ports:
-        - port: 6379
+        - port: {{ .Values.redis.port }}
           protocol: TCP
     {{- end }}
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
     {{- end }}
 {{- end }}

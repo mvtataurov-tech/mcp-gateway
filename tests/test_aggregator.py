@@ -26,11 +26,13 @@ TOOLS_BY_HOST = {
 }
 
 
-def make_aggregator(handler, servers=(FS_SERVER, GIT_SERVER, DB_SERVER)) -> ToolsAggregator:
+def make_aggregator(
+    handler, servers=(FS_SERVER, GIT_SERVER, DB_SERVER), **kwargs
+) -> ToolsAggregator:
     settings = make_settings(mcp_servers=list(servers))
     registry = ServiceRegistry.from_settings(settings)
     client = DownstreamClient(settings, transport=httpx.MockTransport(handler))
-    return ToolsAggregator(registry, client)
+    return ToolsAggregator(registry, client, **kwargs)
 
 
 def tools_response(request: httpx.Request) -> httpx.Response:
@@ -39,7 +41,11 @@ def tools_response(request: httpx.Request) -> httpx.Response:
     assert body["method"] == "tools/list"
     return httpx.Response(
         200,
-        json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"tools": TOOLS_BY_HOST[request.url.host]}},
+        json={
+            "jsonrpc": "2.0",
+            "id": body.get("id"),
+            "result": {"tools": TOOLS_BY_HOST[request.url.host]},
+        },
     )
 
 
@@ -48,7 +54,7 @@ class TestHappyPath:
         aggregator = make_aggregator(tools_response)
         result = await aggregator.aggregate()
 
-        assert {t["name"] for t in result.tools} == {"read_file", "search", "query"}
+        assert {t["name"] for t in result.tools} == {"fs_read_file", "git_search", "db_query"}
         assert set(result.servers_ok) == {"fs", "git", "db"}
         assert result.servers_failed == {}
 
@@ -56,8 +62,8 @@ class TestHappyPath:
         aggregator = make_aggregator(tools_response)
         await aggregator.aggregate()
 
-        assert aggregator.route("read_file") == ("fs", "read_file")
-        assert aggregator.route("query") == ("db", "query")
+        assert aggregator.route("fs_read_file") == ("fs", "read_file")
+        assert aggregator.route("db_query") == ("db", "query")
         assert aggregator.route("nope") is None
 
     async def test_empty_registry(self):
@@ -81,7 +87,7 @@ class TestGracefulDegradation:
         result = await aggregator.aggregate()
 
         # merged list from the two healthy servers
-        assert {t["name"] for t in result.tools} == {"read_file", "search"}
+        assert {t["name"] for t in result.tools} == {"fs_read_file", "git_search"}
         assert set(result.servers_ok) == {"fs", "git"}
         assert set(result.servers_failed) == {"db"}
         # sanitized reason, no internal details
@@ -98,7 +104,7 @@ class TestGracefulDegradation:
         aggregator = make_aggregator(handler)
         result = await aggregator.aggregate()
 
-        assert {t["name"] for t in result.tools} == {"read_file", "search"}
+        assert {t["name"] for t in result.tools} == {"fs_read_file", "git_search"}
         assert set(result.servers_ok) == {"fs", "git"}
         assert result.servers_failed["db"] == "timed out"
 
@@ -107,14 +113,18 @@ class TestGracefulDegradation:
             if request.url.host == "git-mcp.internal":
                 return httpx.Response(
                     200,
-                    json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "nope"}},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": json.loads(request.content)["id"],
+                        "error": {"code": -32601, "message": "nope"},
+                    },
                 )
             return tools_response(request)
 
         aggregator = make_aggregator(handler)
         result = await aggregator.aggregate()
 
-        assert {t["name"] for t in result.tools} == {"read_file", "query"}
+        assert {t["name"] for t in result.tools} == {"fs_read_file", "db_query"}
         assert set(result.servers_failed) == {"git"}
 
     async def test_failures_recorded_in_registry(self):
@@ -147,11 +157,16 @@ class TestCollisionNamespacing:
         shared = [{"name": "search", "description": "shared tool"}]
         TOOLS_BY_HOST["fs-mcp.internal"] = [*FS_TOOLS, *shared]
         try:
-            aggregator = make_aggregator(tools_response)
+            aggregator = make_aggregator(tools_response, namespace="collision")
             result = await aggregator.aggregate()
 
             names = {t["name"] for t in result.tools}
-            assert names == {"read_file", "fs_search", "git_search", "query"}  # unique keeps name, colliding get prefix
+            assert names == {
+                "read_file",
+                "fs_search",
+                "git_search",
+                "query",
+            }  # unique keeps name, colliding get prefix
 
             # route map preserves originals for tools/call routing
             assert aggregator.route("fs_search") == ("fs", "search")

@@ -22,28 +22,34 @@ Reliability model:
     token without mutating shared server config.
 
 Streamable HTTP contract (mcp-server compatibility, week 5):
-  * requests declare ``Accept: application/json, text/event-stream`` and the
-    response body is **streamed**; ``text/event-stream`` responses are parsed
-    frame-by-frame by :mod:`core.sse` — an SSE disconnect mid-body keeps the
-    messages collected so far instead of crashing;
-  * session ids issued by downstream servers (``Mcp-Session-Id`` or
-    ``X-MCP-Session-Id`` response headers) are captured per server and echoed
-    back on subsequent requests under **both** header names.
+  * requests declare ``Accept: application/json, text/event-stream``; the body
+    is read incrementally with a size limit and a total deadline, and an SSE
+    call returns as soon as the response with the matching ``id`` arrives;
+  * responses are validated as JSON-RPC 2.0 (exactly one of ``result``/``error``,
+    matching ``id``); notifications accept ``202``/empty bodies;
+  * sessions are never shared between callers. A session id supplied by the
+    caller is forwarded as is; otherwise the client may run its own
+    ``initialize`` handshake for a stateful server, cached per
+    ``(server, principal)``; an anonymous caller's session serves one call.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 import time
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any, cast
 
 import httpx
 import structlog
+from cachetools import LRUCache
 
 from core.config import MCPServerConfig, Settings
-from core.resilience import Bulkhead, CircuitBreaker, RetryPolicy
-from core.sse import SSEMessageParser, extract_response_message
+from core.resilience import Bulkhead, CircuitBreaker, CircuitState, RetryPolicy
+from core.sse import SSELineSplitter, SSEMessageParser, extract_response_message
+from models.jsonrpc import exceeds_depth
 
 logger = structlog.get_logger("mcp_gateway.downstream")
 
@@ -54,6 +60,13 @@ RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
 SESSION_HEADER_MCP = "mcp-session-id"
 SESSION_HEADER_X = "x-mcp-session-id"
 DEFAULT_ACCEPT = "application/json, text/event-stream"
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+
+# 4xx statuses that do say something about upstream health.
+BREAKER_FAILURE_4XX = frozenset({408})
+# Stateful servers answer these when a session is missing or unknown.
+SESSION_STATUS_CODES = frozenset({400, 404})
+_MAX_MANAGED_SESSIONS = 10_000
 
 HeaderProvider = Callable[[], dict[str, str]]
 
@@ -86,9 +99,15 @@ class UpstreamNetworkError(UpstreamError):
 class UpstreamBadResponseError(UpstreamError):
     """Downstream answered with an error status or a non-JSON body."""
 
-    def __init__(self, message: str, *, target_server: str | None, url: str, status_code: int | None = None) -> None:
+    def __init__(
+        self, message: str, *, target_server: str | None, url: str, status_code: int | None = None
+    ) -> None:
         super().__init__(message, target_server=target_server, url=url)
         self.status_code = status_code
+
+
+class SessionExpiredError(UpstreamError):
+    """Downstream no longer knows the caller's session (HTTP 404)."""
 
 
 class CircuitOpenError(UpstreamError):
@@ -101,11 +120,9 @@ class BulkheadExhaustedError(UpstreamError):
 
 def _is_retryable(exc: UpstreamError) -> bool:
     """Timeouts and 502/503/504 are transient; everything else is not retried."""
-    if isinstance(exc, UpstreamTimeoutError):
-        return True
-    if isinstance(exc, UpstreamBadResponseError):
-        return exc.status_code in RETRYABLE_STATUS_CODES
-    return False
+    return isinstance(exc, UpstreamTimeoutError) or (
+        isinstance(exc, UpstreamBadResponseError) and exc.status_code in RETRYABLE_STATUS_CODES
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -150,7 +167,8 @@ class DownstreamClient:
         )
         self._breakers: dict[str, CircuitBreaker] = {}
         self._bulkheads: dict[str, Bulkhead] = {}
-        self._sessions: dict[str, str] = {}  # server name -> session id
+        # sessions the gateway opened itself: (server, principal) -> session id
+        self._sessions: LRUCache[tuple[str, str], str] = LRUCache(maxsize=_MAX_MANAGED_SESSIONS)
 
     # ------------------------------------------------------------- accessors --
     @property
@@ -179,9 +197,9 @@ class DownstreamClient:
         """``server -> state`` snapshot for the Prometheus CB gauge."""
         return {name: cb.state.value for name, cb in self._breakers.items()}
 
-    def session_id(self, server_name: str) -> str | None:
-        """Session id captured from the last response of this server (if any)."""
-        return self._sessions.get(server_name)
+    def session_id(self, server_name: str, principal: str) -> str | None:
+        """Session the gateway itself opened for this caller (if any)."""
+        return self._sessions.get((server_name, principal))
 
     # ---------------------------------------------------------------- public --
     async def call(
@@ -191,20 +209,124 @@ class DownstreamClient:
         *,
         allow_retry: bool = False,
         extra_headers: dict[str, str] | None = None,
+        session: str | None = None,
+        principal: str | None = None,
+        on_session: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """POST a JSON-RPC envelope to the downstream MCP server.
 
         ``allow_retry=True`` enables retry with exponential backoff + jitter —
-        pass it only for idempotent operations (``tools/list``, ``ping\\", ...).
+        pass it only for idempotent operations (``tools/list``, ``ping``, ...).
         ``extra_headers`` override static/server headers for this call only
-        (week 6: the exchanged bearer token). Raises typed :class:`UpstreamError`
-        subclasses on failure.
+        (the exchanged bearer token). ``session`` is the caller's downstream
+        session; without it, ``principal`` keys a gateway-managed one.
+        ``on_session`` receives a session id issued by this response. A payload
+        without ``id`` is a notification and yields ``{}``. Raises typed
+        :class:`UpstreamError` subclasses on failure.
         """
+        url = str(server.url)
+        deadline = asyncio.get_running_loop().time() + self._settings.downstream_total_timeout_s
+        # the gateway runs the handshake itself when the caller brought no session;
+        # it is cached only for an identifiable caller, never shared by anonymous ones
+        managed = session is None and payload.get("method") != "initialize"
+        key = (server.name, principal) if principal is not None else None
+        active = self._sessions.get(key) if managed and key else session
+        try:
+            return await self._call_guarded(
+                server, payload, allow_retry, extra_headers, active, on_session, deadline
+            )
+        except UpstreamBadResponseError as exc:
+            if exc.status_code not in SESSION_STATUS_CODES:
+                raise
+            if session is not None and exc.status_code == 404:
+                raise SessionExpiredError(
+                    "Upstream MCP session expired", target_server=server.name, url=url
+                ) from exc
+            if not managed:
+                raise
+            if key:
+                self._sessions.pop(key, None)
+            opened = await self._open_session(server, extra_headers, deadline)
+            if opened is None:
+                raise
+            if key:
+                self._sessions[key] = opened
+            return await self._call_guarded(
+                server, payload, allow_retry, extra_headers, opened, on_session, deadline
+            )
+
+    async def probe(
+        self, server: MCPServerConfig, extra_headers: dict[str, str] | None = None
+    ) -> bool:
+        """Reachability check for /readyz; bypasses the user-traffic breaker and bulkhead."""
+        payload = {"jsonrpc": "2.0", "id": "readyz", "method": "tools/list"}
+        try:
+            async with asyncio.timeout(self._settings.downstream_read_timeout_s):
+                await self._post(server, payload, extra_headers, None, None)
+        except UpstreamBadResponseError as exc:
+            return exc.status_code in SESSION_STATUS_CODES  # alive, wants a session
+        except (UpstreamError, TimeoutError):
+            return False
+        return True
+
+    # ------------------------------------------------------------- internals --
+    async def _open_session(
+        self,
+        server: MCPServerConfig,
+        extra_headers: dict[str, str] | None,
+        deadline: float,
+    ) -> str | None:
+        """``initialize`` + ``notifications/initialized``; None if the server issues no session."""
+        issued: list[str] = []
+        initialize = {
+            "jsonrpc": "2.0",
+            "id": "gw-init",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[-1],
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-gateway", "version": "0.8.0"},
+            },
+        }
+        try:
+            await self._call_guarded(
+                server, initialize, False, extra_headers, None, issued.append, deadline
+            )
+            if not issued:
+                return None
+            await self._call_guarded(
+                server,
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                False,
+                extra_headers,
+                issued[0],
+                None,
+                deadline,
+            )
+        except UpstreamError as exc:
+            logger.warning(
+                "client.session_handshake_failed", target_server=server.name, reason=exc.message
+            )
+            return None
+        return issued[0]
+
+    async def _call_guarded(
+        self,
+        server: MCPServerConfig,
+        payload: dict[str, Any],
+        allow_retry: bool,
+        extra_headers: dict[str, str] | None,
+        session: str | None,
+        on_session: Callable[[str], None] | None,
+        deadline: float,
+    ) -> dict[str, Any]:
+        """Breaker + bulkhead + retry around :meth:`_post`."""
         log = logger.bind(target_server=server.name)
         url = str(server.url)
         breaker = self.breaker(server.name)
         bulkhead = self.bulkhead(server.name)
         attempts = self._retry_policy.max_attempts if allow_retry else 1
+        loop = asyncio.get_running_loop()
 
         for attempt in range(1, attempts + 1):
             # --- local rejections: no network I/O ------------------------------
@@ -215,55 +337,89 @@ class DownstreamClient:
                     target_server=server.name,
                     url=url,
                 )
-            if bulkhead.is_full():
-                log.warning("client.bulkhead_exhausted")
-                raise BulkheadExhaustedError(
-                    "Upstream MCP server at capacity",
-                    target_server=server.name,
-                    url=url,
-                )
-
-            async with bulkhead:
-                try:
-                    data = await self._post(server, payload, extra_headers)
-                except UpstreamNetworkError as exc:
-                    breaker.record_failure()
-                    log.error("upstream.network_error", url=url, error_type=type(exc).__name__)
-                    raise UpstreamNetworkError(
-                        "Upstream MCP server unreachable",
+            probing = breaker.state is CircuitState.HALF_OPEN
+            judged = False
+            retry_error: UpstreamError
+            try:
+                if bulkhead.is_full():
+                    log.warning("client.bulkhead_exhausted")
+                    raise BulkheadExhaustedError(
+                        "Upstream MCP server at capacity",
                         target_server=server.name,
                         url=url,
-                    ) from exc
-                except (UpstreamTimeoutError, UpstreamBadResponseError) as exc:
-                    breaker.record_failure()
-                    if not (allow_retry and attempt < attempts and _is_retryable(exc)):
-                        raise
-                    delay = self._retry_policy.delay_for(attempt)
-                    log.warning(
-                        "client.retry_scheduled",
-                        attempt=attempt,
-                        delay_s=round(delay, 4),
-                        error_type=type(exc).__name__,
                     )
-                    await self._sleep(delay)
-                    continue
-                else:
-                    breaker.record_success()
-                    return data
+                async with bulkhead:
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            data = await self._post(
+                                server, payload, extra_headers, session, on_session
+                            )
+                    except TimeoutError as exc:
+                        breaker.record_failure()
+                        judged = True
+                        raise UpstreamTimeoutError(
+                            "Upstream MCP server timed out", target_server=server.name, url=url
+                        ) from exc
+                    except UpstreamNetworkError:
+                        breaker.record_failure()
+                        judged = True
+                        log.error("upstream.network_error", url=url)
+                        raise
+                    except (UpstreamTimeoutError, UpstreamBadResponseError) as exc:
+                        judged = self._judge(breaker, exc)
+                        if not (allow_retry and attempt < attempts and _is_retryable(exc)):
+                            raise
+                        retry_error = exc
+                    else:
+                        breaker.record_success()
+                        judged = True
+                        return data
+            finally:
+                if probing and not judged:
+                    breaker.release_probe()
+
+            # backoff happens outside the bulkhead: a sleeping retry holds no slot
+            delay = self._retry_policy.delay_for(attempt)
+            if loop.time() + delay >= deadline:
+                raise retry_error
+            log.warning(
+                "client.retry_scheduled",
+                attempt=attempt,
+                delay_s=round(delay, 4),
+                error_type=type(retry_error).__name__,
+            )
+            await self._sleep(delay)
 
         raise AssertionError("unreachable")  # pragma: no cover
 
-    # ------------------------------------------------------------- internals --
+    @staticmethod
+    def _judge(breaker: CircuitBreaker, exc: UpstreamError) -> bool:
+        """Feed the breaker; returns False when the outcome says nothing about health."""
+        status = exc.status_code if isinstance(exc, UpstreamBadResponseError) else None
+        if status is not None and 400 <= status < 500 and status not in BREAKER_FAILURE_4XX:
+            if status == 429:
+                return False
+            breaker.record_success()  # the server is alive; the request was wrong
+            return True
+        breaker.record_failure()
+        return True
+
     def _outbound_headers(
         self,
         server: MCPServerConfig,
         extra_headers: dict[str, str] | None = None,
-    ) -> dict[str, str]:
-        """Static headers + traceparent + session id + Accept; overrides last."""
-        headers = dict(server.headers)
+        session: str | None = None,
+    ) -> httpx.Headers:
+        """Static headers + traceparent + session id + Accept; overrides last.
+
+        ``httpx.Headers`` merges case-insensitively, so an override never ends
+        up duplicated next to a differently-cased static header.
+        """
+        headers = httpx.Headers(server.headers)
+        for name in (SESSION_HEADER_MCP, SESSION_HEADER_X):
+            headers.pop(name, None)
         if self._header_provider is not None:
             headers.update(self._header_provider())
-        session = self._sessions.get(server.name)
         if session:
             # forward under both names: Mcp-Session-Id (MCP spec) and
             # X-MCP-Session-Id (gateway/proxy convention).
@@ -279,104 +435,130 @@ class DownstreamClient:
         self,
         server: MCPServerConfig,
         payload: dict[str, Any],
-        extra_headers: dict[str, str] | None = None,
+        extra_headers: dict[str, str] | None,
+        session: str | None,
+        on_session: Callable[[str], None] | None,
     ) -> dict[str, Any]:
         """Single transport attempt; raises typed errors (raw, pre-retry)."""
         url = str(server.url)
         request = self._client.build_request(
-            "POST", url, json=payload, headers=self._outbound_headers(server, extra_headers)
+            "POST",
+            url,
+            json=payload,
+            headers=self._outbound_headers(server, extra_headers, session),
         )
         try:
             response = await self._client.send(request, stream=True)
+            try:
+                issued = response.headers.get(SESSION_HEADER_MCP) or response.headers.get(
+                    SESSION_HEADER_X
+                )
+                if issued and on_session is not None:
+                    on_session(issued)
+                return await self._read_response(response, server, payload)
+            finally:
+                await response.aclose()
+        # week 7 (chaos-lite): the connection may die at any stage, including
+        # mid-body — every transport failure becomes a typed gateway error.
         except httpx.TimeoutException as exc:
             raise UpstreamTimeoutError(
-                "Upstream MCP server timed out",
-                target_server=server.name,
-                url=url,
+                "Upstream MCP server timed out", target_server=server.name, url=url
             ) from exc
-        except httpx.NetworkError as exc:
+        except httpx.TransportError as exc:
             raise UpstreamNetworkError(
-                "Upstream MCP server unreachable",
+                "Upstream MCP server unreachable", target_server=server.name, url=url
+            ) from exc
+        except httpx.DecodingError as exc:
+            raise UpstreamBadResponseError(
+                "Upstream MCP server returned an undecodable body",
                 target_server=server.name,
                 url=url,
             ) from exc
 
-        try:
-            session_id = response.headers.get(SESSION_HEADER_MCP) or response.headers.get(SESSION_HEADER_X)
-            if session_id:
-                self._sessions[server.name] = session_id
+    def _bad_response(
+        self, message: str, server: MCPServerConfig, response: httpx.Response
+    ) -> UpstreamBadResponseError:
+        return UpstreamBadResponseError(
+            message,
+            target_server=server.name,
+            url=str(server.url),
+            status_code=response.status_code,
+        )
 
-            content_type = response.headers.get("content-type", "")
-            if "text/event-stream" in content_type:
-                return await self._read_sse(response, server, payload)
+    async def _read_response(
+        self, response: httpx.Response, server: MCPServerConfig, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        if response.status_code >= 300:
+            raise self._bad_response("Upstream MCP server returned an error", server, response)
+        if "id" not in payload:
+            return {}  # notification: 202 / empty body is the expected answer
 
-            if response.status_code >= 400:
-                raise UpstreamBadResponseError(
-                    "Upstream MCP server returned an error",
-                    target_server=server.name,
-                    url=url,
-                    status_code=response.status_code,
-                )
-
-            # week 7 (chaos-lite): the connection may die *while buffering* an
-            # already-committed JSON body — translate before it escapes as a 500.
+        if "text/event-stream" in response.headers.get("content-type", ""):
+            data: Any = await self._read_sse(response, server, payload)
+        else:
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                self._check_size(len(body), server, response)
             try:
-                await response.aread()
-            except httpx.TimeoutException as exc:
-                raise UpstreamTimeoutError(
-                    "Upstream MCP server timed out",
-                    target_server=server.name,
-                    url=url,
-                ) from exc
-            except httpx.ReadError as exc:
-                raise UpstreamNetworkError(
-                    "Upstream MCP server unreachable",
-                    target_server=server.name,
-                    url=url,
+                data = json.loads(bytes(body))
+            except (ValueError, RecursionError) as exc:
+                raise self._bad_response(
+                    "Upstream MCP server returned a non-JSON body", server, response
                 ) from exc
 
-            try:
-                return response.json()
-            except ValueError as exc:
-                raise UpstreamBadResponseError(
-                    "Upstream MCP server returned a non-JSON body",
-                    target_server=server.name,
-                    url=url,
-                ) from exc
-        finally:
-            await response.aclose()
+        if not self._is_valid_response(data, payload["id"]):
+            raise self._bad_response(
+                "Upstream MCP server returned an invalid JSON-RPC response", server, response
+            )
+        return cast("dict[str, Any]", data)
 
-    async def _read_sse(self, response: httpx.Response, server: MCPServerConfig, payload: dict[str, Any]) -> dict[str, Any]:
-        """Consume an SSE body frame-by-frame and extract the JSON-RPC response.
+    @staticmethod
+    def _is_valid_response(data: Any, request_id: Any) -> bool:
+        if not isinstance(data, dict) or data.get("jsonrpc") != "2.0":
+            return False
+        if ("result" in data) == ("error" in data) or exceeds_depth(data):
+            return False
+        if "error" in data:
+            error = data["error"]
+            if not isinstance(error, dict) or not isinstance(error.get("code"), int):
+                return False
+            if data.get("id") is None:
+                return True  # the server could not read our id
+        return type(data.get("id")) is type(request_id) and data.get("id") == request_id
 
-        An interrupted stream (SSE disconnect) is not fatal: whatever complete
-        frames arrived before the break are used; only a stream that never
-        delivered a response message fails with :class:`UpstreamBadResponseError`.
+    def _check_size(self, size: int, server: MCPServerConfig, response: httpx.Response) -> None:
+        if size > self._settings.downstream_max_response_bytes:
+            raise self._bad_response("Upstream MCP server response is too large", server, response)
+
+    async def _read_sse(
+        self, response: httpx.Response, server: MCPServerConfig, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Consume an SSE body and return as soon as our response shows up.
+
+        An interrupted stream (SSE disconnect) is only fatal when the response
+        had not arrived yet.
         """
         log = logger.bind(target_server=server.name)
+        splitter = SSELineSplitter()
         parser = SSEMessageParser()
-        messages: list[dict[str, Any]] = []
+        size = 0
         try:
-            async for line in response.aiter_lines():
-                messages.extend(parser.feed(line))
-        except httpx.ReadError as exc:
-            log.warning("sse.stream_interrupted", error_type=type(exc).__name__, collected=len(messages))
-        except httpx.TimeoutException as exc:
-            raise UpstreamTimeoutError(
-                "Upstream MCP server timed out",
-                target_server=server.name,
-                url=str(server.url),
-            ) from exc
+            async for chunk in response.aiter_bytes():
+                size += len(chunk)
+                self._check_size(size, server, response)
+                for line in splitter.feed(chunk):
+                    message = extract_response_message(parser.feed(line), payload.get("id"))
+                    if message is not None:
+                        return message
+        except httpx.TimeoutException:
+            raise
+        except httpx.TransportError as exc:
+            log.warning("sse.stream_interrupted", error_type=type(exc).__name__)
 
-        message = extract_response_message(messages, payload.get("id"))
-        if message is None:
-            raise UpstreamBadResponseError(
-                "Upstream MCP server returned an incomplete SSE response",
-                target_server=server.name,
-                url=str(server.url),
-                status_code=response.status_code,
-            )
-        return message
+        raise self._bad_response(
+            "Upstream MCP server returned an incomplete SSE response", server, response
+        )
 
     async def aclose(self) -> None:
         await self._client.aclose()

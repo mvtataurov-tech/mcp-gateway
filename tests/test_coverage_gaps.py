@@ -39,7 +39,12 @@ from core.logging import _add_trace_id, configure_logging, trace_id_ctx_var
 from core.resilience import Bulkhead, CircuitBreaker, CircuitState, RetryPolicy
 from core.sse import SSEMessageParser, extract_response_message
 from main import create_app
-from models.jsonrpc import JSONRPCRequest, jsonrpc_error, jsonrpc_error_response, jsonrpc_success_response
+from models.jsonrpc import (
+    JSONRPCRequest,
+    jsonrpc_error,
+    jsonrpc_error_response,
+    jsonrpc_success_response,
+)
 from services.aggregator import ToolsAggregator
 from services.downstream_client import (
     BulkheadExhaustedError,
@@ -53,17 +58,24 @@ from tests.test_auth import (
     _SIGNING_KEY,
     ScriptedJwksFetcher,
     auth_settings,
-    build_app as build_auth_app,
     make_token,
 )
+from tests.test_auth import build_app as build_auth_app
 
 JWKS_URL = "https://auth.example.com/.well-known/jwks.json"
 IDP_TOKEN_URL = "https://idp.example.com/oauth2/token"
 
 
+def rpc_reply(request: httpx.Request, result: Any) -> httpx.Response:
+    request_id = json.loads(request.content)["id"]
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": request_id, "result": result})
+
+
 def echo_handler(request: httpx.Request) -> httpx.Response:
     body = json.loads(request.content)
-    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"echo": body["method"]}})
+    return httpx.Response(
+        200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"echo": body["method"]}}
+    )
 
 
 def build_gateway(handler, **settings_overrides):
@@ -178,7 +190,9 @@ class TestObservabilityGaps:
 
     def test_register_circuit_breaker_source_is_idempotent(self):
         observability.register_circuit_breaker_source(lambda: {"fs": "closed"})
-        observability.register_circuit_breaker_source(lambda: {"fs": "open"})  # second call: no re-register
+        observability.register_circuit_breaker_source(
+            lambda: {"fs": "open"}
+        )  # second call: no re-register
         assert observability._cb_source is not None
         assert observability._cb_source() == {"fs": "open"}
 
@@ -236,21 +250,17 @@ class TestAggregatorGaps:
         aggregator, _ = make_agg(lambda req: httpx.Response(200, json=[1, 2]))
         result = await aggregator.aggregate()
         assert set(result.servers_failed) == {"fs", "git"}
-        assert all("malformed" in reason for reason in result.servers_failed.values())
+        assert all("invalid JSON-RPC" in reason for reason in result.servers_failed.values())
 
     async def test_non_dict_result_yields_empty_tool_list(self):
-        handler = lambda req: httpx.Response(  # noqa: E731 — tiny fixture-style helper
-            200, json={"jsonrpc": "2.0", "id": 1, "result": "oops"}
-        )
+        handler = lambda req: rpc_reply(req, "oops")  # noqa: E731 — tiny fixture-style helper
         aggregator, _ = make_agg(handler)
         result = await aggregator.aggregate()
-        assert set(result.servers_ok) == {"fs", "git"}  # not an error — just no tools
+        assert set(result.servers_failed) == {"fs", "git"}  # a broken list is a failure
         assert result.tools == []
 
     async def test_non_list_tools_treated_as_failure(self):
-        handler = lambda req: httpx.Response(  # noqa: E731
-            200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": "nope"}}
-        )
+        handler = lambda req: rpc_reply(req, {"tools": "nope"})  # noqa: E731
         aggregator, _ = make_agg(handler)
         result = await aggregator.aggregate()
         assert set(result.servers_failed) == {"fs", "git"}
@@ -259,7 +269,7 @@ class TestAggregatorGaps:
         tools = ["junk", {}, {"name": ""}, {"name": "real", "description": "d"}]
 
         def handler(req: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})
+            return rpc_reply(req, {"tools": tools})
 
         aggregator, _ = make_agg(handler)
         result = await aggregator.aggregate()
@@ -287,9 +297,7 @@ class TestAggregatorGaps:
         }
 
         def handler(req: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": tools_by_host[req.url.host]}}
-            )
+            return rpc_reply(req, {"tools": tools_by_host[req.url.host]})
 
         aggregator, client = make_agg(handler, downstream_max_concurrency_per_server=1)
         bulkhead = client.bulkhead("fs")
@@ -308,14 +316,21 @@ class TestAggregatorGaps:
 # --------------------------------------------------------------------------- #
 class TestAuthGaps:
     def _authenticator(self) -> JWTAuthenticator:
-        return JWTAuthenticator(auth_settings(), JwksCache(JWKS_URL, ttl_s=300.0, fetcher=ScriptedJwksFetcher()))
+        return JWTAuthenticator(
+            auth_settings(), JwksCache(JWKS_URL, ttl_s=300.0, fetcher=ScriptedJwksFetcher())
+        )
 
     async def test_token_without_kid_uses_single_key_fallback(self):
         authenticator = self._authenticator()
         import time as _time
 
         token = pyjwt.encode(
-            {"iss": "https://auth.example.com", "aud": "mcp-gateway", "iat": int(_time.time()), "exp": int(_time.time()) + 300},
+            {
+                "iss": "https://auth.example.com",
+                "aud": "mcp-gateway",
+                "iat": int(_time.time()),
+                "exp": int(_time.time()) + 300,
+            },
             _SIGNING_KEY,
             algorithm="RS256",  # no kid header at all
         )
@@ -362,7 +377,7 @@ class TestAuthGaps:
             def __init__(self, **kwargs: Any) -> None:
                 pass
 
-            async def __aenter__(self) -> "_FakeAsyncClient":
+            async def __aenter__(self) -> _FakeAsyncClient:
                 return self
 
             async def __aexit__(self, *args: Any) -> bool:
@@ -396,7 +411,7 @@ class TestAuthGaps:
 # api/mcp_router.py — non-dict shaping + subject-token header fallback
 # --------------------------------------------------------------------------- #
 class TestRouterGaps:
-    def test_non_dict_downstream_response_shapes_null_result(self):
+    def test_non_dict_downstream_response_is_an_error(self):
         tc, _ = build_gateway(lambda req: httpx.Response(200, json=[1, 2]))
         resp = tc.post(
             "/mcp",
@@ -404,7 +419,7 @@ class TestRouterGaps:
             headers={"x-mcp-server": "fs"},
         )
         assert resp.status_code == 200
-        assert resp.json() == {"jsonrpc": "2.0", "id": 5, "result": None}
+        assert resp.json()["error"]["code"] == -32000
 
     def test_subject_token_header_fallback_without_middleware_claims(self):
         """auth_enabled=false + exchange on: the raw header is the subject token.
@@ -412,8 +427,12 @@ class TestRouterGaps:
         The server carries an audience but no scope lists, so the pre-check
         passes with empty claims and validation is delegated to the IdP.
         """
-        billing = MCPServerConfig(name="billing", url="http://billing-mcp.internal/mcp", audience="api://billing")
-        settings = make_settings(mcp_servers=[billing], auth_enabled=False, idp_token_url=IDP_TOKEN_URL)
+        billing = MCPServerConfig(
+            name="billing", url="http://billing-mcp.internal/mcp", audience="api://billing"
+        )
+        settings = make_settings(
+            mcp_servers=[billing], auth_enabled=False, idp_token_url=IDP_TOKEN_URL
+        )
 
         idp_forms: list[dict[str, str]] = []
 
@@ -426,11 +445,15 @@ class TestRouterGaps:
         def downstream_handler(request: httpx.Request) -> httpx.Response:
             downstream_auths.append(request.headers.get("authorization"))
             body = json.loads(request.content)
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"ok": True}})
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"ok": True}}
+            )
 
         app = create_app(
             settings,
-            token_exchanger=TokenExchangeService(settings, transport=httpx.MockTransport(idp_handler)),
+            token_exchanger=TokenExchangeService(
+                settings, transport=httpx.MockTransport(idp_handler)
+            ),
         )
         tc = TestClient(app)
         tc.__enter__()

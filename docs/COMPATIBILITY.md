@@ -6,65 +6,61 @@ Contract compatibility matrix for the Streamable HTTP transport of
 Verified by `tests/test_contract_mcp.py` + `tests/mock_mcp_server.py`
 (mock mirrors the real wire format; ASGI-level dialogue, no sockets).
 
+Also verified end to end with the official MCP Python SDK 2.4.1
+(`tests/test_mcp_sdk_handshake.py`, one and two downstream servers).
+
 ## Supported MCP methods
 
 | Method | Gateway behaviour | Retry | Notes |
 |---|---|---|---|
-| `initialize` | Passthrough to target server | no | Single enabled server is auto-targeted; multi-server requires `X-MCP-Server` / `params.server` |
-| `notifications/*` (inbound) | Rejected with `-32600` | — | No GET stream → notifications arrive only inside responses today |
-| `ping` | Passthrough | yes | Idempotent |
-| `tools/list` | **Fan-out aggregation** across all enabled servers | yes | Merged tool list; collisions namespaced `<server>_<tool>`; degraded servers under `_gateway_meta.degraded_servers` |
-| `tools/call` | Routed via namespace map → original name restored in `params.name` | no (single-shot) | Unknown name falls back to header/`params.server` routing |
-| `resources/list`, `prompts/list` | Passthrough | yes | Idempotent allowlist; no aggregation yet |
-| any other method | Passthrough with the same routing rules | no | Server-side JSON-RPC errors pass through verbatim |
+| `initialize` | Passthrough to the only or explicitly selected server; otherwise answered by the gateway | no | A gateway answer issues its own `Mcp-Session-Id` |
+| `ping` | Passthrough, or answered by the gateway when there is no single target | yes | |
+| `notifications/*` (no `id`) | Always `202`; forwarded best-effort when a target is known | no | |
+| `tools/list` | Aggregation across enabled servers, filtered by the caller's `scopes_read` | yes | Failed servers under `_gateway_meta.degraded_servers`; their last tools stay listed up to `MCP_GW_TOOL_STALE_MAX_AGE_S` |
+| `tools/call` | Routed by tool name, original name restored | no | Unknown name with several servers and no hint → `-32602` |
+| `resources/*`, `prompts/*` | Passthrough | list methods | No aggregation: several servers need `X-MCP-Server` / `params.server` |
+| any other method | Passthrough with the same routing rules | no | Server JSON-RPC errors pass through |
+
+### Tool names
+
+With more than one enabled server every tool is exposed as `<server>_<tool>`, so a name does
+not change when another server fails. Characters outside `[A-Za-z0-9_-]` become `_`, names are
+at most 64 characters. `MCP_GW_TOOL_NAMESPACE=collision` prefixes only clashing names.
 
 ## Streamable HTTP specifics
 
-- **Accept negotiation**: every downstream request declares
-  `Accept: application/json, text/event-stream`; both response media types are
-  parsed. SSE frames (`event: message` + `data: {...}` + blank line) are
-  consumed by the incremental parser in `core/sse.py`; multi-line `data`,
-  comments/keep-alives and non-JSON payloads are handled.
-- **SSE disconnect**: an interrupted stream is not fatal — complete frames
-  received before the break are used; a stream that never delivered a response
-  message fails with `-32000` ("incomplete SSE response"). In fan-out
-  aggregation such a server degrades gracefully like any other failure.
-- **Session id**: captured per server from `Mcp-Session-Id` *or*
-  `X-MCP-Session-Id` response headers and echoed back on subsequent requests
-  under **both** names (spec + gateway convention). Sessions are per-server;
-  the target runs stateless, so this is best-effort affinity.
-- **Protocol version**: `2025-03-26` passes through untouched (`initialize`).
-- **Response id matching**: SSE messages are matched by JSON-RPC `id`; if no
-  match, the first message carrying `result`/`error` is used; notifications
-  are skipped.
+- Requests declare `Accept: application/json, text/event-stream`; both are parsed. An SSE
+  response is read until the message with the matching `id`; server notifications are skipped.
+- The gateway performs `initialize` / `notifications/initialized` with a downstream server that
+  requires a session and keeps sessions per (server, caller). Stateless servers get no handshake.
+- `Mcp-Session-Id` given to the agent is signed and bound to the caller (and, for a passthrough
+  session, to the server). A forged or foreign value, or an expired downstream session, gives
+  HTTP `404` / `-32002`: the client should initialize again.
+- Protocol versions `2025-03-26`, `2025-06-18`, `2025-11-25` are accepted as requested; the
+  gateway answers with the latest of them otherwise.
 
 ## Error mapping (gateway → agent)
 
 | Condition | HTTP | JSON-RPC error |
 |---|---|---|
-| Upstream timeout / network failure | 200 | `-32000` "timed out" / "unreachable" |
-| Circuit breaker OPEN | 200 | `-32000` "temporarily unavailable" (no network I/O) |
-| Bulkhead exhausted | 200 | `-32000` "at capacity" |
-| Incomplete SSE response / non-JSON body / HTTP ≥400 | 200 | `-32000` sanitized message |
-| Unknown target server | 200 | `-32001` |
-| Invalid envelope / no target / batch | 200 | `-32600` |
-| Malformed JSON body | 200 | `-32700` |
-| Oversized payload (> `MCP_GW_MAX_PAYLOAD_BYTES`) | 413 | `-32600` |
+| Upstream timeout, network failure, bad response, too large response | 200 | `-32000` sanitized message |
+| Circuit breaker open / bulkhead exhausted | 200 | `-32000` |
+| Missing or invalid JWT | 401 | `-32001` |
+| Missing scopes, failed token exchange, unknown server | 200 | `-32001` |
+| Session not found or expired | 404 | `-32002` |
+| Rate limit exceeded | 429 + `Retry-After` | `-32029` |
+| Unknown tool / missing `params.name` | 200 | `-32602` |
+| Invalid envelope, no target, batch, too deeply nested JSON | 200 | `-32600` |
+| Malformed JSON | 200 | `-32700` |
+| Payload over `MCP_GW_MAX_PAYLOAD_BYTES` | 413 | `-32600` |
 
 ## Known limitations
 
-1. **No JSON-RPC batch** — batches are rejected with `-32600` (planned).
-2. **No GET stream** — server→client notifications/SSE subscriptions on a
-   standalone GET channel are not proxied; only POST responses are parsed.
-3. **No session termination** (`DELETE /mcp`) is forwarded.
-4. **One response per request** — a downstream SSE stream carrying multiple
-   JSON-RPC messages resolves to the first matching response message.
-5. **`tools/list` is gateway-aggregated** — agents see merged (possibly
-   namespaced) tools, not each server's raw list; `_gateway_meta` is a
-   gateway extension inside `result`.
-6. **Retry only for idempotent methods** and transient errors
-   (timeouts, 502/503/504); `tools/call` is single-shot by design.
-7. **Payload cap 1 MiB** on inbound requests (DoS guard).
+1. No JSON-RPC batch.
+2. No GET stream: server→client requests and notifications are not proxied.
+3. `DELETE /mcp` (session termination) is not forwarded.
+4. No aggregation of `resources/*` and `prompts/*`.
+5. `tools/call` is never retried.
 
 ## Verifying the contract locally
 

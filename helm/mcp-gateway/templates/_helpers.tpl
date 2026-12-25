@@ -24,26 +24,15 @@ helm.sh/chart: {{ include "mcp-gateway.chart" . }}
 {{- end }}
 
 {{/* --- URL стораджа состояния -------------------------------------------------
-    Приоритет: redis.externalUrl (prod) → встроенный Redis чарта (dev/test).
-    Пустая строка, если ни то ни другое не задано (mode=memory). */}}
+    Приоритет: redis.externalUrl (prod) → встроенный Redis чарта (dev/test). */}}
 {{- define "mcp-gateway.redisUrl" -}}
-{{- if .Values.redis.externalUrl }}
-{{ .Values.redis.externalUrl }}
-{{- else if .Values.redis.enabled }}
-redis://{{ include "mcp-gateway.name" . }}-redis.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.redis.port }}/0
-{{- end }}
+{{- if .Values.redis.externalUrl -}}
+{{- .Values.redis.externalUrl -}}
+{{- else if .Values.redis.enabled -}}
+redis://{{ .Chart.Name }}-redis.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.redis.port }}/0
+{{- end -}}
 {{- end }}
 
-{{/* --- Warning для helm lint / install ----------------------------------------
-    replicaCount > 1 (или HPA minReplicas > 1) при stateStore.mode=memory →
-    у каждого пода свой реестр: регистрации и рестарты разъезжаются.
-    Печатается через sprig `warn` — не валит рендер, но виден в выводе
-    helm lint / helm install. */}}
-{{- define "mcp-gateway.multiPodWarning" -}}
-{{- if and (gt (int .Values.replicaCount) 1) (eq (.Values.stateStore.mode | toString) "memory") }}
-{{- warn (printf "[mcp-gateway] stateStore.mode=memory при replicaCount=%d: каждый под держит собственный реестр — поды разъедутся после регистрации/рестарта. Для многоподового режима используйте stateStore.mode=redis (см. docs/ADMIN_GUIDE.md §8)." (int .Values.replicaCount)) }}
-{{- end }}
-{{- if and .Values.autoscaling.enabled (gt (int .Values.autoscaling.minReplicas) 1) (eq (.Values.stateStore.mode | toString) "memory") }}
-{{- warn (printf "[mcp-gateway] autoscaling.minReplicas=%d при stateStore.mode=memory — HPA разведёт реплики с независимыми реестрами. Включите redis-режим." (int .Values.autoscaling.minReplicas)) }}
-{{- end }}
+{{- define "mcp-gateway.secretName" -}}
+{{- .Values.secret.existingSecret | default .Chart.Name -}}
 {{- end }}

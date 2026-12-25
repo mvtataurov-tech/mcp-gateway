@@ -22,16 +22,24 @@ Metrics (Prometheus text format on ``/metrics``):
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Iterator
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import structlog
 from fastapi.responses import Response
-from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Histogram, generate_latest
-from prometheus_client.metrics_core import GaugeMetricFamily
 from opentelemetry import trace
 from opentelemetry.propagate import inject
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    Histogram,
+    generate_latest,
+)
+from prometheus_client.metrics_core import GaugeMetricFamily
 
 logger = structlog.get_logger("mcp_gateway.observability")
 
@@ -54,6 +62,12 @@ REDIS_ERRORS_TOTAL = Counter(
     "redis_errors_total",
     "Redis failures by operation (state-store degradation alerts)",
     ["operation"],
+    registry=REGISTRY,
+)
+
+JWKS_AGE = Gauge(
+    "mcp_gateway_jwks_age_seconds",
+    "Seconds since the JWKS document was last loaded successfully",
     registry=REGISTRY,
 )
 
@@ -87,7 +101,10 @@ def setup_telemetry(
             provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
             logger.info("observability.otlp_exporter_enabled")
         except ImportError:
-            logger.warning("observability.otlp_exporter_missing", hint="pip install opentelemetry-exporter-otlp-proto-http")
+            logger.warning(
+                "observability.otlp_exporter_missing",
+                hint="pip install opentelemetry-exporter-otlp-proto-http",
+            )
 
     trace.set_tracer_provider(provider)
     _tracer = trace.get_tracer(service_name, service_version)

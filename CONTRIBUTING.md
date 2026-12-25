@@ -9,12 +9,12 @@
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]" mypy
+pip install -e ".[dev]"
 
 uvicorn main:app --host 0.0.0.0 --port 8080   # dev-сервер
 pytest                                         # весь прогон
-ruff check .                                   # линтер
-mypy core api models services                  # типы
+ruff check . && black --check .                # линтер и формат
+mypy --strict core api models services main.py # типы
 ```
 
 Структура: `core/` (auth, config, logging, observability, resilience, sse) ·
@@ -121,7 +121,7 @@ pytest --cov=core --cov=api --cov=models --cov=services \
 
 | Job | Гейт | Локальный эквивалент |
 |---|---|---|
-| `lint` | `ruff check .` + `mypy core api models services` | те же команды |
+| `lint` | `ruff check .` + `black --check .` + `mypy --strict core api models services main.py` | те же команды |
 | `test` | `pytest --cov-fail-under=100` — **падение сборки при < 100%** | `pytest --cov --cov-fail-under=100` |
 
 Правила ветвления: PR без зелёных обоих jobs не мержится; coverage-отчёт

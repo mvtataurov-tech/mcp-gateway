@@ -3,14 +3,15 @@
 Сценарий `test_multi_pod.py` эмулирует production-топологию на одной машине:
 
 ```
-Redis (testcontainers) ◀── Pub/Sub + hash ──▶ pod-1, pod-2, pod-3 (uvicorn subprocess)
-        mock MCP server A (порт A) ◀── pod-*
-        mock MCP server B (порт B) ◀── pod-*
+Redis (testcontainers) ◀── кэш, лимиты, лидер, Pub/Sub ──▶ pod-1, pod-2, pod-3
+        mock MCP server alpha ◀── pod-*
+        mock MCP server beta  ◀── pod-*
 ```
 
-Каждый «под» — `pod_entrypoint.py`: реальный `create_app()` + Redis-контракт
-(hash `mcp-gateway:servers`, канал `mcp-gateway:registry`, лидер-ключ
-`mcp-gateway:leader` c TTL 3s) + admin-API регистрации (`POST/GET /admin/servers`).
+Каждый «под» — это настоящий `uvicorn main:app`, настроенный только переменными
+окружения (`MCP_GW_STATE_STORE_MODE=redis`, `MCP_GW_MCP_SERVERS=…`). Проверяется:
+одинаковый список инструментов на подах и один лидер, общий бюджет rate limit,
+инвалидация кэша с фолловера, переход лидерства после SIGTERM, запуск нового пода.
 
 ## Запуск
 

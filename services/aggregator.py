@@ -6,16 +6,22 @@ Reliability model (graceful degradation):
   * a failing/slow/dead/open-circuit server never breaks the whole request —
     its error is logged with ``target_server`` and reported in
     ``servers_failed``, while healthy servers contribute their tools;
-  * name collisions between servers are resolved by namespacing:
-    colliding tools are exposed as ``<server_name>_<tool_name>`` and a route
-    map (exposed name -> server + original tool name) is kept for later
-    ``tools/call`` routing.
+  * tools of a failing server stay listed (still reported as degraded) for
+    ``tool_stale_max_age_s``;
+  * exposed names are stable: with more than one enabled server every tool is
+    ``<server_name>_<tool_name>`` (``tool_namespace="collision"`` restores the
+    old prefix-on-clash behaviour); a route map (exposed name -> server +
+    original name) is kept for ``tools/call`` routing;
+  * servers with a token-exchange ``audience`` are polled with the gateway's
+    own service token, never with a user's one.
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import Counter
+from collections.abc import Callable
 from typing import Any
 
 import structlog
@@ -30,10 +36,12 @@ from services.downstream_client import (
     UpstreamTimeoutError,
 )
 from services.registry import ServerRecord, ServiceRegistry
+from services.token_exchange import TokenExchangeError, TokenExchangeService
 
 logger = structlog.get_logger("mcp_gateway.aggregator")
 
 Route = tuple[str, str]  # (server_name, original_tool_name)
+SERVICE_PRINCIPAL = "gateway-service"
 
 
 class AggregatedTools(BaseModel):
@@ -43,13 +51,28 @@ class AggregatedTools(BaseModel):
     routes: dict[str, Route]  # exposed name -> (server_name, original_tool_name)
     servers_ok: list[str]
     servers_failed: dict[str, str]  # server name -> sanitized reason
+    per_server: dict[str, list[dict[str, Any]]] = {}  # raw lists, original names
 
 
 class ToolsAggregator:
-    def __init__(self, registry: ServiceRegistry, client: DownstreamClient) -> None:
+    def __init__(
+        self,
+        registry: ServiceRegistry,
+        client: DownstreamClient,
+        *,
+        token_service: TokenExchangeService | None = None,
+        namespace: str = "always",
+        stale_max_age_s: float = 900.0,
+        time_func: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._registry = registry
         self._client = client
+        self._token_service = token_service
+        self._namespace = namespace
+        self._stale_max_age_s = stale_max_age_s
+        self._time_func = time_func
         self._routes: dict[str, Route] = {}
+        self._last_tools: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     @property
     def routes(self) -> dict[str, Route]:
@@ -60,6 +83,14 @@ class ToolsAggregator:
         """Resolve an exposed (possibly namespaced) tool name for tools/call."""
         return self._routes.get(exposed_name)
 
+    async def service_headers(self, server: ServerRecord) -> dict[str, str] | None:
+        """Gateway service identity for a protected server (None when not needed)."""
+        service = self._token_service
+        if service is None or not service.configured or not server.audience:
+            return None
+        token = await service.service_token(server.audience, list(server.scopes_read))
+        return {"authorization": f"Bearer {token}"}
+
     # ------------------------------------------------------------------ public --
     async def aggregate(self) -> AggregatedTools:
         servers = self._registry.enabled_servers()
@@ -68,11 +99,11 @@ class ToolsAggregator:
             return_exceptions=True,
         )
 
-        ok_pairs: list[tuple[ServerRecord, list[dict[str, Any]]]] = []
+        per_server: dict[str, list[dict[str, Any]]] = {}
         servers_ok: list[str] = []
         servers_failed: dict[str, str] = {}
 
-        for server, result in zip(servers, raw_results):
+        for server, result in zip(servers, raw_results, strict=True):
             if isinstance(result, BaseException):
                 reason = self._sanitize_reason(result)
                 failures = self._registry.mark_failure(server.name)
@@ -82,15 +113,36 @@ class ToolsAggregator:
                     consecutive_failures=failures,
                 )
                 servers_failed[server.name] = reason
+                last = self._last_tools.get(server.name)
+                if last is not None and self._time_func() - last[0] <= self._stale_max_age_s:
+                    per_server[server.name] = last[1]
             else:
-                ok_pairs.append((server, result))
+                per_server[server.name] = result
+                self._last_tools[server.name] = (self._time_func(), result)
                 servers_ok.append(server.name)
-                self._registry.mark_success(
-                    server.name,
-                    [str(t.get("name", "")) for t in result if isinstance(t, dict) and t.get("name")],
-                )
+                self._registry.mark_success(server.name, [str(t["name"]) for t in result])
 
-        tools_out, routes = self._build_namespaced_tools(ok_pairs)
+        return self.publish_view(per_server, servers_ok, servers_failed)
+
+    def publish_view(
+        self,
+        per_server: dict[str, list[dict[str, Any]]],
+        servers_ok: list[str],
+        servers_failed: dict[str, str],
+    ) -> AggregatedTools:
+        """Build the exposed list and route map from per-server tool lists.
+
+        Also used by follower pods to adopt the list fetched by the leader.
+        """
+        for name in servers_ok:
+            if name in per_server:
+                self._last_tools[name] = (self._time_func(), per_server[name])
+        pairs = [
+            (server, per_server[server.name])
+            for server in self._registry.enabled_servers()
+            if server.name in per_server
+        ]
+        tools_out, routes = self._build_namespaced_tools(pairs)
         # atomic swap of the route map (single rebind)
         self._routes = routes
 
@@ -99,49 +151,62 @@ class ToolsAggregator:
             routes=routes,
             servers_ok=servers_ok,
             servers_failed=servers_failed,
+            per_server=per_server,
         )
 
     # --------------------------------------------------------------- internals --
     async def _fetch_tools(self, server: ServerRecord) -> list[dict[str, Any]]:
         """Fetch ``tools/list`` from one server (idempotent → retry allowed)."""
         payload = {"jsonrpc": "2.0", "id": f"agg-{server.name}", "method": "tools/list"}
-        data = await self._client.call(server, payload, allow_retry=True)
+        data = await self._client.call(
+            server,
+            payload,
+            allow_retry=True,
+            extra_headers=await self.service_headers(server),
+            principal=SERVICE_PRINCIPAL,
+        )
 
-        if not isinstance(data, dict):
-            raise UpstreamBadResponseError(
-                "Upstream MCP server returned a malformed tools/list response",
-                target_server=server.name,
-                url=str(server.url),
-            )
-        if "error" in data and "result" not in data:
+        if "error" in data:
             raise UpstreamBadResponseError(
                 "Upstream MCP server returned a JSON-RPC error for tools/list",
                 target_server=server.name,
                 url=str(server.url),
             )
 
-        result = data.get("result") or {}
-        tools = result.get("tools", []) if isinstance(result, dict) else []
+        result = data.get("result")
+        tools = result.get("tools", []) if isinstance(result, dict) else None
         if not isinstance(tools, list):
             raise UpstreamBadResponseError(
                 "Upstream MCP server returned a malformed tools/list response",
                 target_server=server.name,
                 url=str(server.url),
             )
-        return [t for t in tools if isinstance(t, dict) and t.get("name")]
+        return [
+            t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]
+        ]
 
     def _build_namespaced_tools(
-        self, ok_pairs: list[tuple[ServerRecord, list[dict[str, Any]]]]
+        self, pairs: list[tuple[ServerRecord, list[dict[str, Any]]]]
     ) -> tuple[list[dict[str, Any]], dict[str, Route]]:
-        """Merge tools and namespace colliding names as ``<server>_<tool>``."""
-        counts = Counter(str(t["name"]) for _, tools in ok_pairs for t in tools)
+        """Merge tools under stable names; duplicates are dropped and logged."""
+        counts = Counter(name for _, tools in pairs for name in {str(t["name"]) for t in tools})
+        prefix_all = self._namespace == "always" and len(self._registry.enabled_servers()) > 1
 
         tools_out: list[dict[str, Any]] = []
         routes: dict[str, Route] = {}
-        for server, raw_tools in ok_pairs:
+        for server, raw_tools in pairs:
             for tool in raw_tools:
                 original = str(tool["name"])
-                exposed = f"{server.name}_{original}" if counts[original] > 1 else original
+                prefixed = prefix_all or counts[original] > 1
+                exposed = f"{server.name}_{original}" if prefixed else original
+                if exposed in routes:
+                    logger.error(
+                        "aggregate.duplicate_tool",
+                        tool=exposed,
+                        target_server=server.name,
+                        kept_server=routes[exposed][0],
+                    )
+                    continue
                 tools_out.append({**tool, "name": exposed})
                 routes[exposed] = (server.name, original)
         return tools_out, routes
@@ -149,6 +214,8 @@ class ToolsAggregator:
     @staticmethod
     def _sanitize_reason(exc: BaseException) -> str:
         """Client-safe failure reason (no URLs / exception internals)."""
+        if isinstance(exc, TokenExchangeError):
+            return "authorization failed"
         if isinstance(exc, UpstreamTimeoutError):
             return "timed out"
         if isinstance(exc, UpstreamNetworkError):

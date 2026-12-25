@@ -33,17 +33,29 @@
 | `MCP_GW_CIRCUIT_FAILURE_THRESHOLD` | `5` | Отказов до открытия circuit breaker'а (per server). |
 | `MCP_GW_CIRCUIT_RECOVERY_TIMEOUT_S` | `30.0` | Окно до полуоткрытия breaker'а. |
 | `MCP_GW_MAX_PAYLOAD_BYTES` | `1048576` | Максимум тела JSON-RPC запроса (DoS guard, 413). |
+| `MCP_GW_DOWNSTREAM_TOTAL_TIMEOUT_S` | `30` | Общий срок одного вызова сервера вместе с повторами. |
+| `MCP_GW_DOWNSTREAM_MAX_RESPONSE_BYTES` | `10485760` | Максимум ответа сервера (JSON или SSE). |
+
+### Сессии и rate limit
+
+| Переменная | Default | Описание |
+|------------|---------|----------|
+| `MCP_GW_SESSION_SECRET` | `""` | Ключ подписи `Mcp-Session-Id`, общий для всех подов. Пусто — производный от client secret, иначе случайный. |
+| `MCP_GW_RATE_LIMIT_REQUESTS` | `0` | Запросов за окно на (пользователь, сервер); 0 — выключено. |
+| `MCP_GW_RATE_LIMIT_WINDOW_S` | `60` | Длина окна. |
 
 ### Auth (OAuth 2.1 resource server)
 
 | Переменная | Default | Описание |
 |------------|---------|----------|
 | `MCP_GW_AUTH_ENABLED` | `true` | Включить JWT-auth middleware. |
-| `MCP_GW_JWT_ISSUER` | `""` | Ожидаемый claim `iss` (пусто — проверка отключена). |
+| `MCP_GW_JWT_ISSUER` | `""` | Ожидаемый claim `iss`; обязателен при включённом auth. |
 | `MCP_GW_JWT_AUDIENCE` | `mcp-gateway` | Ожидаемый claim `aud`. |
 | `MCP_GW_JWKS_URL` | `""` | JWKS-эндпоинт IdP. |
 | `MCP_GW_JWKS_CACHE_TTL_S` | `300` | TTL кэша JWKS. |
-| `MCP_GW_JWT_ALGORITHMS` | `["RS256"]` | Допустимые алгоритмы подписи (JSON-список). |
+| `MCP_GW_JWT_ALGORITHMS` | `["RS256"]` | Допустимые алгоритмы подписи (только асимметричные). |
+| `MCP_GW_JWKS_MIN_REFRESH_INTERVAL_S` | `30` | Пауза между внеочередными загрузками JWKS. |
+| `MCP_GW_JWKS_MAX_STALE_S` | `3600` | Сколько старые ключи действуют при недоступном IdP. |
 
 ### Token exchange (RFC 8693)
 
@@ -55,12 +67,35 @@
 | `MCP_GW_TE_CLIENT_SECRET` | — | Client secret: **только env / K8s Secret**, не логируется. |
 | `MCP_GW_TE_CACHE_TTL_S` | `60` | TTL кэша обменных токенов (потолок: expires_in − 30s skew). |
 | `MCP_GW_TE_TIMEOUT_S` | `5.0` | HTTP-таймаут к token endpoint. |
+| `MCP_GW_TE_CACHE_MAX_ENTRIES` | `10000` | Размер LRU-кэша обменных токенов. |
 
 ### Readiness и реестр серверов
 
 | Переменная | Default | Описание |
 |------------|---------|----------|
 | `MCP_GW_READINESS_PROBE_TTL_S` | `5` | TTL кэша downstream-пробы `/readyz`. |
+| `MCP_GW_READINESS_WAIT_S` | `0.4` | Сколько `/readyz` ждёт идущую пробу. |
+| `MCP_GW_TOOL_CACHE_ENABLED` | `true` | Кэшировать `tools/list`. |
+| `MCP_GW_TOOL_CACHE_TTL_S` | `300` | TTL локального кэша. |
+| `MCP_GW_TOOL_CACHE_REFRESH_INTERVAL_S` | `60` | Период фонового обновления; пока какой-то сервер не отвечает — каждые 5 с. |
+| `MCP_GW_TOOL_CACHE_TTL` | `300` | TTL общего кэша в Redis. |
+| `MCP_GW_TOOL_NAMESPACE` | `always` | `always` — `<server>_<tool>` при нескольких серверах; `collision` — только при совпадении имён. |
+| `MCP_GW_TOOL_STALE_MAX_AGE_S` | `900` | Сколько остаются в списке инструменты отказавшего сервера. |
+| `MCP_GW_ADMIN_TOKEN` | `""` | `X-Admin-Token`; пусто — админ-эндпоинт отключён. |
+
+### State store
+
+| Переменная | Default | Описание |
+|------------|---------|----------|
+| `MCP_GW_STATE_STORE_MODE` | `memory` | `memory` или `redis`. |
+| `MCP_GW_REDIS_URL` | — | Обязателен в redis-режиме. |
+| `MCP_GW_REDIS_PASSWORD` | `""` | Пароль Redis. |
+| `MCP_GW_REDIS_SOCKET_TIMEOUT_S` / `_CONNECT_TIMEOUT_S` | `2.0` | Таймауты Redis. |
+| `MCP_GW_REDIS_HEALTH_CHECK_INTERVAL_S` | `15` | Проверка соединения. |
+| `MCP_GW_REDIS_KEY_PREFIX` | `mcp-gw:` | Префикс ключей. |
+| `MCP_GW_REDIS_LOCK_TTL` | `30` | TTL блокировок по умолчанию. |
+| `MCP_GW_LEADER_ELECTION_ENABLED` | `true` | Только лидер опрашивает серверы. |
+| `MCP_GW_POD_ID` | hostname+uuid | Идентификатор пода. |
 | `MCP_GW_MCP_SERVERS` | `[]` | JSON-список серверов (см. ниже). |
 
 #### Поля элемента `MCP_GW_MCP_SERVERS`
@@ -80,23 +115,11 @@
 | `audience` | str | Audience обменного токена; **пусто — exchange для сервера отключён**. |
 | `scopes_read` / `scopes_write` | list | Scopes обмена: GET/HEAD-эквивалент → read, остальное → write. Зеркалят `services.yaml` mcp-server. |
 
-## services.yaml (per-service политики)
+## services.yaml
 
-Человекочитаемое представление политик (ConfigMap шлюза / `MCP_SERVICES_CONFIG_PATH`
-mcp-server). Секретов не содержит по определению:
-
-| Поле | Описание |
-|------|----------|
-| `name` | Имя сервиса. |
-| `base_url` / `url` | Базовый URL внутреннего сервиса / MCP-сервера. |
-| `audience` | Audience обменного токена (`api://<service>`). |
-| `spec_path` / `spec_url` | Пinned OpenAPI-спека (файл в образе) или URL. |
-| `scopes_read` / `scopes_write` | Scopes по типу операции. |
-| `api_version` | Скрытый заголовок `X-API-Version`. |
-| `timeout`, `max_retries` | Таймаут и ретраи вызова сервиса (mcp-server). |
-| `rate_limit_per_minute` | Override rate limiter'а mcp-server. |
-| `cb_failure_threshold`, `cb_recovery_seconds` | Circuit breaker mcp-server'а. |
-| `expose_destructive` | Публиковать ли DELETE как tool (default `false`). |
+Шлюз этот файл не читает: политики задаются в `MCP_GW_MCP_SERVERS`. `services.yaml`
+относится к [mcp-server](https://github.com/mvtataurov-tech/mcp-server); `audience` и scopes
+в нём должны совпадать с реестром шлюза.
 
 ## Helm values → окружение
 
@@ -106,8 +129,10 @@ mcp-server). Секретов не содержит по определению:
 | `config.downstream*` / `retry*` / `circuit*` / `maxPayloadBytes` | соответствующие `MCP_GW_DOWNSTREAM_*`, `MCP_GW_RETRY_*`, `MCP_GW_CIRCUIT_*`, `MCP_GW_MAX_PAYLOAD_BYTES` |
 | `config.auth.*` | `MCP_GW_AUTH_ENABLED`, `MCP_GW_JWT_ISSUER`, `MCP_GW_JWT_AUDIENCE`, `MCP_GW_JWKS_URL`, `MCP_GW_JWKS_CACHE_TTL_S` |
 | `config.tokenExchange.*` | `MCP_GW_TOKEN_EXCHANGE_ENABLED`, `MCP_GW_IDP_TOKEN_URL`, `MCP_GW_TE_CLIENT_ID`, `MCP_GW_TE_CACHE_TTL_S`, `MCP_GW_TE_TIMEOUT_S` |
-| `secret.teClientSecret` / `secret.existingSecret` | `MCP_GW_TE_CLIENT_SECRET` (secretKeyRef) |
-| `config.mcpServers` | `MCP_GW_MCP_SERVERS` + ConfigMap `services.yaml` |
+| `config.toolNamespace`, `config.rateLimit.*` | `MCP_GW_TOOL_NAMESPACE`, `MCP_GW_RATE_LIMIT_*` |
+| `stateStore.mode`, `redis.*`, `leaderElection.enabled` | `MCP_GW_STATE_STORE_MODE`, `MCP_GW_REDIS_URL`, `MCP_GW_LEADER_ELECTION_ENABLED` |
+| `secret.*` / `secret.existingSecret` | `MCP_GW_TE_CLIENT_SECRET`, `MCP_GW_ADMIN_TOKEN`, `MCP_GW_SESSION_SECRET`, `MCP_GW_REDIS_PASSWORD` |
+| `config.mcpServers` | `MCP_GW_MCP_SERVERS` |
 
 ### Secret в продакшене
 

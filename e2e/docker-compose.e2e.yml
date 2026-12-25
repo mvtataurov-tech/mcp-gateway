@@ -100,4 +100,4 @@ services:
       mock-idp:
         condition: service_healthy
       mcp-server:
-        condition: service_started
+        condition: service_healthy

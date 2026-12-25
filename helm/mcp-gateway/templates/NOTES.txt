@@ -1,13 +1,11 @@
-{{- /* multiPodWarning печатается через sprig `warn` при helm lint/install. */}}
-{{- include "mcp-gateway.multiPodWarning" . }}
 mcp-gateway {{ .Chart.Name }} установлен в namespace: {{ .Release.Namespace }}
 
 Сторадж состояния (multi-pod режим):
   mode: {{ .Values.stateStore.mode | upper }}
 {{- if eq .Values.stateStore.mode "redis" }}
-  Redis URL: {{ include "mcp-gateway.redisUrl" . }}
+  Redis URL: {{ include "mcp-gateway.redisUrl" . | regexReplaceAll "://[^/]*@" "://***@" }}
 {{- if .Values.redis.enabled }}
-  Встроенный Redis: deploy/{{ .Chart.Name }}-redis
+  Встроенный Redis: deploy/{{ .Chart.Name }}-redis-store
 {{- end }}
 {{- if .Values.leaderElection.enabled }}
   Leader election: включена (identity из metadata.name пода)
@@ -15,10 +13,10 @@ mcp-gateway {{ .Chart.Name }} установлен в namespace: {{ .Release.Nam
   Leader election: выключена
 {{- end }}
 {{- else }}
-{{- if gt (int .Values.replicaCount) 1 }}
-  ВНИМАНИЕ: memory-режим при replicaCount={{ .Values.replicaCount }} — поды держат
-  независимые реестры. Для production включите stateStore.mode=redis
-  (docs/ADMIN_GUIDE.md §8 «Многоподовой режим»). helm lint печатает тот же warning.
+{{- if or (gt (int .Values.replicaCount) 1) (and .Values.autoscaling.enabled (gt (int .Values.autoscaling.minReplicas) 1)) }}
+  ВНИМАНИЕ: memory-режим при нескольких репликах — кэш, rate limit и circuit
+  breaker у каждого пода свои. Для production включите stateStore.mode=redis
+  (docs/ADMIN_GUIDE.md §8 «Многоподовой режим»).
 {{- end }}
 {{- end }}
 
@@ -35,10 +33,11 @@ mcp-gateway {{ .Chart.Name }} установлен в namespace: {{ .Release.Nam
 {{- end }}
 
 Конфигурация:
-  ConfigMap {{ .Chart.Name }} → /etc/mcp-gateway/services.yaml (per-service политики обмена)
+  Серверы и политики обмена — MCP_GW_MCP_SERVERS (values: config.mcpServers)
 {{- if or .Values.secret.create .Values.secret.existingSecret }}
-  Secret    {{ .Values.secret.existingSecret | default .Chart.Name }} → MCP_GW_TE_CLIENT_SECRET
+  Secret {{ include "mcp-gateway.secretName" . }}: te-client-secret, admin-token,
+  session-secret, redis-password. Без admin-token админ-эндпоинт отключён.
 {{- else }}
-  ВНИМАНИЕ: secret выключен и MCP_GW_TE_CLIENT_SECRET не задан — token exchange
-  с client-secret auth будет падать. Задайте secret.existingSecret или создайте Secret вручную.
+  ВНИМАНИЕ: secret выключен — token exchange, админ-эндпоинт и общий ключ сессий
+  не настроены. Задайте secret.existingSecret или secret.create=true.
 {{- end }}

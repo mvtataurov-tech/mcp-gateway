@@ -83,11 +83,15 @@ class FakeIdp:
     def __init__(self, *, status: int = 200, body: dict[str, Any] | None = None) -> None:
         self.requests: list[httpx.Request] = []
         self.status = status
-        self.body = body if body is not None else {
-            "access_token": "exchanged-token-1",
-            "token_type": "Bearer",
-            "expires_in": 3600,
-        }
+        self.body = (
+            body
+            if body is not None
+            else {
+                "access_token": "exchanged-token-1",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }
+        )
 
     @property
     def transport(self) -> httpx.MockTransport:
@@ -117,7 +121,9 @@ class DownstreamRecorder:
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         body = _json.loads(request.content)
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"ok": True}})
+        return httpx.Response(
+            200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"ok": True}}
+        )
 
     @property
     def last_authorization(self) -> str | None:
@@ -144,7 +150,12 @@ def build_exchange_app(idp: FakeIdp | None = None, **settings_overrides: Any):
 
 
 def call_payload(name: str = "get_invoice") -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": {}}}
+    return {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": {}},
+    }
 
 
 def billing_headers(token: str | None) -> dict[str, str]:
@@ -154,7 +165,9 @@ def billing_headers(token: str | None) -> dict[str, str]:
     return headers
 
 
-def make_service(idp: FakeIdp | None = None, **overrides: Any) -> tuple[TokenExchangeService, FakeIdp]:
+def make_service(
+    idp: FakeIdp | None = None, **overrides: Any
+) -> tuple[TokenExchangeService, FakeIdp]:
     settings = exchange_settings(**overrides)
     idp = idp or FakeIdp()
     return TokenExchangeService(settings, transport=idp.transport), idp
@@ -167,11 +180,15 @@ class TestScopePolicy:
     def test_get_and_head_map_to_read_scopes(self):
         assert scopes_for_method("GET", ["billing.read"], ["billing.write"]) == ["billing.read"]
         assert scopes_for_method("HEAD", ["billing.read"], ["billing.write"]) == ["billing.read"]
-        assert scopes_for_method("get", ["billing.read"], ["billing.write"]) == ["billing.read"]  # case-insensitive
+        assert scopes_for_method("get", ["billing.read"], ["billing.write"]) == [
+            "billing.read"
+        ]  # case-insensitive
 
     def test_other_methods_map_to_write_scopes(self):
         for method in ("POST", "PUT", "PATCH", "DELETE"):
-            assert scopes_for_method(method, ["billing.read"], ["billing.write"]) == ["billing.write"]
+            assert scopes_for_method(method, ["billing.read"], ["billing.write"]) == [
+                "billing.write"
+            ]
 
     def test_effective_http_method_mapping(self):
         assert effective_http_method("tools/list") == "GET"
@@ -184,7 +201,10 @@ class TestScopePolicy:
         assert effective_http_method("custom/method") == "POST"
 
     def test_agent_granted_scopes_parsing(self):
-        assert agent_granted_scopes({"scope": "billing.read billing.write"}) == {"billing.read", "billing.write"}
+        assert agent_granted_scopes({"scope": "billing.read billing.write"}) == {
+            "billing.read",
+            "billing.write",
+        }
         assert agent_granted_scopes({"scp": ["crm.read", "crm.write"]}) == {"crm.read", "crm.write"}
         assert agent_granted_scopes({}) == set()
         assert agent_granted_scopes({"scope": 42}) == set()  # garbage claim type
@@ -192,7 +212,9 @@ class TestScopePolicy:
     def test_missing_required_scopes(self):
         claims = {"scope": "billing.read"}
         assert missing_required_scopes(claims, ["billing.read"]) == []
-        assert missing_required_scopes(claims, ["billing.read", "billing.write"]) == ["billing.write"]
+        assert missing_required_scopes(claims, ["billing.read", "billing.write"]) == [
+            "billing.write"
+        ]
         assert missing_required_scopes({}, ["billing.write"]) == ["billing.write"]
 
 
@@ -232,7 +254,9 @@ class TestTokenExchangeService:
         service, idp = make_service()
         await service.exchange("agent-jwt-1", "api://billing", ["billing.read"])
         await service.exchange("agent-jwt-1", "api://crm", ["crm.read"])  # different audience
-        await service.exchange("agent-jwt-1", "api://billing", ["billing.write"])  # different scopes
+        await service.exchange(
+            "agent-jwt-1", "api://billing", ["billing.write"]
+        )  # different scopes
         assert len(idp.requests) == 3
 
     async def test_idp_client_error_raises_sanitized_error(self):
@@ -262,7 +286,10 @@ class TestTokenExchangeService:
     async def test_missing_access_token_in_response(self):
         settings = exchange_settings()
         service = TokenExchangeService(
-            settings, transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"token_type": "Bearer"}))
+            settings,
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, json={"token_type": "Bearer"})
+            ),
         )
         with pytest.raises(TokenExchangeError) as exc_info:
             await service.exchange("agent-jwt-1", "api://billing", [])
@@ -271,7 +298,8 @@ class TestTokenExchangeService:
     async def test_non_json_body_maps_to_error(self):
         settings = exchange_settings()
         service = TokenExchangeService(
-            settings, transport=httpx.MockTransport(lambda req: httpx.Response(200, text="not-json"))
+            settings,
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, text="not-json")),
         )
         with pytest.raises(TokenExchangeError) as exc_info:
             await service.exchange("agent-jwt-1", "api://billing", [])
@@ -437,4 +465,6 @@ class TestTokenExchangeFlow:
             for entry in logs:
                 rendered = _json.dumps(entry, default=str)
                 for needle in needles:
-                    assert needle not in rendered, f"leaked {needle!r} in log event {entry.get('event')}"
+                    assert (
+                        needle not in rendered
+                    ), f"leaked {needle!r} in log event {entry.get('event')}"

@@ -2,27 +2,23 @@
 
 Key layout (all namespaced under ``settings.redis_key_prefix``)::
 
-    {prefix}registry            HASH   field=service_name → ServerRecord JSON
     {prefix}tools:{server}      STRING tools JSON, TTL via SETEX
     {prefix}ratelimit:{key}     ZSET   member=request_id, score=timestamp
     {prefix}lock:{name}         STRING owner token via SET NX EX
     {prefix}events              PUB/SUB cross-pod notifications channel
 
 Cross-pod synchronisation (week 13):
-  * every write publishes an event on ``{prefix}events`` —
-    ``{"type": "registry_changed", "service": ...}`` / ``{"type":
-    "cache_invalidated", "server": ...}``;
-  * each pod subscribes at startup and keeps **local in-memory mirrors** of
-    the registry and tool cache, refreshed by events (and by successful reads);
+  * ``invalidate_tool_cache`` publishes ``{"type": "cache_invalidated",
+    "server": ...}`` on ``{prefix}events``;
+  * each pod subscribes at startup and keeps a **local in-memory mirror** of the
+    tool cache for degraded reads;
   * the pubsub pump reconnects on connection drops with exponential backoff.
-
 Degradation matrix when Redis is unreachable (the gateway must not fall over):
 
   ============================  ==========================================
   operation                     behaviour
   ============================  ==========================================
-  registry / tool-cache reads   fallback to the local mirror (synced via
-                                pub/sub before the outage)
+  tool-cache reads              fallback to the local mirror
   writes                        mirrored locally, Redis write swallowed
   rate limit                    **fail-open** + ERROR alert (a limiter outage
                                 must not brown out the gateway)
@@ -34,7 +30,8 @@ Degradation matrix when Redis is unreachable (the gateway must not fall over):
 Every failure is logged at ERROR and counted in ``redis_errors_total{operation}``.
 
 Atomicity (Lua, EVALSHA with transparent EVAL fallback):
-  * rate limiting — :mod:`lua_scripts/rate_limit.lua`: prune + add + count;
+  * rate limiting — :mod:`lua_scripts/rate_limit.lua`: prune + count + add,
+    on the Redis clock;
   * lock release — :mod:`lua_scripts/release_lock.lua`: compare-and-delete on
     the owner token (a pod can never release a re-acquired foreign lock);
   * lock renewal — :mod:`lua_scripts/renew_lock.lua`: compare-token + EXPIRE
@@ -49,15 +46,17 @@ import inspect
 import json
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any
 
 import redis.asyncio as aioredis
 import structlog
 
 from core.config import Settings
+from core.logging import redact_url
 from core.observability import REDIS_ERRORS_TOTAL
-from core.state_store.base import Service, ToolList
+from core.state_store.base import ToolList
 
 logger = structlog.get_logger("mcp_gateway.state_store.redis")
 
@@ -74,7 +73,7 @@ class RedisStateStore:
 
     def __init__(
         self,
-        redis_client,
+        redis_client: Any,
         settings: Settings,
         *,
         sleeper: Sleeper = asyncio.sleep,
@@ -89,8 +88,7 @@ class RedisStateStore:
         self._sleeper = sleeper
         self._backoff_base_s = backoff_base_s
         self._backoff_max_s = backoff_max_s
-        # local mirrors: degraded-read fallback + fast reads
-        self._local_registry: dict[str, Service] = {}
+        # local mirror: degraded-read fallback
         self._local_tools: dict[str, tuple[float, ToolList]] = {}  # name → (expires_at, tools)
         self._lock_tokens: dict[str, str] = {}  # lock name → our owner token
         self._pump_tasks: list[asyncio.Task[None]] = []
@@ -101,18 +99,31 @@ class RedisStateStore:
         self._renew_lock_script = redis_client.register_script(RENEW_LOCK_LUA)
 
     @classmethod
-    async def create(cls, settings: Settings) -> "RedisStateStore":
+    async def create(cls, settings: Settings) -> RedisStateStore:
         """Build the store from settings and fail fast on an unreachable Redis.
 
         ``redis_url`` presence is validated by :func:`create_state_store`.
         """
-        client = aioredis.from_url(settings.redis_url, decode_responses=True)
-        store = cls(client, settings)
-        await client.ping()  # fail fast on a bad URL / unreachable instance
-        # Subscribe to the events channel at startup: local mirrors stay in sync
-        # with every other pod's writes for the whole lifetime of the process.
+        url = settings.redis_url or ""
+        try:
+            client = aioredis.from_url(
+                url,
+                decode_responses=True,
+                password=settings.redis_password or None,
+                socket_timeout=settings.redis_socket_timeout_s,
+                socket_connect_timeout=settings.redis_connect_timeout_s,
+                health_check_interval=settings.redis_health_check_interval_s,
+            )
+            store = cls(client, settings)
+            await client.ping()  # fail fast on a bad URL / unreachable instance
+        except Exception as exc:  # noqa: BLE001 — never let the URL reach the traceback
+            raise ConnectionError(
+                f"cannot connect to Redis at {redact_url(url)} ({type(exc).__name__})"
+            ) from None
+        # Subscribe to the events channel at startup: the local mirror follows
+        # other pods' invalidations for the whole lifetime of the process.
         await store.subscribe(store._events_channel, store._handle_event)
-        logger.info("state_store.redis.connected", url=str(settings.redis_url))
+        logger.info("state_store.redis.connected", url=redact_url(url))
         return store
 
     # ------------------------------------------------------ failure accounting --
@@ -120,45 +131,6 @@ class RedisStateStore:
         """Single funnel for Redis failures: metric + ERROR log."""
         REDIS_ERRORS_TOTAL.labels(operation=operation).inc()
         logger.error("state_store.redis.operation_failed", operation=operation, reason=str(exc))
-
-    # ------------------------------------------------------------- registry --
-    def _registry_key(self) -> str:
-        return f"{self._prefix}registry"
-
-    async def get_registry(self) -> dict[str, Service]:
-        try:
-            raw = await self._redis.hgetall(self._registry_key())
-        except Exception as exc:  # noqa: BLE001 — degraded read from the mirror
-            self._fail("get_registry", exc)
-            return dict(self._local_registry)
-        registry = {name: Service.model_validate_json(payload) for name, payload in raw.items()}
-        self._local_registry = registry  # refresh the mirror on every healthy read
-        return registry
-
-    async def set_service(self, service: Service) -> None:
-        self._local_registry[service.name] = service  # mirror first — survives a dead Redis
-        try:
-            await self._redis.hset(self._registry_key(), service.name, service.model_dump_json())
-        except Exception as exc:  # noqa: BLE001
-            self._fail("set_service", exc)
-        await self.publish(
-            self._events_channel,
-            json.dumps({"type": "registry_changed", "service": service.name}),
-        )
-
-    async def remove_service(self, name: str) -> None:
-        self._local_registry.pop(name, None)
-        removed = 0
-        try:
-            removed = await self._redis.hdel(self._registry_key(), name)
-        except Exception as exc:  # noqa: BLE001
-            self._fail("remove_service", exc)
-        if removed:
-            logger.debug("state_store.redis.service_removed", server=name)
-        await self.publish(
-            self._events_channel,
-            json.dumps({"type": "registry_changed", "service": name}),
-        )
 
     # ------------------------------------------------------------ tool cache --
     def _tools_key(self, server_name: str) -> str:
@@ -205,12 +177,11 @@ class RedisStateStore:
 
     # ------------------------------------------------------------ rate limit --
     async def check_rate_limit(self, key: str, limit: int, window: int) -> bool:
-        """Atomic sliding-window counter (Lua: prune + add + count)."""
+        """Atomic sliding-window counter (Lua: prune + count + add)."""
         rl_key = f"{self._prefix}ratelimit:{key}"
-        now = time.time()
-        member = f"{now}-{uuid.uuid4().hex}"  # unique even for same-tick hits
+        member = uuid.uuid4().hex  # unique even for same-tick hits
         try:
-            _, allowed = await self._rate_limit_script(keys=[rl_key], args=[now, window, limit, member])
+            _, allowed = await self._rate_limit_script(keys=[rl_key], args=[window, limit, member])
             return bool(allowed)
         except Exception as exc:  # noqa: BLE001 — fail-open + alert
             self._fail("check_rate_limit", exc)
@@ -273,45 +244,50 @@ class RedisStateStore:
         except Exception as exc:  # noqa: BLE001
             self._fail("publish", exc)
 
-    async def subscribe(self, channel: str, callback: Callable) -> None:
+    async def subscribe(self, channel: str, callback: Callable[[str], object]) -> None:
         """Spawn a resilient pump task delivering ``channel`` messages to ``callback``."""
         task = asyncio.create_task(self._pump(channel, callback))
         self._pump_tasks.append(task)
 
-    async def _make_pubsub(self, channel: str):
+    async def _make_pubsub(self, channel: str) -> Any:
         pubsub = self._redis.pubsub(ignore_subscribe_messages=True)
         await pubsub.subscribe(channel)
         return pubsub
 
-    async def _pump(self, channel: str, callback: Callable) -> None:
+    async def _pump(self, channel: str, callback: Callable[[str], object]) -> None:
         """Deliver messages with reconnect-on-drop and exponential backoff.
 
-        A dropped connection surfaces either as an exception from ``listen()``
-        or as a clean iterator end; both paths fall through to the backoff sleep
-        and re-subscribe. The attempt counter resets on every delivered message.
+        A dropped connection surfaces as an exception from ``get_message()``;
+        the pump then sleeps with backoff and re-subscribes. The attempt counter
+        resets on every delivered message.
         """
         attempt = 0
         while not self._closing:
             pubsub = None
             try:
                 pubsub = await self._make_pubsub(channel)
-                async for message in pubsub.listen():
-                    if message.get("type") != "message":
-                        continue  # subscription confirmations & the like
+                while not self._closing:
+                    # polling with its own timeout: an idle channel must not trip
+                    # the socket timeout used for commands
+                    message = await pubsub.get_message(timeout=1.0)
+                    if message is None or message.get("type") != "message":
+                        continue
                     attempt = 0
                     result = callback(message["data"])
                     if inspect.isawaitable(result):
                         await result
             except Exception as exc:  # noqa: BLE001 — connection dropped / resubscribe failed
                 self._fail("pubsub", exc)
-                logger.warning("state_store.redis.pubsub_disconnected", channel=channel, reason=str(exc))
+                logger.warning(
+                    "state_store.redis.pubsub_disconnected", channel=channel, reason=str(exc)
+                )
             finally:
                 if pubsub is not None:
                     with contextlib.suppress(Exception):
                         await pubsub.aclose()
             if self._closing:
                 return
-            delay = min(self._backoff_base_s * (2 ** attempt), self._backoff_max_s)
+            delay = min(self._backoff_base_s * (2**attempt), self._backoff_max_s)
             attempt += 1
             logger.warning(
                 "state_store.redis.pubsub_reconnecting",
@@ -323,33 +299,19 @@ class RedisStateStore:
 
     # ------------------------------------------------- cross-pod event handling --
     async def _handle_event(self, data: str) -> None:
-        """Apply one ``{prefix}events`` payload to the local mirrors."""
+        """Apply one ``{prefix}events`` payload to the local mirror."""
         try:
             event = json.loads(data)
-        except (json.JSONDecodeError, TypeError):
+            kind = event.get("type")
+        except (ValueError, TypeError, AttributeError):
             logger.warning("state_store.redis.event_malformed", raw=str(data)[:120])
             return
-        kind = event.get("type")
-        if kind == "registry_changed":
-            await self._sync_service(event.get("service"))
-        elif kind == "cache_invalidated":
+        if kind == "cache_invalidated":
             server = event.get("server")
             self._local_tools.pop(server, None)
             logger.debug("state_store.redis.cache_invalidated_event", server=server)
         else:
             logger.debug("state_store.redis.event_ignored", type=kind)
-
-    async def _sync_service(self, name) -> None:
-        """Re-read one service from the registry hash into the local mirror."""
-        try:
-            payload = await self._redis.hget(self._registry_key(), name)
-        except Exception as exc:  # noqa: BLE001 — mirror stays stale until Redis returns
-            self._fail("sync_service", exc)
-            return
-        if payload is not None:
-            self._local_registry[name] = Service.model_validate_json(payload)
-        else:
-            self._local_registry.pop(name, None)  # the event was a removal
 
     # ---------------------------------------------------------------- health --
     async def is_healthy(self) -> bool:

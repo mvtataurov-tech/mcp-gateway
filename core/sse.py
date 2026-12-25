@@ -19,8 +19,34 @@ payloads:
 
 from __future__ import annotations
 
+import codecs
 import json
+import re
 from typing import Any
+
+# SSE allows exactly CR, LF and CRLF as line ends (not U+2028/U+2029/U+0085).
+_LINE_END = re.compile(r"\r\n|\r|\n")
+
+
+class SSELineSplitter:
+    """Turn raw body chunks into SSE lines, tolerant to splits inside CRLF or UTF-8."""
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8-sig")(errors="replace")
+        self._buffer = ""
+        self._skip_lf = False
+
+    def feed(self, chunk: bytes) -> list[str]:
+        text = self._decoder.decode(chunk)
+        if not text:
+            return []
+        if self._skip_lf and text.startswith("\n"):
+            text = text[1:]
+        # a trailing CR ends the line now; a following LF belongs to the same CRLF
+        self._skip_lf = text.endswith("\r")
+        parts = _LINE_END.split(self._buffer + text)
+        self._buffer = parts.pop()
+        return parts
 
 
 class SSEMessageParser:
@@ -49,9 +75,14 @@ class SSEMessageParser:
         self._data_lines.clear()
         try:
             message = json.loads(data)
-        except ValueError:
+        except (ValueError, RecursionError):
             return []  # non-JSON payload (heartbeat text, etc.) — skip
         return [message] if isinstance(message, dict) else []
+
+
+def is_response(message: dict[str, Any]) -> bool:
+    """True for a JSON-RPC response (not a notification or server request)."""
+    return "result" in message or "error" in message
 
 
 def extract_response_message(
@@ -60,15 +91,10 @@ def extract_response_message(
 ) -> dict[str, Any] | None:
     """Pick the JSON-RPC response from collected SSE messages.
 
-    Preference order: exact ``id`` match → first message carrying
-    ``result``/``error`` (notifications without either are skipped).
+    With a ``request_id`` only the exact match counts: a response addressed to
+    another request is never substituted.
     """
-    fallback: dict[str, Any] | None = None
     for message in messages:
-        if "result" not in message and "error" not in message:
-            continue  # notification / server-initiated message
-        if request_id is not None and message.get("id") == request_id:
+        if is_response(message) and (request_id is None or message.get("id") == request_id):
             return message
-        if fallback is None:
-            fallback = message
-    return fallback
+    return None

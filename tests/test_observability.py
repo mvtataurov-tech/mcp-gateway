@@ -18,7 +18,7 @@ from main import create_app
 from services.aggregator import ToolsAggregator
 from services.downstream_client import DownstreamClient
 from tests.conftest import make_settings
-from tests.test_auth import ScriptedJwksFetcher, jwks_document
+from tests.test_auth import ScriptedJwksFetcher
 
 TRACEPARENT_RE = re.compile(r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f0-9]{2}$")
 
@@ -33,7 +33,9 @@ def _fresh_tracer_provider():
 
 def echo_handler(request: httpx.Request) -> httpx.Response:
     body = _json.loads(request.content)
-    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"echo": body["method"]}})
+    return httpx.Response(
+        200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"echo": body["method"]}}
+    )
 
 
 def build(handler=echo_handler, *, jwks_fetcher=None, **settings_overrides):
@@ -70,7 +72,11 @@ class TestTracing:
             return echo_handler(request)
 
         tc, _, exporter = build(handler)
-        resp = tc.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"x-mcp-server": "fs"})
+        resp = tc.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            headers={"x-mcp-server": "fs"},
+        )
 
         assert resp.status_code == 200
         traceparent = seen_headers[0].get("traceparent")
@@ -94,7 +100,11 @@ class TestTracing:
 class TestMetrics:
     def test_metrics_endpoint_exposes_counters_histogram_and_cb_state(self):
         tc, client, _ = build()
-        tc.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"x-mcp-server": "fs"})
+        tc.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            headers={"x-mcp-server": "fs"},
+        )
         tc.get("/healthz")
 
         body = tc.get("/metrics").text

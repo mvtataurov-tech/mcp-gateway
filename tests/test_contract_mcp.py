@@ -15,6 +15,7 @@ import json as _json
 from typing import Any
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from core.config import MCPServerConfig, Settings
@@ -67,7 +68,9 @@ def build_gateway(
     return tc, client
 
 
-def single_gateway(mock: MockMCPServer, **settings_overrides: Any) -> tuple[TestClient, DownstreamClient]:
+def single_gateway(
+    mock: MockMCPServer, **settings_overrides: Any
+) -> tuple[TestClient, DownstreamClient]:
     return build_gateway({"billing": mock}, {"billing": BILLING_URL}, **settings_overrides)
 
 
@@ -101,11 +104,20 @@ class TestStreamableHttpContract:
 
         assert resp.status_code == 200
         tools = resp.json()["result"]["tools"]
-        assert {t["name"] for t in tools} == {"search_operations", "describe_operation", "invoke_operation"}
+        assert {t["name"] for t in tools} == {
+            "search_operations",
+            "describe_operation",
+            "invoke_operation",
+        }
 
     def test_initialize_passthrough_protocol_version(self):
         tc, _ = single_gateway(MockMCPServer())
-        resp = tc.post("/mcp", json=rpc("initialize", params={"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}))
+        resp = tc.post(
+            "/mcp",
+            json=rpc(
+                "initialize", params={"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}
+            ),
+        )
 
         result = resp.json()["result"]
         assert result["protocolVersion"] == PROTOCOL_VERSION
@@ -163,12 +175,12 @@ class TestSSEDisconnectHandling:
 
         result = resp.json()["result"]
         # healthy crm still contributes; broken billing is reported as degraded.
-        # Namespacing applies only among successful servers — with billing down
-        # there are no collisions, so crm tools keep their original names.
+        # Names stay stable while billing is down: prefixes depend on the number
+        # of configured servers, not on who answered this time.
         assert {t["name"] for t in result["tools"]} == {
-            "search_operations",
-            "describe_operation",
-            "invoke_operation",
+            "crm_search_operations",
+            "crm_describe_operation",
+            "crm_invoke_operation",
         }
         assert set(result["_gateway_meta"]["degraded_servers"]) == {"billing"}
 
@@ -177,44 +189,59 @@ class TestSSEDisconnectHandling:
 # Session id propagation (X-MCP-Session-Id / Mcp-Session-Id)
 # --------------------------------------------------------------------------- #
 class TestSessionIdPropagation:
-    def test_session_id_captured_and_forwarded_on_subsequent_calls(self):
-        mock = MockMCPServer(session_header="mcp-session-id")  # MCP-spec name
-        tc, client = single_gateway(mock)
+    """Downstream session ids travel through the agent, wrapped by the gateway."""
 
-        tc.post("/mcp", json=rpc("ping"))  # first call: no session known yet
+    @pytest.mark.parametrize("header", ["mcp-session-id", "x-mcp-session-id"])
+    def test_session_is_wrapped_and_forwarded_back(self, header):
+        mock = MockMCPServer(session_header=header)
+        tc, _ = single_gateway(mock)
+
+        first = tc.post("/mcp", json=rpc("initialize"))
+        wrapped = first.headers["mcp-session-id"]
+        assert wrapped.startswith("gw1.") and "mock-session-1" not in wrapped
         assert "mcp-session-id" not in mock.calls[0]["headers"]
-        assert client.session_id("billing") == "mock-session-1"
 
-        tc.post("/mcp", json=rpc("ping"))  # second call: session echoed back
-        headers = mock.calls[1]["headers"]
+        tc.post("/mcp", json=rpc("ping"), headers={"mcp-session-id": wrapped})
+        headers = mock.calls[-1]["headers"]
         assert headers["mcp-session-id"] == "mock-session-1"
         assert headers["x-mcp-session-id"] == "mock-session-1"  # forwarded under both names
 
-    def test_x_mcp_session_id_header_also_captured(self):
-        mock = MockMCPServer(session_header="x-mcp-session-id")  # gateway/proxy convention
-        tc, client = single_gateway(mock)
+    def test_no_session_is_reused_for_a_caller_that_has_none(self):
+        mock = MockMCPServer()
+        tc, _ = single_gateway(mock)
 
+        tc.post("/mcp", json=rpc("initialize"))
         tc.post("/mcp", json=rpc("ping"))
-        assert client.session_id("billing") == "mock-session-1"
 
-        tc.post("/mcp", json=rpc("ping"))
-        headers = mock.calls[1]["headers"]
-        assert headers["x-mcp-session-id"] == "mock-session-1"
-        assert headers["mcp-session-id"] == "mock-session-1"
+        assert "mcp-session-id" not in mock.calls[-1]["headers"]
 
-    def test_sessions_are_per_server(self):
+    def test_session_of_one_server_is_not_sent_to_another(self):
         billing = MockMCPServer(session_id="sess-billing")
         crm = MockMCPServer(session_id="sess-crm")
-        tc, client = build_gateway(
+        tc, _ = build_gateway(
             {"billing": billing, "crm": crm},
             {"billing": BILLING_URL, "crm": CRM_URL},
         )
+        wrapped = tc.post(
+            "/mcp", json=rpc("initialize"), headers={"x-mcp-server": "billing"}
+        ).headers["mcp-session-id"]
 
-        tc.post("/mcp", json=rpc("ping"), headers={"x-mcp-server": "billing"})
-        tc.post("/mcp", json=rpc("ping"), headers={"x-mcp-server": "crm"})
+        tc.post(
+            "/mcp", json=rpc("ping"), headers={"x-mcp-server": "crm", "mcp-session-id": wrapped}
+        )
 
-        assert client.session_id("billing") == "sess-billing"
-        assert client.session_id("crm") == "sess-crm"
+        assert "mcp-session-id" not in crm.calls[-1]["headers"]
+
+    def test_forged_session_is_answered_with_404(self):
+        mock = MockMCPServer()
+        tc, _ = single_gateway(mock)
+        mock.calls.clear()
+
+        resp = tc.post("/mcp", json=rpc("ping"), headers={"mcp-session-id": "gw1.YQ.Yg.forged"})
+
+        assert resp.status_code == 404
+        assert resp.json()["error"]["code"] == -32002
+        assert mock.calls == []
 
 
 # --------------------------------------------------------------------------- #
@@ -249,7 +276,9 @@ class TestNamespacedToolRouting:
 
         # 1) aggregation populates the namespace map (all three names collide)
         list_resp = tc.post("/mcp", json=rpc("tools/list"))
-        assert "billing_invoke_operation" in {t["name"] for t in list_resp.json()["result"]["tools"]}
+        assert "billing_invoke_operation" in {
+            t["name"] for t in list_resp.json()["result"]["tools"]
+        }
 
         # 2) tools/call with the namespaced name
         call_resp = tc.post(
@@ -257,7 +286,10 @@ class TestNamespacedToolRouting:
             json=rpc(
                 "tools/call",
                 req_id=2,
-                params={"name": "billing_invoke_operation", "arguments": {"operation_id": "get_invoice"}},
+                params={
+                    "name": "billing_invoke_operation",
+                    "arguments": {"operation_id": "get_invoice"},
+                },
             ),
         )
 
@@ -283,12 +315,18 @@ class TestNamespacedToolRouting:
             json=rpc(
                 "tools/call",
                 req_id=2,
-                params={"name": "crm_invoke_operation", "arguments": {"operation_id": "list_orders"}},
+                params={
+                    "name": "crm_invoke_operation",
+                    "arguments": {"operation_id": "list_orders"},
+                },
             ),
         )
 
         assert resp.status_code == 200
-        assert crm.tool_calls[-1] == {"name": "invoke_operation", "arguments": {"operation_id": "list_orders"}}
+        assert crm.tool_calls[-1] == {
+            "name": "invoke_operation",
+            "arguments": {"operation_id": "list_orders"},
+        }
         assert billing.tool_calls == []
 
 
@@ -312,7 +350,10 @@ class TestFailureSimulation:
 
         resp = tc.post(
             "/mcp",
-            json=rpc("tools/call", params={"name": "invoke_operation", "arguments": {"operation_id": "get_invoice"}}),
+            json=rpc(
+                "tools/call",
+                params={"name": "invoke_operation", "arguments": {"operation_id": "get_invoice"}},
+            ),
         )
 
         content_text = resp.json()["result"]["content"][0]["text"]

@@ -1,41 +1,34 @@
-"""E2E: многоподовой режим mcp-gateway (Redis state store + Pub/Sub-синхронизация).
+"""E2E: two real ``main:app`` pods sharing one Redis.
 
-Инфраструктура сценария:
-  * Redis                — testcontainers (redis:7-alpine);
-  * 2 mock MCP-сервера   — subprocess (tests/e2e/mock_server_app.py, свои порты);
-  * 2 пода mcp-gateway   — subprocess (tests/e2e/pod_entrypoint.py, свои порты,
-                           stateStore=redis, leader election включена).
+Infrastructure: Redis (testcontainers), two mock MCP servers and the gateway
+pods as subprocesses. Scenario (budget < 60 s):
+  1. both pods list the same namespaced tools and exactly one is the leader;
+  2. rate-limit counters are shared between the pods;
+  3. invalidation on the follower is followed by a fresh shared list;
+  4. SIGTERM to the leader → the other pod takes over and keeps serving;
+  5. a freshly started pod serves the same tools.
 
-Сценарий (бюджет < 60 секунд):
-  1. регистрация обоих MCP-серверов через API первого пода;
-  2. оба пода видят одинаковый реестр (Pub/Sub-синхронизация);
-  3. tools/list через первый под → инструменты от обоих серверов;
-  4. SIGTERM первому поду → второй становится лидером и продолжает обслуживать;
-  5. новый третий под стартует и синхронизирует состояние из Redis.
-
-Запуск: ``make test-e2e`` (pytest tests/e2e --run-e2e). В обычном прогоне
-помечен маркером ``e2e`` и пропускается (см. tests/conftest.py).
+Run: ``make test-e2e``. Skipped in an ordinary pytest run (see tests/conftest.py).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
 
 import httpx
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-POD_ENTRYPOINT = REPO_ROOT / "tests" / "e2e" / "pod_entrypoint.py"
 MOCK_ENTRYPOINT = REPO_ROOT / "tests" / "e2e" / "mock_server_app.py"
 
-SERVERS_HASH = "mcp-gateway:servers"
-LEADER_KEY = "mcp-gateway:leader"
+SNAPSHOT_KEY = "mcp-gw:tools:__snapshot__"
 E2E_BUDGET_S = 60.0
 
 pytestmark = pytest.mark.e2e
@@ -99,7 +92,7 @@ def _status(url: str) -> int | None:
 
 def _start(
     name: str,
-    script: Path,
+    command: list[str],
     port: int,
     log_dir: Path,
     env: dict[str, str] | None = None,
@@ -107,7 +100,7 @@ def _start(
     full_env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), **(env or {})}
     log = (log_dir / f"{name}.log").open("w")
     proc = subprocess.Popen(
-        [sys.executable, str(script), "--port", str(port)],
+        [sys.executable, *command, "--port", str(port)],
         cwd=str(REPO_ROOT),
         env=full_env,
         stdout=log,
@@ -116,40 +109,48 @@ def _start(
     return ProcessHandle(name, proc, port)
 
 
-def _gateway_env(redis_url: str, pod_name: str) -> dict[str, str]:
+def _gateway_env(redis_url: str, pod_id: str, servers: str) -> dict[str, str]:
     return {
-        "MCP_GW_STATE_STORE": "redis",
+        "MCP_GW_STATE_STORE_MODE": "redis",
         "MCP_GW_REDIS_URL": redis_url,
-        "MCP_GW_POD_NAME": pod_name,
-        # E2E-профиль: без IdP, кэш инструментов с быстрым refresh
+        "MCP_GW_POD_ID": pod_id,
+        "MCP_GW_MCP_SERVERS": servers,
         "MCP_GW_AUTH_ENABLED": "false",
         "MCP_GW_TOKEN_EXCHANGE_ENABLED": "false",
+        "MCP_GW_ADMIN_TOKEN": "e2e-admin",
+        "MCP_GW_RATE_LIMIT_REQUESTS": "200",
         "MCP_GW_TOOL_CACHE_REFRESH_INTERVAL_S": "1",
         "MCP_GW_LOG_LEVEL": "WARNING",
     }
 
 
-def _registry_names(base_url: str) -> set[str]:
-    resp = httpx.get(base_url + "/admin/servers", timeout=5.0)
-    return {s["name"] for s in resp.json()["servers"]}
-
-
-def _tools_list_names(base_url: str) -> list[str]:
-    resp = httpx.post(
+def _rpc(base_url: str, method: str, **headers: str) -> httpx.Response:
+    return httpx.post(
         base_url + "/mcp",
-        json={"jsonrpc": "2.0", "id": "e2e", "method": "tools/list"},
+        json={"jsonrpc": "2.0", "id": "e2e", "method": method},
+        headers=headers,
         timeout=10.0,
     )
-    result = resp.json().get("result") or {}
-    return [t["name"] for t in result.get("tools", [])]
 
 
-# --------------------------------------------------------------------------- #
-# scenario
-# --------------------------------------------------------------------------- #
+def _tools(base_url: str) -> set[str]:
+    result = _rpc(base_url, "tools/list").json().get("result") or {}
+    return {tool["name"] for tool in result.get("tools", [])}
 
 
-def test_multi_pod_registry_sync_and_leader_failover(tmp_path: Path) -> None:
+def _is_leader(pod: ProcessHandle) -> bool:
+    metrics = httpx.get(pod.base_url + "/metrics", timeout=5.0).text
+    return f'mcp_gateway_is_leader{{pod="{pod.name}"}} 1.0' in metrics
+
+
+EXPECTED = {
+    f"{server}_{tool}"
+    for server in ("alpha", "beta")
+    for tool in ("search_operations", "describe_operation", "invoke_operation")
+}
+
+
+def test_two_pods_share_state_through_redis(tmp_path: Path) -> None:
     pytest.importorskip("redis")
     try:
         from testcontainers.redis import RedisContainer
@@ -160,10 +161,6 @@ def test_multi_pod_registry_sync_and_leader_failover(tmp_path: Path) -> None:
     started: list[ProcessHandle] = []
     t0 = time.monotonic()
 
-    def track(handle: ProcessHandle) -> ProcessHandle:
-        started.append(handle)
-        return handle
-
     with RedisContainer("redis:7-alpine") as container:
         host = container.get_container_host_ip()
         port = int(container.get_exposed_port(6379))
@@ -171,115 +168,65 @@ def test_multi_pod_registry_sync_and_leader_failover(tmp_path: Path) -> None:
         rdb = redis_lib.Redis(host=host, port=port, decode_responses=True)
 
         try:
-            # --- инфраструктура: 2 mock MCP-сервера ------------------------------
-            port_a, port_b = _free_port(), _free_port()
-            track(_start("mock-a", MOCK_ENTRYPOINT, port_a, tmp_path))
-            track(_start("mock-b", MOCK_ENTRYPOINT, port_b, tmp_path))
-            for p in (port_a, port_b):
+            servers = []
+            for name in ("alpha", "beta"):
+                mock_port = _free_port()
+                started.append(_start(f"mock-{name}", [str(MOCK_ENTRYPOINT)], mock_port, tmp_path))
                 assert _wait_until(
-                    lambda: _status(f"http://127.0.0.1:{p}/healthz") is not None,
-                    20.0,
-                ), f"mock MCP-сервер на порту {p} не поднялся"
+                    lambda p=mock_port: _status(f"http://127.0.0.1:{p}/healthz") is not None, 20.0
+                )
+                servers.append({"name": name, "url": f"http://127.0.0.1:{mock_port}/mcp"})
+            servers_json = json.dumps(servers)
 
-            # --- 2 пода шлюза ------------------------------------------------------
-            pod1 = track(
-                _start(
-                    "pod-1",
-                    POD_ENTRYPOINT,
+            def start_pod(pod_id: str) -> ProcessHandle:
+                pod = _start(
+                    pod_id,
+                    ["-m", "uvicorn", "main:app", "--host", "127.0.0.1"],
                     _free_port(),
                     tmp_path,
-                    env=_gateway_env(redis_url, "pod-1"),
+                    env=_gateway_env(redis_url, pod_id, servers_json),
                 )
+                started.append(pod)
+                pod.wait_healthy()
+                return pod
+
+            pods = [start_pod("pod-1"), start_pod("pod-2")]
+
+            # 1. same tools everywhere, one leader, a shared snapshot in Redis
+            for pod in pods:
+                assert _wait_until(lambda p=pod: _tools(p.base_url) == EXPECTED, 20.0)
+            assert _wait_until(lambda: sum(map(_is_leader, pods)) == 1, 15.0)
+            assert _wait_until(lambda: rdb.exists(SNAPSHOT_KEY) == 1, 10.0)
+            leader, follower = sorted(pods, key=_is_leader, reverse=True)
+
+            # 2. one rate-limit budget for both pods
+            codes = [
+                _rpc(pod.base_url, "resources/list", **{"x-mcp-server": "alpha"}).status_code
+                for _ in range(110)
+                for pod in pods
+            ]
+            assert codes.count(429) == 20
+
+            # 3. invalidation on the follower
+            response = httpx.post(
+                follower.base_url + "/admin/invalidate-cache",
+                headers={"x-admin-token": "e2e-admin"},
+                timeout=5.0,
             )
-            pod2 = track(
-                _start(
-                    "pod-2",
-                    POD_ENTRYPOINT,
-                    _free_port(),
-                    tmp_path,
-                    env=_gateway_env(redis_url, "pod-2"),
-                )
-            )
-            pod1.wait_healthy()
-            pod2.wait_healthy()
+            assert response.status_code == 200
+            assert _wait_until(lambda: rdb.exists(SNAPSHOT_KEY) == 1, 10.0)
+            assert _tools(follower.base_url) == EXPECTED
 
-            # --- 1. регистрация MCP-серверов через API первого пода ---------------
-            for name, mock_port in (("alpha", port_a), ("beta", port_b)):
-                resp = httpx.post(
-                    pod1.base_url + "/admin/servers",
-                    json={"name": name, "url": f"http://127.0.0.1:{mock_port}/mcp"},
-                    timeout=5.0,
-                )
-                assert resp.status_code == 200, resp.text
-            assert rdb.hkeys(SERVERS_HASH) == {"alpha", "beta"}
+            # 4. the leader goes away
+            leader.stop()
+            assert _wait_until(lambda: _is_leader(follower), 15.0)
+            assert _tools(follower.base_url) == EXPECTED
 
-            # --- 2. оба пода видят одинаковый реестр (Pub/Sub-синхронизация) ------
-            expected = {"alpha", "beta"}
-            for pod in (pod1, pod2):
-                assert _wait_until(
-                    lambda p=pod: _registry_names(p.base_url) == expected,
-                    10.0,
-                ), f"{pod.name}: реестр не синхронизировался через Pub/Sub"
+            # 5. a new pod joins
+            newcomer = start_pod("pod-3")
+            assert _wait_until(lambda: _tools(newcomer.base_url) == EXPECTED, 15.0)
 
-            # --- 3. tools/list через pod-1 → инструменты обоих серверов -----------
-            # meta-tools мока одинаковы у обоих серверов → агрегатор неймспейсит
-            # коллизии как <server>_<tool>: ожидаем 6 инструментов.
-            expected_tools = {
-                f"{prefix}_{tool}"
-                for prefix in ("alpha", "beta")
-                for tool in (
-                    "search_operations",
-                    "describe_operation",
-                    "invoke_operation",
-                )
-            }
-
-            def pod1_has_all_tools() -> bool:
-                try:
-                    return set(_tools_list_names(pod1.base_url)) >= expected_tools
-                except (httpx.HTTPError, KeyError):
-                    return False
-
-            assert _wait_until(pod1_has_all_tools, 20.0), (
-                "pod-1 не отдал агрегированные инструменты: "
-                f"{_tools_list_names(pod1.base_url)}"
-            )
-
-            # --- 4. убиваем pod-1 (SIGTERM) → pod-2 становится лидером ------------
-            pod1.proc.terminate()
-            assert pod1.proc.wait(timeout=30) is not None
-
-            def pod2_is_leader() -> bool:
-                return rdb.get(LEADER_KEY) == "pod-2"
-
-            assert _wait_until(pod2_is_leader, 15.0), (
-                f"лидер не переключился: {rdb.get(LEADER_KEY)!r}"
-            )
-            # ...и продолжает обслуживать запросы
-            assert _wait_until(
-                lambda: set(_tools_list_names(pod2.base_url)) >= expected_tools,
-                15.0,
-            ), "pod-2 не обслуживает tools/list после принятия лидерства"
-
-            # --- 5. новый под синхронизирует состояние из Redis --------------------
-            pod3 = track(
-                _start(
-                    "pod-3",
-                    POD_ENTRYPOINT,
-                    _free_port(),
-                    tmp_path,
-                    env=_gateway_env(redis_url, "pod-3"),
-                )
-            )
-            pod3.wait_healthy()
-            assert _wait_until(
-                lambda: _registry_names(pod3.base_url) == expected,
-                10.0,
-            ), "pod-3 не восстановил реестр из Redis при старте"
-
-            # --- бюджет сценария ----------------------------------------------------
-            elapsed = time.monotonic() - t0
-            assert elapsed < E2E_BUDGET_S, f"сценарий занял {elapsed:.1f}s (> {E2E_BUDGET_S}s)"
+            assert time.monotonic() - t0 < E2E_BUDGET_S
         finally:
             for handle in reversed(started):
                 handle.stop()

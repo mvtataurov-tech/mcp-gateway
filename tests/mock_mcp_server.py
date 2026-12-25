@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, AsyncIterator
+from collections.abc import AsyncIterator
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -36,7 +37,10 @@ def tool_definitions() -> list[dict[str, Any]]:
             "description": "Поиск по эндпоинтам внутренних сервисов (до 10 кандидатов).",
             "inputSchema": {
                 "type": "object",
-                "properties": {"query": {"type": "string"}, "service": {"type": ["string", "null"]}},
+                "properties": {
+                    "query": {"type": "string"},
+                    "service": {"type": ["string", "null"]},
+                },
                 "required": ["query"],
             },
         },
@@ -112,12 +116,23 @@ class MockMCPServer:
                     "status_code": 200,
                     "result": {"items": [{"id": f"{operation_id}-1"}]},
                 }
-                return {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
+                return {
+                    "content": [{"type": "text", "text": json.dumps(payload)}],
+                    "isError": False,
+                }
             if name == "search_operations":
                 candidates = [
-                    {"operation_id": "get_invoice", "method": "GET", "path": "/invoices/{id}", "summary": "Счёт по id"}
+                    {
+                        "operation_id": "get_invoice",
+                        "method": "GET",
+                        "path": "/invoices/{id}",
+                        "summary": "Счёт по id",
+                    }
                 ]
-                return {"content": [{"type": "text", "text": json.dumps(candidates)}], "isError": False}
+                return {
+                    "content": [{"type": "text", "text": json.dumps(candidates)}],
+                    "isError": False,
+                }
             return {"content": [{"type": "text", "text": "ok"}], "isError": False}
         return _MISSING
 
@@ -133,7 +148,11 @@ class MockMCPServer:
                 body = json.loads(raw)
             except ValueError:
                 return JSONResponse(
-                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": "Parse error"},
+                    }
                 )
 
             is_dict = isinstance(body, dict)
@@ -166,7 +185,11 @@ class MockMCPServer:
                     "error": {"code": -32601, "message": f"Method not found: {method}"},
                 }
             else:
-                envelope = {"jsonrpc": "2.0", "id": body.get("id") if is_dict else None, "result": result}
+                envelope = {
+                    "jsonrpc": "2.0",
+                    "id": body.get("id") if is_dict else None,
+                    "result": result,
+                }
 
             if server.disconnect_mid_stream:
 
@@ -174,7 +197,9 @@ class MockMCPServer:
                     # frame cut mid-way: no blank-line terminator → parser sees nothing
                     yield 'event: message\ndata: {"jsonrpc": "2.0", "id"'
 
-                return StreamingResponse(truncated(), media_type="text/event-stream", headers=headers)
+                return StreamingResponse(
+                    truncated(), media_type="text/event-stream", headers=headers
+                )
 
             if server.sse_default:
 

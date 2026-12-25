@@ -26,7 +26,6 @@ from services.registry import ServiceRegistry
 from services.tool_cache import ToolEntry, ToolRegistryCache
 from tests.conftest import make_settings
 
-
 # --------------------------------------------------------------------------- #
 # Фейки
 # --------------------------------------------------------------------------- #
@@ -167,6 +166,30 @@ async def test_force_refresh_bypasses_fresh_cache() -> None:
     assert snap.servers_failed == {"fs": "timed out"}
 
 
+async def test_empty_degraded_snapshot_is_retried_before_ttl() -> None:
+    down = AggregatedTools(tools=[], routes={}, servers_ok=[], servers_failed={"fs": "unreachable"})
+    agg = FakeAggregator([down, make_aggregated()])
+    clock = FakeClock()
+    cache = make_cache(agg, clock)
+    assert (await cache.get()).tools == []
+    clock.advance(4.9)
+    assert (await cache.get()).tools == []
+    assert agg.calls == 1
+    clock.advance(0.1)
+    assert len((await cache.get()).tools) == 3
+    assert agg.calls == 2
+
+
+async def test_poller_delay_is_short_while_a_server_is_down() -> None:
+    agg = FakeAggregator([make_aggregated({"git": "timed out"}), make_aggregated()])
+    cache = make_cache(agg, refresh_interval_s=60.0)
+    assert cache._next_delay() == 60.0
+    await cache.refresh()
+    assert cache._next_delay() == 5.0
+    await cache.refresh()
+    assert cache._next_delay() == 60.0
+
+
 async def test_stale_snapshot_served_on_refresh_failure() -> None:
     agg = FakeAggregator([make_aggregated(), RuntimeError("idp/mcp-server down")])
     clock = FakeClock()
@@ -281,7 +304,11 @@ def tools_handler(request: httpx.Request) -> httpx.Response:
     }
     return httpx.Response(
         200,
-        json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"tools": tools_by_host[request.url.host]}},
+        json={
+            "jsonrpc": "2.0",
+            "id": body.get("id"),
+            "result": {"tools": tools_by_host[request.url.host]},
+        },
     )
 
 
@@ -322,7 +349,7 @@ def test_router_falls_back_to_live_aggregation_without_cache() -> None:
 
     assert resp.status_code == 200
     names = {t["name"] for t in resp.json()["result"]["tools"]}
-    assert names == {"read_file", "search"}  # живая агрегация через mock-transport
+    assert names == {"fs_read_file", "git_search"}  # живая агрегация через mock-transport
 
 
 def test_admin_invalidate_requires_matching_token_when_configured() -> None:
@@ -341,10 +368,10 @@ def test_admin_invalidate_requires_matching_token_when_configured() -> None:
     assert granted.json() == {"status": "invalidated", "entries_cleared": 1}
 
 
-def test_admin_invalidate_open_endpoint_without_cache_and_token() -> None:
-    tc = build_test_client(tools_handler)  # нет кэша и нет токена → open, cleared=0
+def test_admin_endpoint_is_closed_without_a_configured_token() -> None:
+    tc = build_test_client(tools_handler)  # нет токена → эндпоинт закрыт
 
     resp = tc.post("/admin/invalidate-cache")
 
-    assert resp.status_code == 200
-    assert resp.json() == {"status": "invalidated", "entries_cleared": 0}
+    assert resp.status_code == 403
+    assert resp.json() == {"status": "admin_disabled"}

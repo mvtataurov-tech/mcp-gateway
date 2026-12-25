@@ -6,6 +6,7 @@ import os
 
 import httpx
 import pytest
+from freezegun import freeze_time
 
 from core.config import MCPServerConfig, Settings
 from services.downstream_client import DownstreamClient
@@ -81,3 +82,10 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if "e2e" in item.keywords:
             item.add_marker(skip_e2e)
+
+
+@pytest.fixture
+def freezer():
+    """Frozen wall clock (``freezer.move_to`` / ``freezer.tick``)."""
+    with freeze_time() as frozen:
+        yield frozen

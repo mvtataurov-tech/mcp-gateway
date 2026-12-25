@@ -83,12 +83,15 @@ mcp-server): `audience`, `scopes_read`, `scopes_write`.
 
 | Операция downstream | HTTP-эквивалент | Запрашиваемые scopes |
 |---|---|---|
-| `tools/list`, `resources/list`, `prompts/list`, `ping` | GET | `scopes_read` |
+| `tools/list`, `resources/list`, `prompts/list`, `ping`, `initialize` | GET | `scopes_read` |
 | `tools/call`, `resources/read`, прочие методы | POST (по умолчанию) | `scopes_write` |
 
 Правило в коде (`services/token_exchange.py`) — буквально как в политиках
 mcp-server: **GET/HEAD → `scopes_read`, остальные → `scopes_write`**.
 `tools/call` без аннотации read-only считается записью (safe default).
+
+При включённом auth scopes проверяются **всегда**, даже если у сервера нет `audience`;
+`tools/list` скрывает инструменты серверов, на чтение которых нет прав.
 
 Pre-check: если в claims агента (`scope` строкой или `scp` списком) нет хотя бы
 одного из требуемых scopes — отказ **-32001 до обращения к IdP**.
@@ -136,8 +139,9 @@ Pre-check: если в claims агента (`scope` строкой или `scp` 
 ## 6. Кэш обменных токенов
 
 * Ключ: `(sha256(subject_token), audience, scopes)` — изоляция по агенту/сервису/scopes;
-* TTL: `min(MCP_GW_TE_CACHE_TTL_S, expires_in − 30s skew)`, пол 1s;
-* Просроченная запись замещается при следующем обмене (лениая инвалидация).
+* TTL: `min(MCP_GW_TE_CACHE_TTL_S, expires_in − 30s skew)`; токен, живущий меньше skew, не кэшируется;
+* размер ограничен `MCP_GW_TE_CACHE_MAX_ENTRIES` (LRU);
+* параллельные одинаковые обмены дают один запрос к IdP.
 
 ---
 
@@ -163,3 +167,19 @@ Per-service политика (в `MCP_GW_MCP_SERVERS`):
 
 Пустой `audience` отключает обмен для сервиса (обратная совместимость с
 реестром недель 1–5).
+
+---
+
+## 8. Защита по умолчанию (0.8.0)
+
+- **Строгий старт.** При включённом auth обязательны `jwt_issuer`, `jwt_audience`, `jwks_url`
+  и только асимметричные алгоритмы; сервер с `audience` требует настроенного обмена. Иначе
+  шлюз не запускается.
+- **Сессии.** `Mcp-Session-Id` подписан HMAC и привязан к пользователю. Ключ —
+  `MCP_GW_SESSION_SECRET` (если пуст — производный от client secret, иначе случайный на под).
+- **Админ-эндпоинт** отключён без `MCP_GW_ADMIN_TOKEN`; при включённом auth нужен и Bearer JWT.
+- **JWKS.** Внеочередные загрузки ограничены по частоте; при недоступности IdP известные ключи
+  действуют ограниченное время (`MCP_GW_JWKS_MAX_STALE_S`).
+- **Ответы серверов** ограничены по размеру и общему времени вызова.
+- **Rate limit** (по умолчанию выключен): `MCP_GW_RATE_LIMIT_REQUESTS` на (пользователь, сервер).
+- **`/metrics`** открыт без токена: ограничивайте доступ сетью (NetworkPolicy чарта).

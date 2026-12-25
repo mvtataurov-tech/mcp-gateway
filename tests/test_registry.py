@@ -59,7 +59,9 @@ class TestReplaceAll:
     async def test_duplicate_names_rejected_without_mutation(self):
         registry = ServiceRegistry([FS_SERVER])
         with pytest.raises(ValueError, match="Duplicate"):
-            await registry.replace_all([FS_SERVER, MCPServerConfig(name="fs", url="http://other.internal/mcp")])
+            await registry.replace_all(
+                [FS_SERVER, MCPServerConfig(name="fs", url="http://other.internal/mcp")]
+            )
         # failed reload must not corrupt the previous generation
         assert [s.name for s in registry.snapshot()] == ["fs"]
 
@@ -69,7 +71,11 @@ class TestHotReload:
         config = {
             "servers": [
                 {"name": "alpha", "url": "http://alpha.internal/mcp"},
-                {"name": "beta", "url": "http://beta.internal/mcp", "headers": {"authorization": "Bearer x"}},
+                {
+                    "name": "beta",
+                    "url": "http://beta.internal/mcp",
+                    "headers": {"authorization": "Bearer x"},
+                },
             ]
         }
         path = tmp_path / "servers.json"
