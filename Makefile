@@ -11,9 +11,20 @@ HELM_CHART  := ./helm/mcp-gateway
 KUBECONFORM ?= kubeconform
 PYTEST      ?= pytest
 
-REDIS_MODE_VALUES := \
+# обязательные значения: без них чарт намеренно не рендерится
+BASE_VALUES := \
+  --set secret.teClientSecret=ci-only-secret \
+  --set 'networkPolicy.egressIdpCidrs={10.0.0.0/8}'
+
+EMBEDDED_REDIS_VALUES := $(BASE_VALUES) \
   --set stateStore.mode=redis \
-  --set redis.externalUrl=redis://redis-cache.mcp-system.svc.cluster.local:6379/0
+  --set redis.enabled=true \
+  --set secret.redisPassword=ci-only-password
+
+REDIS_MODE_VALUES := $(BASE_VALUES) \
+  --set stateStore.mode=redis \
+  --set redis.externalUrl=redis://redis-cache.mcp-system.svc.cluster.local:6379/0 \
+  --set networkPolicy.redisExternalCidr=10.30.0.0/16
 
 .PHONY: help test lint-helm template-helm validate-manifests helm-check test-e2e
 
@@ -24,19 +35,19 @@ test:
 	$(PYTEST)
 
 lint-helm:
-	helm lint $(HELM_CHART)
-	helm lint $(HELM_CHART) --set stateStore.mode=redis --set redis.enabled=true
+	helm lint $(HELM_CHART) $(BASE_VALUES)
+	helm lint $(HELM_CHART) $(EMBEDDED_REDIS_VALUES)
 	helm lint $(HELM_CHART) $(REDIS_MODE_VALUES)
 
 template-helm:
-	helm template mcp-gateway $(HELM_CHART) > /dev/null
-	helm template mcp-gateway $(HELM_CHART) --set stateStore.mode=redis --set redis.enabled=true > /dev/null
+	helm template mcp-gateway $(HELM_CHART) $(BASE_VALUES) > /dev/null
+	helm template mcp-gateway $(HELM_CHART) $(EMBEDDED_REDIS_VALUES) > /dev/null
 	helm template mcp-gateway $(HELM_CHART) $(REDIS_MODE_VALUES) > /dev/null
 
 validate-manifests:
 	@command -v $(KUBECONFORM) >/dev/null 2>&1 || { echo "kubeconform не найден (https://github.com/yannh/kubeconform)"; exit 1; }
-	helm template mcp-gateway $(HELM_CHART) | $(KUBECONFORM) -strict -summary
-	helm template mcp-gateway $(HELM_CHART) --set stateStore.mode=redis --set redis.enabled=true | $(KUBECONFORM) -strict -summary
+	helm template mcp-gateway $(HELM_CHART) $(BASE_VALUES) | $(KUBECONFORM) -strict -summary
+	helm template mcp-gateway $(HELM_CHART) $(EMBEDDED_REDIS_VALUES) | $(KUBECONFORM) -strict -summary
 	helm template mcp-gateway $(HELM_CHART) $(REDIS_MODE_VALUES) | $(KUBECONFORM) -strict -summary
 
 helm-check: lint-helm template-helm validate-manifests

@@ -1,8 +1,6 @@
 """:class:`InMemoryStateStore` — single-pod StateStore implementation.
 
 Design notes:
-  * registry lives in a plain dict guarded by an ``asyncio.Lock`` (the whole
-    gateway is one event loop, so the lock only serialises coroutines);
   * tool-cache entries are ``(expires_at, tools)`` tuples with lazy pruning —
     expiry is checked against :func:`time.time` (freezegun-friendly, unlike
     ``cachetools.TTLCache`` whose default timer is monotonic);
@@ -35,15 +33,17 @@ import json
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 
 import structlog
 
 from core.config import Settings
-from core.state_store.base import Service, ToolList
+from core.state_store.base import ToolList
 
 logger = structlog.get_logger("mcp_gateway.state_store.memory")
 
 _DEFAULT_PREFIX = "mcp-gw:"
+_MAX_RATE_KEYS = 10_000
 
 
 class InMemoryStateStore:
@@ -53,9 +53,6 @@ class InMemoryStateStore:
         self._settings = settings
         prefix = settings.redis_key_prefix if settings is not None else _DEFAULT_PREFIX
         self._events_channel = f"{prefix}events"
-        # registry -----------------------------------------------------------------
-        self._registry_lock = asyncio.Lock()
-        self._registry: dict[str, Service] = {}
         # tool cache: server_name -> (expires_at_epoch_s, tools)
         self._tool_cache: dict[str, tuple[float, ToolList]] = {}
         # rate limiting: key -> deque of hit timestamps (epoch seconds)
@@ -66,33 +63,11 @@ class InMemoryStateStore:
         self._lock_expiry: dict[str, float] = {}
         self._lock_guard = asyncio.Lock()
         # pub/sub: channel -> subscriber queues + pump tasks
-        self._subscribers: dict[str, list[asyncio.Queue]] = {}
+        self._subscribers: dict[str, list[asyncio.Queue[str]]] = {}
         self._pump_tasks: list[asyncio.Task[None]] = []
 
     def events_channel(self) -> str:
         return self._events_channel
-
-    # ------------------------------------------------------------- registry --
-    async def get_registry(self) -> dict[str, Service]:
-        return dict(self._registry)
-
-    async def set_service(self, service: Service) -> None:
-        async with self._registry_lock:
-            self._registry[service.name] = service
-        await self.publish(
-            self._events_channel,
-            json.dumps({"type": "registry_changed", "service": service.name}),
-        )
-
-    async def remove_service(self, name: str) -> None:
-        async with self._registry_lock:
-            removed = self._registry.pop(name, None)
-        if removed is not None:
-            logger.debug("state_store.memory.service_removed", server=name)
-        await self.publish(
-            self._events_channel,
-            json.dumps({"type": "registry_changed", "service": name}),
-        )
 
     # ------------------------------------------------------------ tool cache --
     def _prune_tool_cache(self, now: float) -> None:
@@ -122,6 +97,10 @@ class InMemoryStateStore:
     async def check_rate_limit(self, key: str, limit: int, window: int) -> bool:
         now = time.time()
         cutoff = now - window
+        if len(self._rate_windows) >= _MAX_RATE_KEYS and key not in self._rate_windows:
+            # idle callers must not accumulate forever
+            for idle in [k for k, q in self._rate_windows.items() if not q or q[-1] <= cutoff]:
+                del self._rate_windows[idle]
         hits = self._rate_windows.setdefault(key, deque())
         while hits and hits[0] <= cutoff:
             hits.popleft()
@@ -170,19 +149,22 @@ class InMemoryStateStore:
         for queue in self._subscribers.get(channel, []):
             queue.put_nowait(message)
 
-    async def subscribe(self, channel: str, callback) -> None:
+    async def subscribe(self, channel: str, callback: Callable[[str], object]) -> None:
         queue: asyncio.Queue[str] = asyncio.Queue()
         self._subscribers.setdefault(channel, []).append(queue)
         task = asyncio.create_task(self._pump(queue, callback))
         self._pump_tasks.append(task)
 
     @staticmethod
-    async def _pump(queue: "asyncio.Queue[str]", callback) -> None:
+    async def _pump(queue: asyncio.Queue[str], callback: Callable[[str], object]) -> None:
         while True:
             message = await queue.get()
-            result = callback(message)
-            if inspect.isawaitable(result):
-                await result
+            try:
+                result = callback(message)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:  # noqa: BLE001 — one bad event must not end the pump
+                logger.error("state_store.memory.callback_failed", reason=str(exc))
 
     # -------------------------------------------------------------- lifecycle --
     async def close(self) -> None:

@@ -13,8 +13,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
-from core.config import MCPServerConfig
 from docs_validation import (
     CodeBlock,
     DocsValidationError,
@@ -28,6 +26,8 @@ from docs_validation import (
     validate_block,
     validate_document,
 )
+
+from core.config import MCPServerConfig
 
 DOCS_DIR = Path(__file__).resolve().parents[1] / "docs"
 ADMIN_GUIDE = DOCS_DIR / "ADMIN_GUIDE.md"

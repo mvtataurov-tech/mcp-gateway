@@ -16,8 +16,18 @@ MCP-серверы **на каждый запрос агента**. При N с�
   * сбой refresh'а при наличии предыдущего удачного snapshot → отдаётся
     **stale-копия** (логи ``tool_cache.serving_stale``), а не ошибка агенту;
   * сбой без истории → исключение propagates (поведание как до кэша);
+  * если серверы не ответили (например, шлюз стартовал раньше них), poller
+    повторяет опрос каждые ``degraded_retry_s`` секунд, а пустой snapshot не
+    отдаётся дольше этого срока;
   * ручная инвалидация — ``invalidate()`` / ``POST /admin/invalidate-cache``
-    (например, после изменения реестра или деплоя mcp-server).
+    (например, после изменения реестра или деплоя mcp-server); через pub/sub
+    она расходится по всем подам;
+  * single-flight: параллельные промахи дают один fan-out, а номер поколения не
+    позволяет обновлению, начатому до инвалидации, вернуть старые данные.
+
+Multi-pod: если передан ``store``, fan-out делает только лидер и кладёт
+результат в общий StateStore, остальные поды читают его оттуда (live fan-out —
+только если записи нет).
 
 Snapshot содержит три представления одного и того же состояния:
   * ``tools``   — wire-format список для ответа агенту (merge всех серверов,
@@ -34,19 +44,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 import structlog
 from cachetools import TTLCache
 
+from core.leader import LeaderElector
+from core.state_store.base import StateStore
 from services.aggregator import AggregatedTools, ToolsAggregator
 from services.registry import ServiceRegistry
 
 logger = structlog.get_logger("mcp_gateway.tool_cache")
 
 _CACHE_KEY = "snapshot"
+SHARED_KEY = "__snapshot__"  # StateStore tool-cache entry holding the leader's result
 
 Sleeper = Callable[[float], Awaitable[None]]
 Clock = Callable[[], float]
@@ -85,7 +100,17 @@ class ToolRegistryCache:
         refresh_interval_s: float = 60.0,
         clock: Clock = time.monotonic,
         sleeper: Sleeper = asyncio.sleep,
+        store: StateStore | None = None,
+        elector: LeaderElector | None = None,
+        shared_ttl: int = 300,
+        degraded_retry_s: float = 5.0,
     ) -> None:
+        self._degraded_retry_s = degraded_retry_s
+        self._store = store
+        self._elector = elector
+        self._shared_ttl = shared_ttl
+        self._generation = 0
+        self._inflight: asyncio.Task[CacheSnapshot] | None = None
         self._registry = registry
         self._aggregator = aggregator
         self._clock = clock
@@ -107,7 +132,7 @@ class ToolRegistryCache:
         """Свежий snapshot из кэша; при промахе/force — refresh со stale-fallback."""
         if not force_refresh:
             cached = self._cache.get(_CACHE_KEY)
-            if cached is not None:
+            if cached is not None and not self._retry_due(cached):
                 return cached
         try:
             return await self.refresh()
@@ -123,9 +148,77 @@ class ToolRegistryCache:
             )
             return stale
 
+    def _retry_due(self, snapshot: CacheSnapshot) -> bool:
+        """Пустой из-за отказа серверов snapshot не держится весь TTL."""
+        return (
+            not snapshot.tools
+            and bool(snapshot.servers_failed)
+            and self._clock() - snapshot.fetched_at >= self._degraded_retry_s
+        )
+
+    def _next_delay(self) -> float:
+        """Пока есть отказавшие серверы, poller опрашивает их чаще."""
+        snapshot = self.last_known
+        if snapshot is not None and snapshot.servers_failed:
+            return min(self._refresh_interval_s, self._degraded_retry_s)
+        return self._refresh_interval_s
+
     async def refresh(self) -> CacheSnapshot:
-        """Один полный fan-out ``tools/list`` + перестроение mapping/routes."""
-        aggregated: AggregatedTools = await self._aggregator.aggregate()
+        """Один refresh на всех одновременных вызывающих (single-flight)."""
+        task = self._inflight
+        if task is None or task.done():
+            task = self._inflight = asyncio.create_task(self._refresh(self._generation))
+        # shield: отмена одного запроса не должна отменять общий refresh
+        return await asyncio.shield(task)
+
+    async def subscribe(self) -> None:
+        """Следить за событиями других подов (только при общем store)."""
+        if self._store is not None:
+            await self._store.subscribe(self._store.events_channel(), self._on_event)
+
+    async def _on_event(self, data: str) -> None:
+        try:
+            event = json.loads(data)
+            kind = event.get("type")
+        except (ValueError, TypeError, AttributeError):
+            logger.warning("tool_cache.malformed_event")
+            return
+        if kind == "cache_invalidated" and event.get("server") == SHARED_KEY:
+            self._drop()
+        elif kind == "tools_updated" and self._elector is not None:
+            if event.get("origin") != self._elector.pod_id:
+                self._drop()
+
+    def _is_follower(self) -> bool:
+        return self._elector is not None and not self._elector.is_leader
+
+    async def _fetch(self, generation: int) -> AggregatedTools:
+        """Взять общий результат лидера или сделать собственный fan-out."""
+        if self._store is not None and self._is_follower():
+            shared = await self._store.get_tool_cache(SHARED_KEY)
+            if shared:
+                document = shared[0]
+                return self._aggregator.publish_view(
+                    document["per_server"], document["servers_ok"], document["servers_failed"]
+                )
+        aggregated = await self._aggregator.aggregate()
+        if self._store is not None and not self._is_follower() and generation == self._generation:
+            document = {
+                "per_server": aggregated.per_server,
+                "servers_ok": aggregated.servers_ok,
+                "servers_failed": aggregated.servers_failed,
+            }
+            await self._store.set_tool_cache(SHARED_KEY, [document], self._shared_ttl)
+            origin = self._elector.pod_id if self._elector is not None else ""
+            await self._store.publish(
+                self._store.events_channel(),
+                json.dumps({"type": "tools_updated", "origin": origin}),
+            )
+        return aggregated
+
+    async def _refresh(self, generation: int) -> CacheSnapshot:
+        """Получить список инструментов и перестроить mapping/routes."""
+        aggregated = await self._fetch(generation)
 
         descriptions = {
             str(tool.get("name", "")): str(tool.get("description", ""))
@@ -149,8 +242,9 @@ class ToolRegistryCache:
             servers_failed=dict(aggregated.servers_failed),
             fetched_at=self._clock(),
         )
-        self._cache[_CACHE_KEY] = snapshot
-        self._last_good = snapshot
+        if generation == self._generation:
+            self._cache[_CACHE_KEY] = snapshot
+            self._last_good = snapshot
         logger.debug(
             "tool_cache.refreshed",
             tools=len(snapshot.tools),
@@ -162,7 +256,19 @@ class ToolRegistryCache:
     def invalidate(self) -> int:
         """Ручная инвалидация (POST /admin/invalidate-cache). Возвращает число снятых записей."""
         cleared = len(self._cache)
+        self._drop()
+        return cleared
+
+    def _drop(self) -> None:
+        self._generation += 1
+        self._inflight = None
         self._cache.clear()
+
+    async def invalidate_everywhere(self) -> int:
+        """Инвалидация на этом поде и, через общий store, на всех остальных."""
+        cleared = self.invalidate()
+        if self._store is not None:
+            await self._store.invalidate_tool_cache(SHARED_KEY)
         return cleared
 
     def start(self) -> None:
@@ -174,17 +280,19 @@ class ToolRegistryCache:
     async def aclose(self) -> None:
         """Останавливает poller и дожидается его завершения (cancel-safe)."""
         task, self._task = self._task, None
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        inflight, self._inflight = self._inflight, None
+        for pending in (task, inflight):
+            if pending is not None:
+                pending.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pending
 
     # --------------------------------------------------------------- internals --
 
     async def _run(self) -> None:
         """Цикл фонового обновления: sleep(interval) → refresh (ошибка не роняет цикл)."""
         while True:
-            await self._sleeper(self._refresh_interval_s)
+            await self._sleeper(self._next_delay())
             try:
                 await self.refresh()
             except Exception as exc:  # noqa: BLE001 — сбой фона ≠ падение шлюза

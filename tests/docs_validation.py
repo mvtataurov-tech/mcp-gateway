@@ -165,8 +165,15 @@ class HelmServerEntry(_Strict):
     scopesWrite: list[str] = Field(default_factory=list)
 
 
+class HelmRateLimit(_Strict):
+    requests: int = Field(0, ge=0)
+    windowS: int = Field(60, gt=0)
+
+
 class HelmConfig(_Strict):
     logLevel: str = "INFO"
+    toolNamespace: Literal["always", "collision"] = "always"
+    rateLimit: HelmRateLimit = Field(default_factory=HelmRateLimit)
     auth: HelmAuth = Field(default_factory=HelmAuth)
     tokenExchange: HelmTokenExchange = Field(default_factory=HelmTokenExchange)
     mcpServers: list[HelmServerEntry] = Field(default_factory=list)
@@ -202,6 +209,9 @@ class HelmNetworkPolicy(_Strict):
     egressMcpServerNamespaces: list[str] = Field(default_factory=list)
     egressIdpCidrs: list[str] = Field(default_factory=list)
     redisExternalCidr: str = ""
+    redisExternalPort: int = Field(6379, gt=0)
+    metricsFromNamespaces: list[str] = Field(default_factory=list)
+    extraEgress: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class HelmValues(_Strict):
@@ -268,7 +278,9 @@ def _load(block: CodeBlock) -> Any:
     try:
         data = json.loads(block.content) if block.lang == "json" else yaml.safe_load(block.content)
     except (json.JSONDecodeError, yaml.YAMLError) as exc:
-        raise DocsValidationError(f"синтаксическая ошибка ({block.lang}): {exc}", preview=block.preview) from exc
+        raise DocsValidationError(
+            f"синтаксическая ошибка ({block.lang}): {exc}", preview=block.preview
+        ) from exc
     if not isinstance(data, (dict, list)):
         raise DocsValidationError(
             "блок не является ни словарём, ни списком (ожидался конфиг)",
@@ -279,7 +291,9 @@ def _load(block: CodeBlock) -> Any:
 
 def _classify(data: Any, block: CodeBlock) -> BlockKind:
     if isinstance(data, list):
-        if data and all(isinstance(item, dict) and "name" in item and "url" in item for item in data):
+        if data and all(
+            isinstance(item, dict) and "name" in item and "url" in item for item in data
+        ):
             return "mcp_servers"
         raise DocsValidationError(
             "JSON-список не похож на реестр серверов (нужны поля name+url у каждого элемента)",

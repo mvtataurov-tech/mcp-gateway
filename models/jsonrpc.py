@@ -26,6 +26,8 @@ class ErrorCode(IntEnum):
     # Declared after UNKNOWN_SERVER it becomes an enum *alias* (same value), so
     # both names stay valid and existing unknown-server responses are unchanged.
     UNAUTHORIZED = -32001
+    SESSION_NOT_FOUND = -32002  # downstream/gateway session expired → HTTP 404
+    RATE_LIMITED = -32029  # HTTP 429
 
 
 class JSONRPCRequest(BaseModel):
@@ -37,7 +39,7 @@ class JSONRPCRequest(BaseModel):
     params: dict[str, Any] | list[Any] | None = None
 
     @model_validator(mode="after")
-    def _check_version(self) -> "JSONRPCRequest":
+    def _check_version(self) -> JSONRPCRequest:
         if self.jsonrpc != "2.0":
             raise ValueError("jsonrpc must be '2.0'")
         return self
@@ -51,7 +53,9 @@ def jsonrpc_error(code: int, message: str, data: Any = None) -> dict[str, Any]:
     return error
 
 
-def jsonrpc_error_response(request_id: int | str | None, code: int, message: str, data: Any = None) -> dict[str, Any]:
+def jsonrpc_error_response(
+    request_id: int | str | None, code: int, message: str, data: Any = None
+) -> dict[str, Any]:
     """Build a full JSON-RPC error response envelope."""
     return {"jsonrpc": "2.0", "id": request_id, "error": jsonrpc_error(code, message, data)}
 
@@ -59,3 +63,23 @@ def jsonrpc_error_response(request_id: int | str | None, code: int, message: str
 def jsonrpc_success_response(request_id: int | str | None, result: Any) -> dict[str, Any]:
     """Build a full JSON-RPC success response envelope."""
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+MAX_JSON_DEPTH = 100
+
+
+def exceeds_depth(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
+    """True when containers nest deeper than ``limit`` (iterative, never recurses)."""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, dict):
+            children: Any = item.values()
+        elif isinstance(item, list):
+            children = item
+        else:
+            continue
+        if depth > limit:
+            return True
+        stack.extend((child, depth + 1) for child in children)
+    return False

@@ -93,10 +93,14 @@ def auth_settings(**overrides: Any):
 
 def echo_handler(request: httpx.Request) -> httpx.Response:
     body = _json.loads(request.content)
-    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"echo": body["method"]}})
+    return httpx.Response(
+        200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"echo": body["method"]}}
+    )
 
 
-def build_app(handler=echo_handler, fetcher: ScriptedJwksFetcher | None = None, **settings_overrides):
+def build_app(
+    handler=echo_handler, fetcher: ScriptedJwksFetcher | None = None, **settings_overrides
+):
     settings = auth_settings(**settings_overrides)
     app = create_app(settings, jwks_fetcher=fetcher or ScriptedJwksFetcher())
     mock_client = DownstreamClient(settings, transport=httpx.MockTransport(handler))
@@ -149,8 +153,11 @@ class TestJwksCache:
             ]
         }
         fetcher = ScriptedJwksFetcher(jwks_document(), rotated)
-        cache = JwksCache(JWKS_URL, ttl_s=300.0, fetcher=fetcher)
+        now = [0.0]
+        cache = JwksCache(JWKS_URL, ttl_s=300.0, fetcher=fetcher, time_func=lambda: now[0])
         authenticator = JWTAuthenticator(auth_settings(), cache)
+        await cache.refresh()
+        now[0] = 31.0  # past the minimum interval between forced refreshes
 
         claims = await authenticator.validate(make_token(_OTHER_KEY, kid="key-2"))
 
@@ -219,7 +226,11 @@ class TestJWTAuthenticator:
 class TestAuthMiddleware:
     def test_missing_token_returns_401(self):
         tc, _ = build_app()
-        resp = tc.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"x-mcp-server": "fs"})
+        resp = tc.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            headers={"x-mcp-server": "fs"},
+        )
 
         assert resp.status_code == 401
         assert resp.headers.get("www-authenticate") == "Bearer"

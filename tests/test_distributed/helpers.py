@@ -28,4 +28,6 @@ async def wait_for_single_leader(pods, timeout_s: float = 8.0):
         if len(leaders) == 1:
             return leaders[0]
         await asyncio.sleep(0.02)
-    raise AssertionError(f"expected exactly one leader, got {[p.pod_id for p in pods if p.is_leader]}")
+    raise AssertionError(
+        f"expected exactly one leader, got {[p.pod_id for p in pods if p.is_leader]}"
+    )

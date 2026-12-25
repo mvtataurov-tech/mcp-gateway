@@ -24,7 +24,8 @@
 |--------|---------|
 | `jwks_not_loaded` | IdP недоступен или неверный `MCP_GW_JWKS_URL`; проверьте `curl $JWKS_URL`. |
 | `no_servers_registered` | Пустой/битый JSON в `MCP_GW_MCP_SERVERS` (частая ошибка — кавычки в shell/Helm). |
-| `no_reachable_server` | Сеть/DNS до mcp-server'ов, либо все breaker'ы открыты. |
+| `no_reachable_server` | Сеть/DNS до mcp-server'ов, не выдаётся токен для пробы, либо все breaker'ы открыты. |
+| `redis_unavailable` | Redis недоступен или неверный пароль. |
 
 ## 3. `-32001 Unauthorized` на tools/call
 
@@ -59,6 +60,17 @@ exchange для сервера (пустой `audience`).
 | `gateway.upstream_network_error` | DNS/сеть/pod не готов. |
 | `gateway.circuit_open` | Сработал breaker: `threshold` отказов за окно; авто-recovery через `CIRCUIT_RECOVERY_TIMEOUT_S`. |
 | `gateway.bulkhead_exhausted` | > `MAX_CONCURRENCY_PER_SERVER` in-flight на сервер — увеличьте лимит или разберите медленный downstream. |
+
+## 6a. Шлюз не стартует: `invalid configuration`
+
+Сообщение перечисляет, чего не хватает: `jwt_issuer`, `jwt_audience`, `jwks_url`,
+асимметричный алгоритм или настройки обмена токенов для серверов с `audience`.
+
+## 6b. `404` / `-32002 Session not found`
+
+Сессия истекла на сервере, подписана другим ключом или принадлежит другому пользователю.
+Клиент должен повторить `initialize`. Если это происходит при переключении между подами,
+задайте общий `MCP_GW_SESSION_SECRET`.
 
 ## 7. `413 Request payload too large`
 

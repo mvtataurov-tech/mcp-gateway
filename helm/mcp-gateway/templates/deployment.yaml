@@ -1,6 +1,6 @@
 {{- /* Deployment шлюза. Multi-pod режим:
       * stateStore.mode=redis → MCP_GW_REDIS_URL (+ exec-readiness с проверкой Redis);
-      * leaderElection.enabled → MCP_GW_POD_NAME (identity) + флаг выбора лидера;
+      * MCP_GW_POD_ID — identity пода, leaderElection.enabled → флаг выбора лидера;
       * preStop sleep + terminationGracePeriodSeconds — время на обновление Endpoints;
       * podAntiAffinity по kubernetes.io/hostname — разнесение реплик по нодам. */}}
 apiVersion: apps/v1
@@ -20,6 +20,11 @@ spec:
       labels:
         app.kubernetes.io/name: {{ .Chart.Name }}
         app.kubernetes.io/component: gateway
+      {{- if and .Values.secret.create (not .Values.secret.existingSecret) }}
+      annotations:
+        # перезапуск подов при смене значений Secret, которыми управляет чарт
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+      {{- end }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
@@ -54,15 +59,15 @@ spec:
             - name: MCP_GW_DOWNSTREAM_READ_TIMEOUT_S
               value: {{ .Values.config.downstreamReadTimeoutS | quote }}
             - name: MCP_GW_DOWNSTREAM_MAX_CONCURRENCY_PER_SERVER
-              value: {{ .Values.config.downstreamMaxConcurrencyPerServer | quote }}
+              value: {{ .Values.config.downstreamMaxConcurrencyPerServer | int64 | quote }}
             - name: MCP_GW_RETRY_MAX_ATTEMPTS
-              value: {{ .Values.config.retryMaxAttempts | quote }}
+              value: {{ .Values.config.retryMaxAttempts | int64 | quote }}
             - name: MCP_GW_CIRCUIT_FAILURE_THRESHOLD
-              value: {{ .Values.config.circuitFailureThreshold | quote }}
+              value: {{ .Values.config.circuitFailureThreshold | int64 | quote }}
             - name: MCP_GW_CIRCUIT_RECOVERY_TIMEOUT_S
               value: {{ .Values.config.circuitRecoveryTimeoutS | quote }}
             - name: MCP_GW_MAX_PAYLOAD_BYTES
-              value: {{ .Values.config.maxPayloadBytes | quote }}
+              value: {{ .Values.config.maxPayloadBytes | int64 | quote }}
             # --- auth (OAuth 2.1 resource server) ---
             - name: MCP_GW_AUTH_ENABLED
               value: {{ .Values.config.auth.enabled | quote }}
@@ -86,21 +91,44 @@ spec:
             - name: MCP_GW_TE_TIMEOUT_S
               value: {{ .Values.config.tokenExchange.timeoutS | quote }}
             {{- if or .Values.secret.create .Values.secret.existingSecret }}
-            # Client secret — только из Secret, никогда не рендерится в ConfigMap.
+            # Секреты — только из Secret.
             - name: MCP_GW_TE_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.secret.existingSecret | default .Chart.Name }}
+                  name: {{ include "mcp-gateway.secretName" . }}
                   key: te-client-secret
-            # Гард POST /admin/invalidate-cache (week 11): optional — без ключа
-            # эндпоинт открыт (cluster-internal), с ключом требует X-Admin-Token.
+                  optional: {{ not .Values.config.tokenExchange.enabled }}
+            # Без токена POST /admin/invalidate-cache отключён (403).
             - name: MCP_GW_ADMIN_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.secret.existingSecret | default .Chart.Name }}
+                  name: {{ include "mcp-gateway.secretName" . }}
                   key: admin-token
                   optional: true
+            # Ключ подписи Mcp-Session-Id, общий для всех подов
+            # (без него выводится из te-client-secret).
+            - name: MCP_GW_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mcp-gateway.secretName" . }}
+                  key: session-secret
+                  optional: true
+            {{- if eq .Values.stateStore.mode "redis" }}
+            - name: MCP_GW_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mcp-gateway.secretName" . }}
+                  key: redis-password
+                  optional: true
             {{- end }}
+            {{- end }}
+            # --- namespacing / rate limit ---
+            - name: MCP_GW_TOOL_NAMESPACE
+              value: {{ .Values.config.toolNamespace | quote }}
+            - name: MCP_GW_RATE_LIMIT_REQUESTS
+              value: {{ .Values.config.rateLimit.requests | int64 | quote }}
+            - name: MCP_GW_RATE_LIMIT_WINDOW_S
+              value: {{ .Values.config.rateLimit.windowS | int64 | quote }}
             # --- tool registry cache (week 11) ---
             - name: MCP_GW_TOOL_CACHE_TTL_S
               value: {{ .Values.config.toolCacheTtlS | quote }}
@@ -110,22 +138,20 @@ spec:
             - name: MCP_GW_MCP_SERVERS
               value: {{ .Values.config.mcpServers | toJson | quote }}
             # --- multi-pod state store ------------------------------------------
-            - name: MCP_GW_STATE_STORE
+            - name: MCP_GW_STATE_STORE_MODE
               value: {{ .Values.stateStore.mode | quote }}
             {{- if eq .Values.stateStore.mode "redis" }}
             # redis://host:port/db — внешний URL приоритетнее встроенного Redis.
             - name: MCP_GW_REDIS_URL
-              value: {{ include "mcp-gateway.redisUrl" . | quote }}
+              value: {{ required "redis-режим: задайте redis.externalUrl или redis.enabled=true" (include "mcp-gateway.redisUrl" .) | quote }}
             {{- end }}
-            {{- if .Values.leaderElection.enabled }}
             - name: MCP_GW_LEADER_ELECTION_ENABLED
-              value: "true"
-            # Identity пода для leader-ключа и pub/sub-дедупликации событий.
-            - name: MCP_GW_POD_NAME
+              value: {{ .Values.leaderElection.enabled | quote }}
+            # Identity пода для leader-ключа и дедупликации pub/sub-событий.
+            - name: MCP_GW_POD_ID
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            {{- end }}
           lifecycle:
             preStop:
               exec:
@@ -182,9 +208,6 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            - name: services-config
-              mountPath: /etc/mcp-gateway
-              readOnly: true
             {{- if or .Values.secret.create .Values.secret.existingSecret }}
             - name: gateway-secrets
               mountPath: /etc/mcp-gateway/secrets
@@ -193,15 +216,9 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
-        - name: services-config
-          configMap:
-            name: {{ .Chart.Name }}
-            items:
-              - key: services.yaml
-                path: services.yaml
         {{- if or .Values.secret.create .Values.secret.existingSecret }}
         - name: gateway-secrets
           secret:
-            secretName: {{ .Values.secret.existingSecret | default .Chart.Name }}
+            secretName: {{ include "mcp-gateway.secretName" . }}
             optional: true
         {{- end }}

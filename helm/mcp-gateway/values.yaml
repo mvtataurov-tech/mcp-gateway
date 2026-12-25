@@ -35,8 +35,8 @@ redis:
   externalUrl: ""
 
 leaderElection:
-  # Лидер выбирается для serial-ных admin-операций (invalidate-cache,
-  # hot-registration). Имеет смысл только при replicaCount > 1 / HPA.
+  # В redis-режиме только лидер опрашивает tools/list у MCP-серверов и делится
+  # результатом с остальными подами.
   enabled: true
 
 # --- graceful shutdown ----------------------------------------------------------
@@ -59,10 +59,17 @@ networkPolicy:
     - mcp-system
   mcpServerPort: 8080
   # Egress к IdP (JWKS + token endpoint): CIDR-и infra-подсетей.
+  # Обязательно при включённой авторизации или обмене токенов.
   egressIdpCidrs: [] # например ["10.20.0.0/16"]
   idpPort: 443
   # Egress к внешнему Redis (prod, когда redis.externalUrl задан):
   redisExternalCidr: ""
+  redisExternalPort: 6379
+  # Откуда Prometheus читает /metrics.
+  metricsFromNamespaces:
+    - monitoring
+  # Дополнительные egress-правила (IdP внутри кластера, OTLP-коллектор и т.п.).
+  extraEgress: []
 
 # --- resources (requests/limits) ---------------------------------------------
 resources:
@@ -124,11 +131,17 @@ secret:
   # Для прода предпочтителен existingSecret (External Secrets / Sealed Secrets),
   # тогда secret.create=false, а Secret заводится вне чарта.
   create: true
-  # Значение MCP_GW_TE_CLIENT_SECRET (обязательно при create=true и пустом existingSecret).
-  teClientSecret: "change-me"
+  # Значение MCP_GW_TE_CLIENT_SECRET (обязательно при включённом обмене токенов).
+  teClientSecret: ""
+  # X-Admin-Token; пусто — админ-эндпоинт отключён.
+  adminToken: ""
+  # Ключ подписи Mcp-Session-Id (случайная строка от 32 символов).
+  sessionSecret: ""
+  # Пароль Redis (встроенного или внешнего).
+  redisPassword: ""
   # Имя существующего Secret с ключом `te-client-secret` (+ опционально файлы
   # клиентских ключей из extraData — монтируются в /etc/mcp-gateway/secrets).
-  # Опциональный ключ `admin-token` → MCP_GW_ADMIN_TOKEN (гард админ-эндпоинта).
+  # Опциональные ключи: `admin-token`, `session-secret`, `redis-password`.
   existingSecret: ""
   # Дополнительные ключи Secret (например private_key_jwt-ключи; forward-compat):
   # client-key.pem: |
@@ -157,10 +170,17 @@ config:
     clientId: mcp-gateway
     cacheTtlS: "60"
     timeoutS: "5.0"
+  # Имена инструментов: always — <server>_<tool>, если серверов больше одного;
+  # collision — префикс только при совпадении имён (прежнее поведение).
+  toolNamespace: always
+  # Лимит запросов на (subject, server) за окно; 0 — выключен.
+  rateLimit:
+    requests: 0
+    windowS: 60
   # Tool registry cache (week 11): tools/list из TTL-снапшота + фоновый refresh.
   toolCacheTtlS: "300"
   toolCacheRefreshIntervalS: "60"
-  # Реестр downstream MCP-серверов (→ MCP_GW_MCP_SERVERS и ConfigMap services.yaml).
+  # Реестр downstream MCP-серверов (→ MCP_GW_MCP_SERVERS).
   # Per-server политика обмена зеркалит services.yaml mcp-server:
   #   audience — '' отключает обмен для сервера; scopes_read/write — по типу операции.
   mcpServers:
@@ -171,6 +191,3 @@ config:
       scopesWrite: ["fs.write"]
     - name: git
       url: http://git-mcp.mcp-system.svc.cluster.local:8080/mcp
-  # Raw-переопределение ConfigMap services.yaml (если задано — генерация из
-  # mcpServers отключается; удобно для полного паритета с политиками mcp-server).
-  servicesYaml: ""

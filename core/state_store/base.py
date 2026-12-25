@@ -1,37 +1,27 @@
 """``StateStore`` — the shared-state contract of the gateway (week 12).
 
-Multi-pod motivation: in single-pod mode every pod keeps its own registry,
-tool cache, rate-limit counters and locks *in process*. As soon as the
-gateway runs behind a Service with ``replicas > 1``, that state diverges:
+The server registry is **not** shared state: the configuration
+(``MCP_GW_MCP_SERVERS``) is identical on every pod. What pods do share through
+this protocol:
 
-  * an admin hot-add on pod A is invisible to pod B;
-  * per-pod rate limits multiply the effective limit by the replica count;
-  * two pods may run the same background job (no mutual exclusion);
-  * cache invalidation must be broadcast to every replica.
+  * the tool list fetched by the leader (and its invalidation);
+  * rate-limit counters;
+  * the leader lock;
+  * the cross-pod notification channel.
 
-The :class:`StateStore` protocol hides where that state lives. Two
-implementations ship with the gateway:
+Two implementations ship with the gateway:
 
   * :class:`~core.state_store.memory.InMemoryStateStore` — single-pod, zero
     infrastructure (pub/sub degrades to a local queue for interface parity);
   * :class:`~core.state_store.redis.RedisStateStore` — multi-pod shared state.
 
-Week 14 additions: :meth:`renew_lock` (leader-election heartbeat) and
-:meth:`events_channel` (the canonical cross-pod notification channel).
-
-Type aliases:
-  * ``Service``  — a registry entry (:class:`services.registry.ServerRecord`);
-  * ``ToolList`` — the wire-format ``tools/list`` payload for one server.
+``ToolList`` is the wire-format ``tools/list`` payload stored under one key.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Protocol, runtime_checkable
-
-from services.registry import ServerRecord
-
-#: A registry entry (static config + cached runtime metadata).
-Service = ServerRecord
+from collections.abc import Callable
+from typing import Any, Protocol, runtime_checkable
 
 #: Wire-format ``tools/list`` payload of a single downstream server.
 ToolList = list[dict[str, Any]]
@@ -39,23 +29,10 @@ ToolList = list[dict[str, Any]]
 
 @runtime_checkable
 class StateStore(Protocol):
-    """Shared gateway state: registry, tool cache, rate limits, locks, pub/sub."""
-
-    # ------------------------------------------------------------- registry --
-    async def get_registry(self) -> dict[str, Service]:
-        """All registered services keyed by name."""
-        ...
-
-    async def set_service(self, service: Service) -> None:
-        """Add or replace a single service in the registry."""
-        ...
-
-    async def remove_service(self, name: str) -> None:
-        """Remove a service; missing names are a no-op."""
-        ...
+    """Shared gateway state: tool cache, rate limits, locks, pub/sub."""
 
     # ------------------------------------------------------------ tool cache --
-    async def get_tool_cache(self, server_name: str) -> Optional[ToolList]:
+    async def get_tool_cache(self, server_name: str) -> ToolList | None:
         """Cached ``tools/list`` for a server, or None on miss/expiry."""
         ...
 
@@ -69,7 +46,7 @@ class StateStore(Protocol):
 
     # ------------------------------------------------------------ rate limit --
     async def check_rate_limit(self, key: str, limit: int, window: int) -> bool:
-        """Sliding-window limiter; True when the request is allowed."""
+        """Sliding-window limiter; True when allowed. Rejected hits are not counted."""
         ...
 
     # ----------------------------------------------------------------- locks --
@@ -91,14 +68,14 @@ class StateStore(Protocol):
 
     # --------------------------------------------------------------- pub/sub --
     def events_channel(self) -> str:
-        """Canonical cross-pod notification channel (registry/cache/leader)."""
+        """Canonical cross-pod notification channel (cache/leader)."""
         ...
 
     async def publish(self, channel: str, message: str) -> None:
         """Broadcast a message to all subscribers of the channel."""
         ...
 
-    async def subscribe(self, channel: str, callback: Callable) -> None:
+    async def subscribe(self, channel: str, callback: Callable[[str], object]) -> None:
         """Register a callback invoked with every message on the channel.
 
         The callback may be sync or async; both are supported by every store.

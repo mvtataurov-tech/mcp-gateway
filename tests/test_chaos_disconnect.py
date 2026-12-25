@@ -14,7 +14,8 @@ Scenario matrix:
 from __future__ import annotations
 
 import json as _json
-from typing import Any, AsyncIterator
+from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 from fastapi.testclient import TestClient
@@ -40,7 +41,9 @@ class FakeClock:
 class TruncatingStream(httpx.AsyncByteStream):
     """Yields chunks, then kills the connection (or times out) mid-body."""
 
-    def __init__(self, chunks: list[bytes], *, fail_with: type[Exception] = httpx.ReadError) -> None:
+    def __init__(
+        self, chunks: list[bytes], *, fail_with: type[Exception] = httpx.ReadError
+    ) -> None:
         self._chunks = chunks
         self._fail_with = fail_with
 
@@ -85,7 +88,9 @@ def sse_timeout_handler(request: httpx.Request) -> httpx.Response:
 
 def healthy_handler(request: httpx.Request) -> httpx.Response:
     body = _json.loads(request.content)
-    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"ok": True}})
+    return httpx.Response(
+        200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"ok": True}}
+    )
 
 
 def build(handler, **client_kwargs) -> tuple[TestClient, DownstreamClient]:
@@ -100,7 +105,12 @@ def build(handler, **client_kwargs) -> tuple[TestClient, DownstreamClient]:
 
 
 def tools_call(req_id: int = 7) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "invoke_operation"}}
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "tools/call",
+        "params": {"name": "invoke_operation"},
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -136,22 +146,24 @@ class TestMidRequestDisconnects:
         assert "timed out" in body["error"]["message"].lower()
 
     def test_disconnect_during_aggregation_degrades_gracefully(self):
-        state: dict[str, Any] = {}
-
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.host == "fs-mcp.internal":
                 return json_disconnect_handler(request)
             body = _json.loads(request.content)
             return httpx.Response(
                 200,
-                json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"tools": [{"name": "search"}]}},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "result": {"tools": [{"name": "search"}]},
+                },
             )
 
         tc, _ = build(handler)
         resp = tc.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 
         result = resp.json()["result"]
-        assert {t["name"] for t in result["tools"]} == {"search"}  # healthy git contributes
+        assert {t["name"] for t in result["tools"]} == {"git_search"}  # healthy git contributes
         assert set(result["_gateway_meta"]["degraded_servers"]) == {"fs"}
         assert "unreachable" in result["_gateway_meta"]["degraded_servers"]["fs"].lower()
 
@@ -181,7 +193,7 @@ class TestNoLeaksAfterChaos:
         assert state["attempts"] == 5
         assert not client.bulkhead("fs").is_full()  # no leaked permits / hung slots
         assert client.breaker("fs").state is CircuitState.OPEN
-        assert client.session_id("fs") is None  # no stale session entries
+        assert client.session_id("fs", None) is None  # no stale session entries
 
         # --- 6th call: rejected locally, zero additional network I/O ----------
         resp = tc.post("/mcp", json=tools_call(), headers={"x-mcp-server": "fs"})

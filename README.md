@@ -15,12 +15,16 @@ mcp-gateway/
 │   ├── resilience.py           # CircuitBreaker, RetryPolicy (full jitter), Bulkhead
 │   ├── auth.py                 # JWT validation middleware + cached JWKS (OAuth 2.1 RS)
 │   ├── observability.py        # OTel tracing setup + Prometheus registry & /metrics
-│   └── sse.py                  # incremental SSE frame parser (Streamable HTTP responses)
+│   ├── sse.py                  # incremental SSE frame parser (Streamable HTTP responses)
+│   ├── sessions.py             # signed Mcp-Session-Id bound to the caller
+│   ├── readiness.py            # background downstream probes for /readyz
+│   ├── leader.py               # leader election
+│   └── state_store/            # memory | redis shared state
 ├── api/mcp_router.py           # POST /mcp — JSON-RPC 2.0 entrypoint
 ├── models/jsonrpc.py           # JSON-RPC envelope models + error codes
 ├── services/
 │   ├── downstream_client.py    # httpx client: CB/retry/bulkhead, SSE parsing, session ids
-│   ├── registry.py             # dynamic ServiceRegistry (hot reload from ConfigMap)
+│   ├── registry.py             # ServiceRegistry built from MCP_GW_MCP_SERVERS
 │   └── aggregator.py           # fan-out tools/list aggregation, namespacing, route map
 ├── tests/
 │   └── mock_mcp_server.py      # FastMCP-compatible mcp-server emulation (contract mock)
@@ -36,11 +40,9 @@ The gateway speaks the exact Streamable HTTP dialect of
 
 - responses parsed from **both** `application/json` and `text/event-stream`
   (incremental SSE parser; mid-stream disconnect keeps complete frames);
-- session ids captured from `Mcp-Session-Id` / `X-MCP-Session-Id` and echoed
-  back per server under both header names;
-- `tools/list` fan-out aggregation with `<server>_<tool>` namespacing —
-  e.g. `billing_invoke_operation` routes to the billing server's base_url
-  with `params.name = invoke_operation` restored.
+- per-caller downstream sessions; the agent only sees a signed `Mcp-Session-Id`;
+- `tools/list` fan-out aggregation; with several servers every tool is named
+  `<server>_<tool>` and `tools/call` restores the original name.
 
 Full matrix, error mapping and known limitations: **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
 
@@ -70,23 +72,30 @@ curl -s localhost:8080/mcp \
 ## Tests & coverage
 
 ```bash
-pytest                                          # full suite (~95 tests)
+pytest                                          # full suite
+make test-e2e                                   # two real pods + Redis (Docker)
+ruff check . && black --check .
+mypy --strict core api models services main.py
 pytest tests/test_contract_mcp.py -v            # contract tests vs the mock mcp-server
 
-# 100% branch coverage for routing + protocol parsing modules:
-pytest --cov=api --cov=models \
-       --cov=services.downstream_client --cov=core.sse \
-       --cov-report=term-missing
+# 100% branch coverage gate
+pytest --cov --cov-fail-under=100
 ```
 
 ## Docker & Kubernetes
 
 ```bash
-docker build -t mcp-gateway:0.5.0 .
-docker run --rm -p 8080:8080 --env-file .env mcp-gateway:0.5.0
+docker build -t mcp-gateway:0.8.0 .
+docker run --rm -p 8080:8080 --env-file .env mcp-gateway:0.8.0
 
 helm install mcp-gateway ./helm/mcp-gateway \
-  --set config.auth.jwksUrl=https://auth.internal/.well-known/jwks.json
+  --set config.auth.issuer=https://auth.internal \
+  --set config.auth.jwksUrl=https://auth.internal/.well-known/jwks.json \
+  --set config.tokenExchange.idpTokenUrl=https://auth.internal/oauth2/token \
+  --set secret.existingSecret=mcp-gateway-secrets \
+  --set 'networkPolicy.egressIdpCidrs={10.20.0.0/16}'
 kubectl -n mcp-system port-forward svc/mcp-gateway 8080:8080
 curl -s localhost:8080/readyz
 ```
+
+Upgrading from 0.7.0: read the breaking changes in [CHANGELOG.md](CHANGELOG.md).

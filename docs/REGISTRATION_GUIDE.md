@@ -103,12 +103,12 @@ paths:
 
 ---
 
-## Шаг 2. Запись в services.yaml / реестре шлюза
+## Шаг 2. Запись в реестре шлюза
 
 ### 2.1 Helm values (продакшен)
 
-Добавьте сервер в `config.mcpServers` — это единый источник: рендерится и в env
-`MCP_GW_MCP_SERVERS`, и в ConfigMap `services.yaml`:
+Добавьте сервер в `config.mcpServers` — он рендерится в env
+`MCP_GW_MCP_SERVERS`:
 
 ```yaml
 config:
@@ -120,9 +120,9 @@ config:
       scopesWrite: ["notifications.write"]
 ```
 
-### 2.2 Per-service политики (services.yaml)
+### 2.2 Политики на стороне mcp-server (services.yaml)
 
-Политики mcp-server/шлюза — зеркало реестра (audience и scopes **обязаны совпадать**):
+Политики mcp-server — зеркало реестра шлюза (audience и scopes **обязаны совпадать**):
 
 ```yaml
 services:

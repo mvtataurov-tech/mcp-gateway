@@ -1,23 +1,25 @@
 """``POST /mcp`` — Streamable HTTP entrypoint accepting JSON-RPC 2.0.
 
-Special methods handled by the gateway itself:
-  * ``tools/list``  — fan-out aggregation across all enabled servers with
-    graceful degradation (see :mod:`services.aggregator`); week 11: served from
-    the in-process :class:`~services.tool_cache.ToolRegistryCache` when present
-    (TTL snapshot + background refresh), falling back to a live aggregation;
-  * ``tools/call``  — routed through the namespace map built during the last
-    aggregation; falls back to header/params-based routing when no route is
-    known yet.
+Handled by the gateway itself:
+  * notifications (no ``id``) — always ``202``; forwarded best-effort when a
+    target server is known;
+  * ``initialize`` / ``ping`` without an explicit target when the gateway does
+    not have exactly one server;
+  * ``tools/list`` — aggregation (served from
+    :class:`~services.tool_cache.ToolRegistryCache` when present), filtered by
+    the caller's scopes.
 
-Week 6 — token exchange (RFC 8693): before a forwarded request hits the target
-mcp-server, the gateway exchanges the agent's JWT for a service-scoped token:
-  * scope policy mirrors mcp-server ``services.yaml``: GET/HEAD-equivalent
-    methods use ``scopes_read``, everything else uses ``scopes_write``;
-  * the agent's granted scopes (``scope``/``scp`` claim) are pre-checked so an
-    under-scoped agent is rejected with -32001 **before** any IdP round-trip;
-  * every exchange failure maps to a strict JSON-RPC error -32001 (Unauthorized)
-    with no IdP details echoed back; a request that carries no subject token at
-    all (e.g. auth disabled) is rejected with -32600 (Invalid Request).
+Everything else is forwarded: ``tools/call`` through the route map built by the
+aggregation, other methods by ``X-MCP-Server`` / ``params.server`` / the single
+enabled server.
+
+Authorization and protection, applied before a request leaves the gateway:
+  * with auth enabled, the server's ``scopes_read`` / ``scopes_write`` must be
+    granted to the caller (independently of token exchange);
+  * an optional rate limit per (subject, server) → HTTP 429;
+  * RFC 8693 token exchange for servers with an ``audience``;
+  * ``Mcp-Session-Id`` is wrapped and bound to (caller, server), see
+    :mod:`core.sessions`.
 
 The request body is buffered (size-capped) by the payload-guard middleware in
 ``main.py`` and read from ``request.state.raw_body``.
@@ -26,22 +28,33 @@ The request body is buffered (size-capped) by the payload-guard middleware in
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
 from core.config import Settings
+from core.sessions import GATEWAY, SessionCodec, principal_of
+from core.sessions import PREFIX as SESSION_PREFIX
 from models.jsonrpc import (
     ErrorCode,
     JSONRPCRequest,
+    exceeds_depth,
     jsonrpc_error_response,
     jsonrpc_success_response,
 )
 from services.aggregator import ToolsAggregator
-from services.downstream_client import DownstreamClient
+from services.downstream_client import (
+    SESSION_HEADER_MCP,
+    SESSION_HEADER_X,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    DownstreamClient,
+    SessionExpiredError,
+    UpstreamError,
+)
 from services.registry import ServerRecord, ServiceRegistry
 from services.token_exchange import (
     TokenExchangeError,
@@ -61,18 +74,40 @@ TRACE_HEADER = "x-trace-id"
 IDEMPOTENT_METHODS = frozenset({"tools/list", "resources/list", "prompts/list", "ping"})
 
 
-def _resolve_server_name(request: Request, rpc_request: JSONRPCRequest, registry: ServiceRegistry) -> str | None:
-    """Resolution order: ``X-MCP-Server`` header > ``params.server`` > single enabled server."""
+def _error(
+    request_id: int | str | None,
+    code: int,
+    message: str,
+    *,
+    status: int = 200,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status,
+        headers=headers,
+        content=jsonrpc_error_response(request_id, code, message),
+    )
+
+
+def _explicit_server_name(request: Request, rpc_request: JSONRPCRequest) -> str | None:
     header_value = request.headers.get(SERVER_HEADER)
     if header_value:
         return header_value
-
     params = rpc_request.params
     if isinstance(params, dict):
         value = params.get("server")
         if isinstance(value, str) and value:
             return value
+    return None
 
+
+def _resolve_server_name(
+    request: Request, rpc_request: JSONRPCRequest, registry: ServiceRegistry
+) -> str | None:
+    """Resolution order: ``X-MCP-Server`` header > ``params.server`` > single enabled server."""
+    explicit = _explicit_server_name(request, rpc_request)
+    if explicit:
+        return explicit
     enabled = registry.enabled_servers()
     if len(enabled) == 1:
         return enabled[0].name
@@ -95,143 +130,222 @@ def _subject_token(request: Request) -> str | None:
     return None
 
 
-@router.post("/mcp", summary="Streamable HTTP MCP entrypoint (JSON-RPC 2.0)")
-async def mcp_endpoint(request: Request) -> JSONResponse:
+def _claims(request: Request) -> dict[str, Any]:
+    return getattr(request.state, "claims", None) or {}
+
+
+def _required_scopes(server: ServerRecord, rpc_method: str) -> list[str]:
+    return scopes_for_method(
+        effective_http_method(rpc_method), server.scopes_read, server.scopes_write
+    )
+
+
+async def _rate_limited(request: Request, target: str) -> JSONResponse | None:
+    """429 when the caller exhausted its window for ``target``."""
     settings: Settings = request.app.state.settings
-    client: DownstreamClient = request.app.state.downstream_client
+    if settings.rate_limit_requests <= 0:
+        return None
+    caller = principal_of(_claims(request), _subject_token(request))
+    if caller is None:
+        caller = request.client.host if request.client else "unknown"
+    allowed = await request.app.state.state_store.check_rate_limit(
+        f"{caller}:{target}", settings.rate_limit_requests, settings.rate_limit_window_s
+    )
+    if allowed:
+        return None
+    logger.warning("ratelimit.exceeded", target_server=target)
+    return _error(
+        getattr(request.state, "jsonrpc_id", None),
+        ErrorCode.RATE_LIMITED,
+        "Rate limit exceeded",
+        status=429,
+        headers={"Retry-After": str(settings.rate_limit_window_s)},
+    )
+
+
+def _visible_tools(
+    request: Request,
+    tools: list[dict[str, Any]],
+    routes: dict[str, tuple[str, str]],
+    failed: dict[str, str],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Tools the caller may see, plus the names of servers hidden from them."""
+    settings: Settings = request.app.state.settings
+    registry: ServiceRegistry = request.app.state.registry
+    if not settings.auth_enabled:
+        return tools, set()
+    hidden = {
+        server.name
+        for server in registry.enabled_servers()
+        if missing_required_scopes(_claims(request), server.scopes_read)
+    }
+    if not hidden:
+        return tools, hidden
+    visible = [t for t in tools if routes.get(str(t.get("name")), ("", ""))[0] not in hidden]
+    return visible, hidden
+
+
+async def _tools_list(request: Request, rpc_request: JSONRPCRequest) -> JSONResponse:
+    limited = await _rate_limited(request, "tools/list")
+    if limited is not None:
+        return limited
+    aggregator: ToolsAggregator = request.app.state.aggregator
+    cache = getattr(request.app.state, "tool_cache", None)
+    view = await cache.get() if cache is not None else await aggregator.aggregate()
+
+    tools, hidden = _visible_tools(request, view.tools, view.routes, view.servers_failed)
+    result: dict[str, Any] = {"tools": tools}
+    degraded = {name: why for name, why in view.servers_failed.items() if name not in hidden}
+    if degraded:
+        # degraded mode: tell the agent which servers did not contribute
+        result["_gateway_meta"] = {
+            "servers_ok": [name for name in view.servers_ok if name not in hidden],
+            "degraded_servers": degraded,
+        }
+    logger.info(
+        "mcp.tools_list",
+        tools=len(tools),
+        servers_ok=view.servers_ok,
+        degraded=list(view.servers_failed),
+        cached=cache is not None,
+    )
+    return JSONResponse(content=jsonrpc_success_response(rpc_request.id, result))
+
+
+def _local_response(request: Request, rpc_request: JSONRPCRequest) -> JSONResponse:
+    """``initialize`` / ``ping`` answered by the gateway itself."""
+    result: dict[str, Any] = {}
+    headers: dict[str, str] = {}
+    if rpc_request.method == "initialize":
+        # the agent's own session: keys the downstream sessions opened for it
+        codec: SessionCodec = request.app.state.session_codec
+        principal = principal_of(_claims(request), _subject_token(request))
+        headers[SESSION_HEADER_MCP] = codec.wrap(GATEWAY, uuid.uuid4().hex, principal)
+        params = rpc_request.params if isinstance(rpc_request.params, dict) else {}
+        requested = params.get("protocolVersion")
+        version = (
+            requested
+            if requested in SUPPORTED_PROTOCOL_VERSIONS
+            else SUPPORTED_PROTOCOL_VERSIONS[-1]
+        )
+        settings: Settings = request.app.state.settings
+        result = {
+            "protocolVersion": version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": settings.app_name, "version": request.app.version},
+        }
+    return JSONResponse(content=jsonrpc_success_response(rpc_request.id, result), headers=headers)
+
+
+async def _route_tool_call(
+    request: Request, rpc_request: JSONRPCRequest
+) -> tuple[ServerRecord | None, dict[str, Any] | None, JSONResponse | None]:
+    """``(server, params_override, error)`` for ``tools/call``."""
     registry: ServiceRegistry = request.app.state.registry
     aggregator: ToolsAggregator = request.app.state.aggregator
-
-    # --- 1. body (buffered & size-capped by the payload-guard middleware) ------
-    raw_bytes: bytes = getattr(request.state, "raw_body", b"") or b""
-
-    try:
-        raw = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return JSONResponse(
-            content=jsonrpc_error_response(None, ErrorCode.PARSE_ERROR, "Body is not valid JSON")
+    params = rpc_request.params
+    name = params.get("name") if isinstance(params, dict) else None
+    if not isinstance(params, dict) or not isinstance(name, str) or not name:
+        return (
+            None,
+            None,
+            _error(rpc_request.id, ErrorCode.INVALID_PARAMS, "params.name is required"),
         )
 
-    if isinstance(raw, list):
-        # Batch support lands in a later week; reject explicitly.
-        return JSONResponse(
-            content=jsonrpc_error_response(None, ErrorCode.INVALID_REQUEST, "JSON-RPC batch requests are not supported yet")
-        )
-
-    request.state.jsonrpc_id = raw.get("id") if isinstance(raw, dict) else None
-
-    try:
-        rpc_request = JSONRPCRequest.model_validate(raw)
-    except ValidationError:
-        return JSONResponse(
-            content=jsonrpc_error_response(request.state.jsonrpc_id, ErrorCode.INVALID_REQUEST, "Invalid JSON-RPC request envelope")
-        )
-
-    # --- 2. tools/list: cache-first (week 11), fan-out fallback -----------------
-    if rpc_request.method == "tools/list":
+    # Names are only ever rewritten when there are several servers.
+    several = len(registry.enabled_servers()) > 1
+    explicit = _explicit_server_name(request, rpc_request)
+    # Before the first listing, load the map if the name may be a gateway alias.
+    if several and not aggregator.routes and (explicit is None or name.startswith(f"{explicit}_")):
         cache = getattr(request.app.state, "tool_cache", None)
         if cache is not None:
-            snapshot = await cache.get()
-            result: dict[str, Any] = {"tools": snapshot.tools}
-            if snapshot.servers_failed:
-                # degraded mode: tell the agent which servers did not contribute
-                result["_gateway_meta"] = {
-                    "servers_ok": snapshot.servers_ok,
-                    "degraded_servers": snapshot.servers_failed,
-                }
-            logger.info(
-                "mcp.tools_list",
-                tools=len(snapshot.tools),
-                servers_ok=snapshot.servers_ok,
-                degraded=list(snapshot.servers_failed),
-                cached=True,
-            )
+            await cache.get()
         else:
-            aggregated = await aggregator.aggregate()
-            result = {"tools": aggregated.tools}
-            if aggregated.servers_failed:
-                # degraded mode: tell the agent which servers did not contribute
-                result["_gateway_meta"] = {
-                    "servers_ok": aggregated.servers_ok,
-                    "degraded_servers": aggregated.servers_failed,
-                }
-            logger.info(
-                "mcp.tools_list",
-                tools=len(aggregated.tools),
-                servers_ok=aggregated.servers_ok,
-                degraded=list(aggregated.servers_failed),
-                cached=False,
-            )
-        return JSONResponse(content=jsonrpc_success_response(rpc_request.id, result))
+            await aggregator.aggregate()
 
-    # --- 3. tools/call: route via the namespace map -----------------------------
-    routed_server: ServerRecord | None = None
-    params_override: dict[str, Any] | None = None
-    if rpc_request.method == "tools/call" and isinstance(rpc_request.params, dict):
-        tool_name = rpc_request.params.get("name")
-        route = aggregator.route(tool_name) if isinstance(tool_name, str) else None
-        if route is not None:
-            server_name, original_tool = route
-            routed_server = registry.get(server_name)
-            params_override = {**rpc_request.params, "name": original_tool}
+    route = aggregator.route(name)
+    if route is not None:
+        server_name, original = route
+        override = {key: value for key, value in params.items() if key != "server"}
+        override["name"] = original
+        return registry.get(server_name), override, None
 
-    # --- 4. resolve target server ----------------------------------------------
-    if routed_server is not None:
-        server: ServerRecord | None = routed_server
-    else:
-        server_name = _resolve_server_name(request, rpc_request, registry)
-        if server_name is None:
-            return JSONResponse(
-                content=jsonrpc_error_response(
-                    rpc_request.id, ErrorCode.INVALID_REQUEST, f"No target MCP server specified (set the {SERVER_HEADER} header or params.server)"
-                )
-            )
-        server = registry.get(server_name)
-        if server is None:
-            logger.warning("server.unknown", requested_server=server_name)
-            return JSONResponse(
-                content=jsonrpc_error_response(rpc_request.id, ErrorCode.UNKNOWN_SERVER, "Unknown target MCP server")
-            )
+    if several and explicit is None:
+        logger.warning("tools.unknown", tool=name[:128])
+        return None, None, _error(rpc_request.id, ErrorCode.INVALID_PARAMS, "Unknown tool")
+    return None, None, None
+
+
+async def _forward(
+    request: Request,
+    rpc_request: JSONRPCRequest,
+    server: ServerRecord,
+    params_override: dict[str, Any] | None,
+    *,
+    notification: bool,
+) -> Response:
+    settings: Settings = request.app.state.settings
+    client: DownstreamClient = request.app.state.downstream_client
+    codec: SessionCodec = request.app.state.session_codec
+    request_id = rpc_request.id
 
     request.state.target_server = server.name
     structlog.contextvars.bind_contextvars(target_server=server.name)
 
-    # --- 5. token exchange (RFC 8693): per-service audience + scopes --------------
-    extra_headers: dict[str, str] | None = None
+    # --- authorization ----------------------------------------------------------
     exchanger: TokenExchangeService | None = getattr(request.app.state, "token_exchange", None)
-    if exchanger is not None and exchanger.configured and server.audience:
-        subject_token = _subject_token(request)
-        if not subject_token:
-            # exchange required but the request carried no bearer token at all
-            logger.warning("authz.subject_token_missing", target_server=server.name)
-            return JSONResponse(
-                content=jsonrpc_error_response(rpc_request.id, ErrorCode.INVALID_REQUEST, "Subject token required for token exchange")
-            )
+    needs_exchange = exchanger is not None and exchanger.configured and bool(server.audience)
+    subject_token = _subject_token(request)
+    if needs_exchange and not subject_token:
+        # exchange required but the request carried no bearer token at all
+        logger.warning("authz.subject_token_missing", target_server=server.name)
+        return _error(
+            request_id, ErrorCode.INVALID_REQUEST, "Subject token required for token exchange"
+        )
 
-        http_method = effective_http_method(rpc_request.method)
-        scopes = scopes_for_method(http_method, server.scopes_read, server.scopes_write)
-
+    scopes = _required_scopes(server, rpc_request.method)
+    if settings.auth_enabled or needs_exchange:
         # pre-check: reject an under-scoped agent before any IdP round-trip
-        claims: dict[str, Any] = getattr(request.state, "claims", None) or {}
-        missing = missing_required_scopes(claims, scopes)
+        missing = missing_required_scopes(_claims(request), scopes)
         if missing:
             logger.warning("authz.scope_missing", target_server=server.name, required=len(missing))
-            return JSONResponse(
-                content=jsonrpc_error_response(rpc_request.id, ErrorCode.UNAUTHORIZED, "Unauthorized")
-            )
+            return _error(request_id, ErrorCode.UNAUTHORIZED, "Unauthorized")
 
+    limited = await _rate_limited(request, server.name)
+    if limited is not None:
+        return limited
+
+    extra_headers: dict[str, str] | None = None
+    if needs_exchange and exchanger is not None and subject_token:
         try:
             downstream_token = await exchanger.exchange(subject_token, server.audience, scopes)
         except TokenExchangeError as exc:
             # reason is log-only; the client sees the strict -32001 envelope
             logger.warning("authz.exchange_failed", target_server=server.name, reason=exc.reason)
-            return JSONResponse(
-                content=jsonrpc_error_response(rpc_request.id, ErrorCode.UNAUTHORIZED, "Unauthorized")
-            )
+            return _error(request_id, ErrorCode.UNAUTHORIZED, "Unauthorized")
         extra_headers = {"authorization": f"Bearer {downstream_token}"}
 
-    # --- 6. forward downstream (UpstreamError propagates to the global handler) -
+    # --- session bound to (caller, server) ---------------------------------------
+    principal = principal_of(_claims(request), subject_token)
+    session: str | None = None
+    presented = request.headers.get(SESSION_HEADER_MCP) or request.headers.get(SESSION_HEADER_X)
+    if presented and presented.startswith(SESSION_PREFIX):
+        unwrapped = codec.unwrap(presented, principal)
+        if unwrapped is None:
+            logger.warning("session.rejected", target_server=server.name)
+            return _error(request_id, ErrorCode.SESSION_NOT_FOUND, "Session not found", status=404)
+        if unwrapped[0] == server.name:
+            session = unwrapped[1]
+        elif unwrapped[0] == GATEWAY:
+            principal = f"{principal or 'anonymous'}:{unwrapped[1]}"
+    issued: list[str] = []
+
+    # --- forward (other UpstreamErrors propagate to the global handler) ------------
     payload = rpc_request.model_dump(exclude_none=True)
+    if not notification:
+        payload["id"] = request_id  # keep an explicit null id
+    else:
+        payload.pop("id", None)
     if params_override is not None:
         payload["params"] = params_override
     else:
@@ -239,17 +353,108 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
         if isinstance(params, dict):
             params.pop("server", None)  # routing hint must not leak upstream
 
-    data = await client.call(
-        server,
-        payload,
-        allow_retry=rpc_request.method in IDEMPOTENT_METHODS,
-        extra_headers=extra_headers,
+    try:
+        data = await client.call(
+            server,
+            payload,
+            allow_retry=rpc_request.method in IDEMPOTENT_METHODS,
+            extra_headers=extra_headers,
+            session=session,
+            principal=principal,
+            on_session=issued.append,
+        )
+    except SessionExpiredError:
+        return _error(request_id, ErrorCode.SESSION_NOT_FOUND, "Session not found", status=404)
+
+    headers: dict[str, str] = {}
+    if issued and issued[0] != session and rpc_request.method == "initialize":
+        headers[SESSION_HEADER_MCP] = codec.wrap(server.name, issued[0], principal)
+        headers[SESSION_HEADER_X] = headers[SESSION_HEADER_MCP]
+    if notification:
+        return Response(status_code=202)
+
+    logger.info("mcp.forwarded", method=rpc_request.method)
+    key = "error" if "error" in data else "result"
+    return JSONResponse(
+        content={"jsonrpc": "2.0", "id": request_id, key: data[key]}, headers=headers
     )
 
-    # --- 7. shape the response ---------------------------------------------------
-    if isinstance(data, dict) and "error" in data and "result" not in data:
-        return JSONResponse(content={"jsonrpc": "2.0", "id": rpc_request.id, "error": data["error"]})
 
-    result = data.get("result") if isinstance(data, dict) else None
-    logger.info("mcp.forwarded", method=rpc_request.method)
-    return JSONResponse(content=jsonrpc_success_response(rpc_request.id, result))
+@router.post("/mcp", summary="Streamable HTTP MCP entrypoint (JSON-RPC 2.0)")
+async def mcp_endpoint(request: Request) -> Response:
+    registry: ServiceRegistry = request.app.state.registry
+
+    # --- 1. body (buffered & size-capped by the payload-guard middleware) ------
+    raw_bytes: bytes = getattr(request.state, "raw_body", b"") or b""
+
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return _error(None, ErrorCode.PARSE_ERROR, "Body is not valid JSON")
+
+    if isinstance(raw, list):
+        # Batch support lands in a later week; reject explicitly.
+        return _error(
+            None, ErrorCode.INVALID_REQUEST, "JSON-RPC batch requests are not supported yet"
+        )
+
+    if exceeds_depth(raw):
+        return _error(None, ErrorCode.INVALID_REQUEST, "JSON is nested too deeply")
+
+    request.state.jsonrpc_id = raw.get("id") if isinstance(raw, dict) else None
+
+    try:
+        rpc_request = JSONRPCRequest.model_validate(raw)
+    except ValidationError:
+        raw_id = request.state.jsonrpc_id
+        safe_id = raw_id if isinstance(raw_id, (int, str)) else None
+        return _error(safe_id, ErrorCode.INVALID_REQUEST, "Invalid JSON-RPC request envelope")
+
+    # --- 2. notifications: no response body, never an error ----------------------
+    if "id" not in raw:
+        name = _resolve_server_name(request, rpc_request, registry)
+        target = registry.get(name) if name else None
+        if target is not None:
+            try:
+                response = await _forward(request, rpc_request, target, None, notification=True)
+            except UpstreamError as exc:
+                logger.warning(
+                    "mcp.notification_dropped", target_server=target.name, reason=exc.message
+                )
+            else:
+                if response.status_code in (404, 429):
+                    return response
+        return Response(status_code=202)
+
+    # --- 3. methods the gateway answers itself -----------------------------------
+    if rpc_request.method == "tools/list":
+        return await _tools_list(request, rpc_request)
+    if (
+        rpc_request.method in ("initialize", "ping")
+        and _explicit_server_name(request, rpc_request) is None
+        and len(registry.enabled_servers()) != 1
+    ):
+        return _local_response(request, rpc_request)
+
+    # --- 4. routing ----------------------------------------------------------------
+    server: ServerRecord | None = None
+    params_override: dict[str, Any] | None = None
+    if rpc_request.method == "tools/call":
+        server, params_override, failure = await _route_tool_call(request, rpc_request)
+        if failure is not None:
+            return failure
+
+    if server is None:
+        server_name = _resolve_server_name(request, rpc_request, registry)
+        if server_name is None:
+            return _error(
+                rpc_request.id,
+                ErrorCode.INVALID_REQUEST,
+                f"No target MCP server specified (set the {SERVER_HEADER} header or params.server)",
+            )
+        server = registry.get(server_name)
+        if server is None:
+            logger.warning("server.unknown", requested_server=server_name)
+            return _error(rpc_request.id, ErrorCode.UNKNOWN_SERVER, "Unknown target MCP server")
+
+    return await _forward(request, rpc_request, server, params_override, notification=False)

@@ -1,7 +1,7 @@
 """Contract suite: identical scenarios run against every StateStore impl.
 
 Parameterized via the ``store`` fixture (ids: memory / redis) — both must
-behave identically for registry CRUD, TTL expiry, concurrent writes,
+behave identically for tool-cache TTL expiry,
 sliding-window rate limiting, lock contention and pub/sub delivery.
 TTL-sensitive tests use freezegun's ``freezer`` (both stores evaluate expiry
 against ``time.time()``).
@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import asyncio
 
-from core.state_store.base import Service, ToolList
-from services.registry import ServerRecord
+from core.state_store import InMemoryStateStore, RedisStateStore
+from core.state_store import memory as memory_module
+from core.state_store.base import ToolList
 
 TOOLS: ToolList = [{"name": "read_file", "description": "Read a file from disk"}]
 
@@ -21,53 +22,6 @@ async def settle(rounds: int = 25) -> None:
     """Let pending pump tasks consume queued messages (no real time passes)."""
     for _ in range(rounds):
         await asyncio.sleep(0)
-
-
-def make_service(name: str, url: str = "http://svc.internal/mcp") -> Service:
-    return ServerRecord(name=name, url=url)
-
-
-# ------------------------------------------------------------------ registry --
-async def test_registry_roundtrip(store):
-    fs = make_service("fs", "http://fs-mcp.internal/mcp")
-    git = make_service("git", "http://git-mcp.internal/mcp")
-
-    await store.set_service(fs)
-    await store.set_service(git)
-
-    registry = await store.get_registry()
-    assert set(registry) == {"fs", "git"}
-    assert registry["fs"].url == fs.url
-    assert registry["git"].name == "git"
-
-    # upsert replaces in place
-    replacement = make_service("fs", "http://fs-mcp-v2.internal/mcp")
-    await store.set_service(replacement)
-    registry = await store.get_registry()
-    assert set(registry) == {"fs", "git"}
-    assert registry["fs"].url == replacement.url
-
-    # remove: existing + unknown name (no-op)
-    await store.remove_service("fs")
-    assert set(await store.get_registry()) == {"git"}
-    await store.remove_service("does-not-exist")
-    assert set(await store.get_registry()) == {"git"}
-
-
-async def test_concurrent_set_service(store):
-    # distinct names: every write must land
-    await asyncio.gather(
-        *(store.set_service(make_service(f"svc-{i}")) for i in range(20)),
-    )
-    registry = await store.get_registry()
-    assert set(registry) == {f"svc-{i}" for i in range(20)}
-
-    # same name: last-write-wins, exactly one consistent entry remains
-    racers = [make_service("hot", f"http://host-{i}.internal/mcp") for i in range(5)]
-    await asyncio.gather(*(store.set_service(r) for r in racers))
-    registry = await store.get_registry()
-    assert "hot" in registry
-    assert sum(name == "hot" for name in registry) == 1
 
 
 # ----------------------------------------------------------------- tool cache --
@@ -116,6 +70,50 @@ async def test_rate_limit_sliding_window(store, freezer):
     assert await store.check_rate_limit("agent-1", limit=3, window=60) is True
 
 
+async def test_rejected_hits_do_not_extend_the_window(store, freezer):
+    freezer.move_to("2030-06-01 12:00:00+00:00")
+    assert await store.check_rate_limit("agent", limit=1, window=60) is True
+
+    for _ in range(5):  # a client that keeps hammering stays on the same window
+        freezer.tick(10)
+        assert await store.check_rate_limit("agent", limit=1, window=60) is False
+
+    freezer.tick(11)  # 61s after the only accepted hit
+    assert await store.check_rate_limit("agent", limit=1, window=60) is True
+
+
+async def test_failing_subscriber_keeps_receiving(store):
+    received: list[str] = []
+
+    def on_message(message: str) -> None:
+        received.append(message)
+        if message == "boom":
+            raise ValueError("bad event")
+
+    await store.subscribe("events-x", on_message)
+    await settle()
+    await store.publish("events-x", "boom")
+    await settle()
+    # the redis pump reconnects after a backoff, the memory pump just carries on
+    if not isinstance(store, RedisStateStore):
+        await store.publish("events-x", "next")
+        await settle()
+        assert received == ["boom", "next"]
+
+
+async def test_idle_rate_keys_are_pruned(freezer, monkeypatch):
+    monkeypatch.setattr(memory_module, "_MAX_RATE_KEYS", 2)
+    store = InMemoryStateStore()
+    freezer.move_to("2030-06-01 12:00:00+00:00")
+    await store.check_rate_limit("a", limit=1, window=60)
+    await store.check_rate_limit("b", limit=1, window=60)
+    freezer.tick(61)
+
+    await store.check_rate_limit("c", limit=1, window=60)
+
+    assert set(store._rate_windows) == {"c"}
+
+
 # --------------------------------------------------------------------- locks --
 async def test_lock_contention(store):
     assert await store.acquire_lock("job:daily-rollup", ttl=30) is True
@@ -136,6 +134,15 @@ async def test_lock_contention_concurrent_acquire(store):
     )
     assert sum(results) == 1  # exactly one winner across all racers
     await store.release_lock("contested")
+
+
+async def test_renewal_needs_a_live_own_lease(store, freezer):
+    assert await store.renew_lock("never", ttl=30) is False
+
+    assert await store.acquire_lock("lease", ttl=30) is True
+    assert await store.renew_lock("lease", ttl=30) is True
+    freezer.tick(31)
+    assert await store.renew_lock("lease", ttl=30) is False
 
 
 # -------------------------------------------------------------------- pub/sub --
@@ -174,3 +181,41 @@ async def test_pubsub_sync_callback(store):
 async def test_close_without_subscribers_is_safe(store):
     # explicit close before any subscription; the fixture closes again on teardown
     await store.close()
+
+
+async def test_redis_pump_stops_when_the_store_closes(make_store):
+    store = await make_store("redis")
+
+    def closing(message: str) -> None:
+        store._closing = True
+
+    await store.subscribe("bye", closing)
+    await settle()
+    await store.publish("bye", "now")
+    await settle()
+
+    assert store._pump_tasks[-1].done()
+
+
+async def test_redis_pump_does_not_reconnect_while_closing(make_store):
+    store = await make_store("redis")
+
+    def closing(message: str) -> None:
+        store._closing = True
+        raise ConnectionError("dropped during shutdown")
+
+    await store.subscribe("bye", closing)
+    await settle()
+    await store.publish("bye", "now")
+    await settle()
+
+    assert store._pump_tasks[-1].done()
+
+
+async def test_redis_pump_started_during_shutdown_exits_at_once(make_store):
+    store = await make_store("redis")
+    store._closing = True
+
+    await store._pump("late", lambda message: None)
+
+    store._closing = False

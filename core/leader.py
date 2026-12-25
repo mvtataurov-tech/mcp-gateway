@@ -1,10 +1,8 @@
 """:class:`LeaderElector` — leader election over the StateStore lock primitive.
 
-Why a leader at all: some gateway work must run **exactly once** across the
-replica set (tools/list fan-out, JWKS refresh, stale-registry cleanup).
-Running it on every pod multiplies downstream load and races on shared state;
-running it nowhere means it never runs. A single elected leader does the job,
-then notifies all pods over pub/sub so everyone refreshes local caches.
+Why a leader at all: in multi-pod mode the ``tools/list`` fan-out should run
+once per refresh interval, not once per pod. The elected leader performs it and
+shares the result through the StateStore (see :mod:`services.tool_cache`).
 
 Protocol (simplified Bully/lease hybrid on top of ``StateStore`` locks):
   * every pod campaigns: ``acquire_lock("leader", ttl)`` — the store's SET NX
@@ -15,8 +13,7 @@ Protocol (simplified Bully/lease hybrid on top of ``StateStore`` locks):
   * a dead leader stops renewing; after ``ttl`` seconds its lock expires and
     the next campaigning pod takes over (memory store: steal-on-expiry);
   * election publishes ``{"type": "leader_changed", "pod": ...}`` on the
-    store's events channel (audit/alerting — data refresh is driven by the
-    jobs themselves, see :mod:`core.background_tasks`).
+    store's events channel (audit/alerting).
 
 Graceful shutdown (SIGTERM → uvicorn lifespan): :meth:`LeaderElector.stop`
 releases the lock immediately, so a standby pod campaigns within one heartbeat
@@ -31,7 +28,7 @@ import contextlib
 import json
 import socket
 import uuid
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
 
 import structlog
 from prometheus_client import Counter, Gauge
@@ -130,7 +127,7 @@ class LeaderElector:
             if await self._store.renew_lock(self.LOCK_NAME, self._ttl):
                 return
             # Renewal lost: TTL expired (we were stalled), the lock was stolen,
-            # or Redis is unreachable. Demote first — jobs must not double-run —
+            # or Redis is unreachable. Demote first — two leaders must not coexist —
             # then fall through to a fresh campaign attempt.
             logger.warning("leader.renewal_lost", pod=self._pod_id)
             self._demote()

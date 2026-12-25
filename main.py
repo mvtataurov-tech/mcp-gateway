@@ -17,49 +17,49 @@ Week 12/13: shared gateway state behind the :class:`StateStore` abstraction —
 in-process for single-pod, Redis-backed for multi-pod with graceful degradation.
 
 Week 14: distributed runtime — :class:`LeaderElector` (lease-based election on
-the store lock), :class:`LocalCacheRefresher` (per-pod caches kept fresh by
-pub/sub) and leader-only background jobs. Task split:
-  * **leader only** — tools/list fan-out, JWKS refresh, stale-registry cleanup;
-  * **every pod**   — HTTP request handling, pub/sub subscriptions + local
-    cache refresh, health checks and metrics.
+the store lock). In redis mode only the leader fans out ``tools/list`` and
+shares the result through the store; the other pods read it, and invalidation
+reaches every pod over pub/sub (see :mod:`services.tool_cache`).
 SIGTERM path: uvicorn drains in-flight requests (graceful timeout) while the
 lifespan shutdown releases leadership immediately (:meth:`LeaderElector.stop`),
 so a standby campaigns within one heartbeat instead of waiting for the TTL.
+
+``/readyz`` never waits for slow downstreams (:mod:`core.readiness`).
 """
 
 from __future__ import annotations
 
-import asyncio
 import hmac
+import re
 import time
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
 
 import structlog
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from opentelemetry.sdk.trace import SpanProcessor
+from starlette.middleware.base import RequestResponseEndpoint
 
-from api.mcp_router import TRACE_HEADER, router as mcp_router
-from core.auth import JwksCache, JWTAuthenticator, install_auth_middleware
-from core.background_tasks import (
-    BackgroundTaskRunner,
-    JwksRefreshJob,
-    RegistryCleanupJob,
-    ToolsRefreshJob,
-)
-from core.cache_refresher import LocalCacheRefresher
+from api.mcp_router import TRACE_HEADER
+from api.mcp_router import router as mcp_router
+from core.auth import JwksCache, JWKSFetcher, JWTAuthenticator, install_auth_middleware
 from core.config import Settings, get_settings
 from core.leader import LeaderElector
 from core.logging import configure_logging, trace_id_ctx_var
 from core.observability import (
+    JWKS_AGE,
     REQUEST_COUNT,
     REQUEST_DURATION,
+    current_traceparent,
     get_tracer,
     metrics_response,
     register_circuit_breaker_source,
     setup_telemetry,
 )
+from core.readiness import ReadinessMonitor
+from core.sessions import SessionCodec
 from core.state_store import StateStore, create_state_store
 from models.jsonrpc import ErrorCode, jsonrpc_error_response
 from services.aggregator import ToolsAggregator
@@ -67,23 +67,68 @@ from services.downstream_client import (
     BulkheadExhaustedError,
     CircuitOpenError,
     DownstreamClient,
+    HeaderProvider,
     UpstreamBadResponseError,
     UpstreamError,
     UpstreamNetworkError,
     UpstreamTimeoutError,
 )
-from services.registry import ServiceRegistry
-from services.token_exchange import TokenExchangeService
+from services.registry import ServerRecord, ServiceRegistry
+from services.token_exchange import TokenExchangeError, TokenExchangeService
 from services.tool_cache import ToolRegistryCache
 
 logger = structlog.get_logger("mcp_gateway")
 
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+_TRACE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_ASYMMETRIC_ALGORITHMS = frozenset(
+    {
+        "RS256",
+        "RS384",
+        "RS512",
+        "PS256",
+        "PS384",
+        "PS512",
+        "ES256",
+        "ES256K",
+        "ES384",
+        "ES512",
+        "EdDSA",
+    }
+)
+APP_VERSION = "0.8.0"
+# Only these become metric labels: arbitrary URLs must not create new series.
+_METRIC_PATHS = frozenset({"/mcp", "/healthz", "/readyz", "/metrics", "/admin/invalidate-cache"})
+
+
+def validate_security_settings(app: FastAPI) -> None:
+    """Refuse to start with a configuration that silently weakens security."""
+    settings: Settings = app.state.settings
+    problems: list[str] = []
+    if settings.auth_enabled:
+        if not settings.jwt_issuer:
+            problems.append("jwt_issuer is required when auth is enabled")
+        if not settings.jwt_audience:
+            problems.append("jwt_audience is required when auth is enabled")
+        if not app.state.jwks_cache.configured:
+            problems.append("jwks_url is required when auth is enabled")
+        weak = sorted(set(settings.jwt_algorithms) - _ASYMMETRIC_ALGORITHMS)
+        if weak or not settings.jwt_algorithms:
+            problems.append(f"jwt_algorithms must be asymmetric, got {weak or 'none'}")
+    protected = sorted(s.name for s in app.state.registry.enabled_servers() if s.audience)
+    if protected and not app.state.token_exchange.configured:
+        problems.append(
+            f"token exchange is not configured, but these servers set an audience: {protected}"
+        )
+    if problems:
+        raise RuntimeError("invalid configuration: " + "; ".join(problems))
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
+
+    validate_security_settings(app)
 
     # Warm the JWKS cache (best effort) so /readyz can gate on it immediately.
     if settings.auth_enabled and app.state.jwks_cache.configured:
@@ -99,54 +144,54 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     client = DownstreamClient(settings, header_provider=app.state.header_provider)
     app.state.downstream_client = client
-    app.state.aggregator = ToolsAggregator(app.state.registry, client)
+    aggregator = ToolsAggregator(
+        app.state.registry,
+        client,
+        token_service=app.state.token_exchange,
+        namespace=settings.tool_namespace,
+        stale_max_age_s=settings.tool_stale_max_age_s,
+    )
+    app.state.aggregator = aggregator
     register_circuit_breaker_source(lambda: app.state.downstream_client.breaker_states())
 
-    # --- week 14: leader election + local cache refresher ------------------------
-    if getattr(app.state, "elector", None) is None:
+    async def probe(server: ServerRecord) -> bool:
+        try:
+            headers = await app.state.aggregator.service_headers(server)
+        except TokenExchangeError:
+            return False
+        return bool(await app.state.downstream_client.probe(server, headers))
+
+    readiness = ReadinessMonitor(
+        probe, ttl_s=settings.readiness_probe_ttl_s, wait_s=settings.readiness_wait_s
+    )
+    app.state.readiness = readiness
+
+    # --- week 14: leader election -------------------------------------------------
+    if app.state.elector is None and settings.leader_election_enabled:
         app.state.elector = LeaderElector(state_store, pod_id=settings.pod_id or None)
-    elector: LeaderElector = app.state.elector
-    elector.start()
-
-    if getattr(app.state, "cache_refresher", None) is None:
-        app.state.cache_refresher = LocalCacheRefresher(state_store)
-    refresher: LocalCacheRefresher = app.state.cache_refresher
-    await refresher.start()
-
-    # --- week 14: leader-only background jobs ------------------------------------
-    if getattr(app.state, "task_runner", None) is None and settings.background_jobs_enabled:
-        app.state.task_runner = BackgroundTaskRunner(
-            elector,
-            [
-                ToolsRefreshJob(
-                    state_store,
-                    app.state.registry,
-                    app.state.aggregator,
-                    interval_s=settings.tool_cache_refresh_interval_s,
-                    ttl=settings.tool_cache_ttl,
-                ),
-                JwksRefreshJob(state_store, app.state.jwks_cache),
-                RegistryCleanupJob(state_store),
-            ],
-        )
-    runner: BackgroundTaskRunner | None = app.state.task_runner
-    if runner is not None:
-        runner.start()
+    elector: LeaderElector | None = app.state.elector
+    if elector is not None:
+        elector.start()
 
     # --- week 11: tool registry cache ------------------------------------------
     # An injected cache (tests / alternative deployments) is owned by the caller;
     # otherwise the lifespan owns it when the feature flag is on.
     cache_owned = False
     if app.state.tool_cache is None and settings.tool_cache_enabled:
+        shared = settings.state_store_mode == "redis"
         app.state.tool_cache = ToolRegistryCache(
             app.state.registry,
-            app.state.aggregator,
+            aggregator,
             ttl_s=settings.tool_cache_ttl_s,
             refresh_interval_s=settings.tool_cache_refresh_interval_s,
+            store=state_store if shared else None,
+            elector=elector if shared else None,
+            shared_ttl=settings.tool_cache_ttl,
         )
         cache_owned = True
     cache: ToolRegistryCache | None = app.state.tool_cache
     if cache is not None:
+        await cache.subscribe()
         try:
             await cache.refresh()  # best-effort warm start (не гейтит readiness)
         except Exception as exc:  # noqa: BLE001 — старт без кэша допустим
@@ -166,17 +211,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         token_exchange_enabled=app.state.token_exchange.configured,
         tool_cache_enabled=cache is not None,
         state_store_mode=settings.state_store_mode,
-        pod_id=elector.pod_id,
-        background_jobs_enabled=runner is not None,
+        pod_id=elector.pod_id if elector is not None else None,
+        leader_election_enabled=elector is not None,
+        rate_limit_requests=settings.rate_limit_requests,
     )
     try:
         yield
     finally:
-        # Shutdown order: stop producing (jobs) → hand off leadership → release
-        # caches/connections. Uvicorn already drained in-flight HTTP requests.
-        if runner is not None:
-            await runner.aclose()
-        await elector.stop()  # SIGTERM path: immediate leadership handoff
+        # Shutdown order: hand off leadership → release caches/connections.
+        # Uvicorn already drained in-flight HTTP requests.
+        await readiness.aclose()
+        if elector is not None:
+            await elector.stop()  # SIGTERM path: immediate leadership handoff
         if cache_owned and cache is not None:
             await cache.aclose()
         await state_store.close()  # graceful shutdown: pump tasks + connections
@@ -208,41 +254,46 @@ def _upstream_error_response(request: Request, exc: UpstreamError) -> JSONRespon
     return JSONResponse(
         status_code=200,
         headers={TRACE_HEADER: trace_id},
-        content=jsonrpc_error_response(getattr(request.state, "jsonrpc_id", None), ErrorCode.SERVER_ERROR, exc.message),
+        content=jsonrpc_error_response(
+            getattr(request.state, "jsonrpc_id", None), ErrorCode.SERVER_ERROR, exc.message
+        ),
     )
 
 
 def create_app(
     settings: Settings | None = None,
     *,
-    jwks_fetcher=None,
-    header_provider=None,
-    span_processor=None,
+    jwks_fetcher: JWKSFetcher | None = None,
+    header_provider: HeaderProvider | None = None,
+    span_processor: SpanProcessor | None = None,
     token_exchanger: TokenExchangeService | None = None,
     tool_cache: ToolRegistryCache | None = None,
     state_store: StateStore | None = None,
     elector: LeaderElector | None = None,
-    cache_refresher: LocalCacheRefresher | None = None,
-    task_runner: BackgroundTaskRunner | None = None,
 ) -> FastAPI:
     """App factory. ``jwks_fetcher`` / ``header_provider`` / ``span_processor`` /
-    ``token_exchanger`` / ``tool_cache`` / ``state_store`` / ``elector`` /
-    ``cache_refresher`` / ``task_runner`` are injection points used by tests and
-    alternative deployments (injected components are not created by the lifespan;
-    they are still started/closed on shutdown)."""
+    ``token_exchanger`` / ``tool_cache`` / ``state_store`` / ``elector`` are
+    injection points used by tests and alternative deployments (injected
+    components are not created by the lifespan; they are still started/closed
+    on shutdown)."""
     settings = settings or get_settings()
     configure_logging(level=settings.log_level)
-    setup_telemetry(settings.app_name, service_version="0.7.0", span_processor=span_processor)
+    setup_telemetry(settings.app_name, service_version=APP_VERSION, span_processor=span_processor)
 
-    app = FastAPI(title=settings.app_name, version="0.7.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version=APP_VERSION, lifespan=lifespan)
     app.state.settings = settings
     app.state.registry = ServiceRegistry.from_settings(settings)
     app.state.jwks_cache = JwksCache(
         settings.jwks_url or None,
         ttl_s=settings.jwks_cache_ttl_s,
         fetcher=jwks_fetcher,
+        min_refresh_interval_s=settings.jwks_min_refresh_interval_s,
+        max_stale_s=settings.jwks_max_stale_s,
     )
-    app.state.header_provider = header_provider
+    JWKS_AGE.set_function(app.state.jwks_cache.age_s)
+    app.state.session_codec = SessionCodec.from_settings(settings)
+    # W3C traceparent reaches downstream servers unless a caller overrides it
+    app.state.header_provider = header_provider or current_traceparent
     # RFC 8693 token exchange (week 6); injectable for tests via ``token_exchanger``.
     app.state.token_exchange = token_exchanger or TokenExchangeService(settings)
     # Tool registry cache (week 11); None → lifespan создаёт при tool_cache_enabled.
@@ -251,14 +302,12 @@ def create_app(
     app.state.state_store = state_store
     # Distributed runtime (week 14); None → lifespan создаёт и запускает.
     app.state.elector = elector
-    app.state.cache_refresher = cache_refresher
-    app.state.task_runner = task_runner
 
     # --- middleware registration order (outermost registered last) -------------
 
     # 1. payload guard (innermost of the four): hard body cap, DoS protection.
     @app.middleware("http")
-    async def payload_guard(request: Request, call_next):
+    async def payload_guard(request: Request, call_next: RequestResponseEndpoint) -> Response:
         if request.method not in _BODY_METHODS:
             return await call_next(request)
 
@@ -266,11 +315,17 @@ def create_app(
 
         # fast path: reject on declared Content-Length before reading anything
         content_length = request.headers.get("content-length")
-        if content_length is not None and content_length.isdigit() and int(content_length) > max_bytes:
+        if (
+            content_length is not None
+            and content_length.isdigit()
+            and int(content_length) > max_bytes
+        ):
             logger.warning("payload.too_large", limit=max_bytes, declared=int(content_length))
             return JSONResponse(
                 status_code=413,
-                content=jsonrpc_error_response(None, ErrorCode.INVALID_REQUEST, "Request payload too large"),
+                content=jsonrpc_error_response(
+                    None, ErrorCode.INVALID_REQUEST, "Request payload too large"
+                ),
             )
 
         # hard cap while streaming (protects against lying/missing Content-Length)
@@ -281,7 +336,9 @@ def create_app(
                 logger.warning("payload.too_large", limit=max_bytes, observed=len(buf))
                 return JSONResponse(
                     status_code=413,
-                    content=jsonrpc_error_response(None, ErrorCode.INVALID_REQUEST, "Request payload too large"),
+                    content=jsonrpc_error_response(
+                        None, ErrorCode.INVALID_REQUEST, "Request payload too large"
+                    ),
                 )
         request.state.raw_body = bytes(buf)
         return await call_next(request)
@@ -293,8 +350,9 @@ def create_app(
     tracer = get_tracer()
 
     @app.middleware("http")
-    async def trace_context(request: Request, call_next):
-        trace_id = request.headers.get(TRACE_HEADER) or uuid.uuid4().hex
+    async def trace_context(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        supplied = request.headers.get(TRACE_HEADER, "")
+        trace_id = supplied if _TRACE_ID_RE.fullmatch(supplied) else uuid.uuid4().hex
         token = trace_id_ctx_var.set(trace_id)
         structlog.contextvars.bind_contextvars(trace_id=trace_id)
         request.state.trace_id = trace_id
@@ -313,11 +371,11 @@ def create_app(
 
     # 4. metrics (outermost): counts every status incl. 401/413 short-circuits.
     @app.middleware("http")
-    async def metrics_middleware(request: Request, call_next):
+    async def metrics_middleware(request: Request, call_next: RequestResponseEndpoint) -> Response:
         started = time.perf_counter()
         response = await call_next(request)
         duration_s = time.perf_counter() - started
-        path = request.url.path
+        path = request.url.path if request.url.path in _METRIC_PATHS else "unmatched"
         REQUEST_COUNT.labels(path=path, status_code=response.status_code).inc()
         REQUEST_DURATION.labels(path=path).observe(duration_s)
         return response
@@ -330,24 +388,13 @@ def create_app(
     app.add_exception_handler(BulkheadExhaustedError, _upstream_error_response)  # type: ignore[arg-type]
 
     # --- health / readiness / metrics -------------------------------------------
-    readiness_cache: dict[str, Any] = {"checked_at": 0.0, "healthy": []}
-
-    async def _probe_healthy_servers() -> list[str]:
-        client: DownstreamClient = app.state.downstream_client
-        servers = app.state.registry.enabled_servers()
-        results = await asyncio.gather(
-            *(client.call(s, {"jsonrpc": "2.0", "id": "readyz", "method": "tools/list"}) for s in servers),
-            return_exceptions=True,
-        )
-        return [s.name for s, r in zip(servers, results) if not isinstance(r, BaseException)]
-
     @app.get("/healthz", include_in_schema=False)
-    async def healthz() -> dict:
+    async def healthz() -> dict[str, str]:
         """Liveness: the process is up."""
         return {"status": "ok"}
 
     @app.get("/readyz", include_in_schema=False)
-    async def readyz():
+    async def readyz() -> Response:
         """Readiness: JWKS loaded (when auth on) + at least one MCP server reachable."""
         reasons: list[str] = []
 
@@ -363,17 +410,13 @@ def create_app(
 
         enabled = app.state.registry.enabled_servers()
         healthy: list[str] = []
-        client: DownstreamClient | None = getattr(app.state, "downstream_client", None)
+        readiness: ReadinessMonitor | None = getattr(app.state, "readiness", None)
         if not enabled:
             reasons.append("no_servers_registered")
-        elif client is None:
+        elif readiness is None:
             reasons.append("client_not_ready")
         else:
-            now = time.monotonic()
-            if now - readiness_cache["checked_at"] >= settings.readiness_probe_ttl_s:
-                readiness_cache["healthy"] = await _probe_healthy_servers()
-                readiness_cache["checked_at"] = now
-            healthy = readiness_cache["healthy"]
+            healthy = await readiness.healthy(enabled)
             if not healthy:
                 reasons.append("no_reachable_server")
 
@@ -388,27 +431,31 @@ def create_app(
         )
 
     @app.get("/metrics", include_in_schema=False)
-    async def metrics():
+    async def metrics() -> Response:
         return metrics_response()
 
     # --- admin (week 11) ----------------------------------------------------------
     @app.post("/admin/invalidate-cache", include_in_schema=False)
-    async def invalidate_cache(request: Request):
-        """Manual invalidation of the tools/list cache.
+    async def invalidate_cache(request: Request) -> Response:
+        """Manual invalidation of the tools/list cache (all pods in redis mode).
 
-        Guard: when ``MCP_GW_ADMIN_TOKEN`` is set, the request must carry a matching
-        ``X-Admin-Token`` header (constant-time compare); empty token → open endpoint
-        (cluster-internal only — не публиковать через Ingress).
+        Guard: closed unless ``MCP_GW_ADMIN_TOKEN`` is set; the request must then
+        carry a matching ``X-Admin-Token`` header (constant-time compare). With
+        auth enabled a valid bearer token is required as well.
         """
-        if settings.admin_token:
-            supplied = request.headers.get("x-admin-token", "")
-            if not hmac.compare_digest(supplied, settings.admin_token):
-                return JSONResponse(status_code=401, content={"status": "unauthorized"})
+        if not settings.admin_token:
+            return JSONResponse(status_code=403, content={"status": "admin_disabled"})
+        supplied = request.headers.get("x-admin-token", "")
+        # header values are latin-1 on the wire: compare bytes, never non-ASCII str
+        if not hmac.compare_digest(
+            supplied.encode("latin-1", "replace"), settings.admin_token.encode("utf-8")
+        ):
+            return JSONResponse(status_code=401, content={"status": "unauthorized"})
 
         cache: ToolRegistryCache | None = getattr(app.state, "tool_cache", None)
-        cleared = cache.invalidate() if cache is not None else 0
+        cleared = await cache.invalidate_everywhere() if cache is not None else 0
         logger.info("admin.cache_invalidated", entries_cleared=cleared)
-        return {"status": "invalidated", "entries_cleared": cleared}
+        return JSONResponse(content={"status": "invalidated", "entries_cleared": cleared})
 
     app.include_router(mcp_router)
     return app

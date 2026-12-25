@@ -87,7 +87,9 @@ def build_gateway(handler, clock=None, sleeper=None, **settings_overrides):
 
 def echo_handler(request: httpx.Request) -> httpx.Response:
     body = _json.loads(request.content)
-    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"echo": body["method"]}})
+    return httpx.Response(
+        200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {"echo": body["method"]}}
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -164,7 +166,9 @@ class TestClientRetry:
                 attempts["n"] += 1
                 if attempts["n"] <= 2:
                     raise httpx.ReadTimeout("read timed out", request=request)
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "read_file"}]}})
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "read_file"}]}}
+            )
 
         sleeper = RecordingSleeper()
         client = make_client(handler, sleeper=sleeper)
@@ -355,7 +359,11 @@ class TestGatewayLevel:
 
     def test_payload_guard_middleware_rejects_oversized_body(self):
         tc, _ = build_gateway(echo_handler, max_payload_bytes=64)
-        big_body = b'{"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"blob": "' + b"x" * 200 + b"}}"
+        big_body = (
+            b'{"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"blob": "'
+            + b"x" * 200
+            + b"}}"
+        )
 
         resp = tc.post("/mcp", content=big_body, headers={"content-type": "application/json"})
 

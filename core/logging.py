@@ -13,14 +13,17 @@ from __future__ import annotations
 import logging
 import sys
 from contextvars import ContextVar
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import structlog
+from structlog.typing import EventDict
 
 # Request-scoped trace id (set by the HTTP middleware).
 trace_id_ctx_var: ContextVar[str | None] = ContextVar("trace_id", default=None)
 
 
-def _add_trace_id(logger, method_name: str, event_dict: dict) -> dict:
+def _add_trace_id(logger: Any, method_name: str, event_dict: EventDict) -> EventDict:
     """Inject ``trace_id`` from contextvar into every log record."""
     if "trace_id" not in event_dict:
         trace_id = trace_id_ctx_var.get()
@@ -47,3 +50,14 @@ def configure_logging(level: str = "INFO") -> None:
         logger_factory=structlog.PrintLoggerFactory(file=sys.stdout),
         cache_logger_on_first_use=True,
     )
+
+
+def redact_url(url: str) -> str:
+    """Drop credentials (userinfo and query string) before a URL is logged."""
+    try:
+        parts = urlsplit(url)
+        host = parts.netloc.rsplit("@", 1)[-1]
+    except ValueError:
+        return "<unparseable url>"
+    netloc = f"***@{host}" if "@" in parts.netloc else host
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))

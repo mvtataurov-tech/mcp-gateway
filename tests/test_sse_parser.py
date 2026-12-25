@@ -54,7 +54,9 @@ class TestSSEMessageParser:
         parser = SSEMessageParser()
         parser.feed('data: {"jsonrpc": "2.0", "id": 1')
         # stream ends here — no feed("") ever happens
-        assert parser._data_lines == ['{"jsonrpc": "2.0", "id": 1']  # noqa: SLF001 — white-box check
+        assert parser._data_lines == [
+            '{"jsonrpc": "2.0", "id": 1'
+        ]  # noqa: SLF001 — white-box check
 
 
 class TestExtractResponseMessage:
@@ -65,9 +67,9 @@ class TestExtractResponseMessage:
         ]
         assert extract_response_message(messages, request_id=7) == messages[1]
 
-    def test_falls_back_to_first_response_when_id_missing(self):
+    def test_never_substitutes_a_foreign_id(self):
         messages = [{"jsonrpc": "2.0", "id": "other", "result": {}}]
-        assert extract_response_message(messages, request_id=1) == messages[0]
+        assert extract_response_message(messages, request_id=1) is None
 
     def test_notifications_ignored(self):
         messages = [{"jsonrpc": "2.0", "method": "notifications/progress"}]

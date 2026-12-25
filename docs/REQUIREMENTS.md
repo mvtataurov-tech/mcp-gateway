@@ -131,7 +131,7 @@ HTTP-уровень: `401` — невалидный/отсутствующий J
 | NFR-S1 | **JWT (OAuth 2.1 resource server)**: RS256 по умолчанию (`MCP_GW_JWT_ALGORITHMS`), проверка `iss`/`aud`/`exp`; JWKS-кэш с TTL (`MCP_GW_JWKS_CACHE_TTL_S`, 300s) и прогревом на старте. |
 | NFR-S2 | **RFC 8693 Token Exchange**: токен агента — `subject_token`; обменный токен выдаёт IdP для конкретной аудитории сервиса (`api://<service>`) с минимально необходимыми scope'ами (read/write по типу операции). Токен агента не светится в бэкенд. |
 | NFR-S3 | **Pre-check scope'ов** до IdP: under-scoped агент отклоняется на шлюзе (экономия round-trip'а и уменьшение поверхности атаки). |
-| NFR-S4 | **Секреты**: client secret обмена — только env / K8s Secret (`MCP_GW_TE_CLIENT_SECRET`); не логируется, не эхоится клиенту; в `services.yaml`/ConfigMap секретов нет по определению. |
+| NFR-S4 | **Секреты**: client secret обмена — только env / K8s Secret (`MCP_GW_TE_CLIENT_SECRET`); не логируется, не эхоится клиенту; в `services.yaml` секретов нет по определению. |
 | NFR-S5 | **Санитизация ошибок**: клиент видит сообщение из `-32000`/`-32001`; URL, тип исключения и reason обмена — только в логах (защита от information disclosure). |
 | NFR-S6 | **DoS-стойкость**: hard cap тела запроса (FR-14), bulkhead, лимиты пула; auth-проверка до буферизации тела. |
 | NFR-S7 | **Hardening контейнера/pod'а**: non-root (uid/gid 10001), `readOnlyRootFilesystem`, `drop: ALL` capabilities, seccomp `RuntimeDefault`, `runAsNonRoot`. |
@@ -178,7 +178,7 @@ HTTP-уровень: `401` — невалидный/отсутствующий J
 
 ### 5.2 Per-service политики (`services.yaml`, YAML)
 
-Человекочитаемое зеркало политик обмена (ConfigMap шлюза / `MCP_SERVICES_CONFIG_PATH`
+Человекочитаемое зеркало политик обмена (`MCP_SERVICES_CONFIG_PATH`
 mcp-server). Секретов не содержит:
 
 ```yaml

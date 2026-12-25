@@ -62,7 +62,9 @@ def rpc_envelopes(draw) -> dict[str, Any]:
     if draw(st.booleans()):
         body["method"] = draw(
             st.one_of(
-                st.sampled_from(["ping", "tools/list", "tools/call", "resources/read", "weird/method"]),
+                st.sampled_from(
+                    ["ping", "tools/list", "tools/call", "resources/read", "weird/method"]
+                ),
                 SAFE_TEXT,
             )
         )
@@ -106,7 +108,9 @@ def gateway():
 # --------------------------------------------------------------------------- #
 # Invariant assertions
 # --------------------------------------------------------------------------- #
-VALID_ERROR_CODES = frozenset({-32700, -32600, -32601, -32602, -32603, -32000, -32001})
+VALID_ERROR_CODES = frozenset(
+    {-32700, -32600, -32601, -32602, -32603, -32000, -32001, -32002, -32029}
+)
 
 
 def assert_strict_envelope(body: Any) -> None:
@@ -129,6 +133,9 @@ class TestNeverFiveHundred:
     @given(body=rpc_envelopes())
     def test_generated_envelopes_never_500(self, gateway, body):
         resp = gateway.post("/mcp", json=body)
+        if resp.status_code == 202:  # a valid notification gets no body
+            assert isinstance(body, dict) and "id" not in body and not resp.content
+            return
         assert resp.status_code == 200, f"HTTP {resp.status_code} for body={body!r}"
         assert_strict_envelope(resp.json())
 

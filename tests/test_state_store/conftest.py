@@ -29,7 +29,7 @@ from core.state_store import create_state_store
 class _FakePipeline:
     """Collects commands and executes them against the FakeRedis on ``execute()``."""
 
-    def __init__(self, server: "FakeRedis") -> None:
+    def __init__(self, server: FakeRedis) -> None:
         self._server = server
         self._ops: list[tuple] = []
 
@@ -72,21 +72,23 @@ class _FakeScript:
     against the fake's data structures.
     """
 
-    def __init__(self, server: "FakeRedis", lua: str) -> None:
+    def __init__(self, server: FakeRedis, lua: str) -> None:
         self._server = server
         self._lua = lua
 
     async def __call__(self, keys=None, args=None):
         keys = list(keys or [])
         args = list(args or [])
-        if "ZADD" in self._lua:  # rate_limit.lua → {count, allowed}
+        if "ZADD" in self._lua:  # rate_limit.lua → {count, allowed}, server clock
             key = keys[0]
-            now, window, limit, member = float(args[0]), float(args[1]), int(args[2]), str(args[3])
+            now, window, limit, member = time.time(), float(args[0]), int(args[1]), str(args[2])
             await self._server.zremrangebyscore(key, "-inf", now - window)
-            await self._server.zadd(key, {member: now})
             count = await self._server.zcard(key)
+            if count >= limit:  # rejected hits are not recorded
+                return [count, 0]
+            await self._server.zadd(key, {member: now})
             await self._server.expire(key, int(window) + 1)
-            return [count, 1 if count <= limit else 0]
+            return [count + 1, 1]
         key, token = keys[0], str(args[0])
         current = await self._server.get(key)
         if "DEL" in self._lua:  # release_lock.lua → compare-and-delete
@@ -105,7 +107,7 @@ class _FakeScript:
 class _FakePubSub:
     """Queue-backed pubsub double; emits one subscribe-confirmation frame first."""
 
-    def __init__(self, server: "FakeRedis") -> None:
+    def __init__(self, server: FakeRedis) -> None:
         self._server = server
         self._queue: asyncio.Queue | None = None
 
@@ -113,15 +115,19 @@ class _FakePubSub:
         self._queue = asyncio.Queue()
         for channel in channels:
             self._server._subscribers.setdefault(channel, []).append(self._queue)
-        # redis-py surfaces a confirmation frame through listen() — the store's
+        # redis-py surfaces a confirmation frame through get_message() — the store's
         # pump must skip non-"message" frames.
-        await self._queue.put({"type": "subscribe", "pattern": None, "channel": channels[0], "data": 1})
+        await self._queue.put(
+            {"type": "subscribe", "pattern": None, "channel": channels[0], "data": 1}
+        )
 
-    async def listen(self):
-        while True:
-            yield await self._queue.get()
+    async def get_message(self, timeout: float = 0.0):
+        try:
+            return await asyncio.wait_for(self._queue.get(), timeout)
+        except TimeoutError:
+            return None
 
-    async def close(self):
+    async def aclose(self):
         if self._queue is None:
             return
         for queues in self._server._subscribers.values():
@@ -238,7 +244,9 @@ class FakeRedis:
     async def publish(self, channel: str, message: str) -> int:
         queues = self._subscribers.get(channel, [])
         for queue in queues:
-            queue.put_nowait({"type": "message", "pattern": None, "channel": channel, "data": message})
+            queue.put_nowait(
+                {"type": "message", "pattern": None, "channel": channel, "data": message}
+            )
         return len(queues)
 
 
@@ -261,9 +269,7 @@ async def make_store(monkeypatch, fake_redis):
             **overrides,
         )
         if mode == "redis":
-            monkeypatch.setattr(
-                aioredis, "from_url", lambda url, decode_responses=True: fake_redis
-            )
+            monkeypatch.setattr(aioredis, "from_url", lambda url, **kwargs: fake_redis)
         store = await create_state_store(settings)
         created.append(store)
         return store

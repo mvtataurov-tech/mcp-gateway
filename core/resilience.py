@@ -19,12 +19,12 @@ from __future__ import annotations
 import asyncio
 import random
 import time
-from dataclasses import dataclass
-from enum import Enum
-from typing import Callable
+from collections.abc import Callable
+from enum import StrEnum
+from types import TracebackType
 
 
-class CircuitState(str, Enum):
+class CircuitState(StrEnum):
     CLOSED = "closed"
     OPEN = "open"
     HALF_OPEN = "half_open"
@@ -60,6 +60,7 @@ class CircuitBreaker:
         self._state = CircuitState.CLOSED
         self._failure_count = 0
         self._opened_at: float | None = None
+        self._probe_in_flight = False
 
     @property
     def state(self) -> CircuitState:
@@ -85,15 +86,31 @@ class CircuitBreaker:
         return self._recovery_timeout_s
 
     def allow_request(self) -> bool:
-        """True when a request may proceed (closed, or half-open probe)."""
-        return self.state in (CircuitState.CLOSED, CircuitState.HALF_OPEN)
+        """True when a request may proceed.
+
+        In HALF_OPEN exactly one caller gets the probe; it must finish with
+        ``record_success``, ``record_failure`` or ``release_probe``.
+        """
+        state = self.state
+        if state is CircuitState.CLOSED:
+            return True
+        if state is CircuitState.HALF_OPEN and not self._probe_in_flight:
+            self._probe_in_flight = True
+            return True
+        return False
+
+    def release_probe(self) -> None:
+        """Give the half-open probe back without judging the server."""
+        self._probe_in_flight = False
 
     def record_success(self) -> None:
+        self._probe_in_flight = False
         self._state = CircuitState.CLOSED
         self._failure_count = 0
         self._opened_at = None
 
     def record_failure(self) -> None:
+        self._probe_in_flight = False
         self._failure_count += 1
         if self._state is CircuitState.HALF_OPEN or self._failure_count >= self._failure_threshold:
             self._trip()
@@ -153,9 +170,14 @@ class Bulkhead:
         """True when all permits are held (new requests should be shed)."""
         return self._semaphore.locked()
 
-    async def __aenter__(self) -> "Bulkhead":
+    async def __aenter__(self) -> Bulkhead:
         await self._semaphore.acquire()
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self._semaphore.release()

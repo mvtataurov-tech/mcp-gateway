@@ -6,12 +6,13 @@ unchanged against both implementations via the FakeRedis double; this module
 re-validates the critical scenarios on real Redis **and** adds the distributed
 ones:
 
-  * cross-pod pub/sub + local-mirror sync over the ``{prefix}events`` channel;
+  * cross-pod pub/sub over the ``{prefix}events`` channel;
   * cache-invalidation fan-out between pods;
   * leader-election lock race across 10 pods (exactly one winner);
   * compare-and-delete release (a pod cannot steal a foreign lock);
-  * sliding-window rate limit under freezegun (Lua uses client-supplied
-    timestamps, so the frozen clock drives the window deterministically);
+  * sliding-window rate limit on the Redis clock;
+  * a connection that silently stops answering (TCP proxy) and password
+    redaction on connect failures;
   * pubsub reconnect with exponential backoff (transport-level fault
     injection — Redis itself stays real);
   * the full degradation matrix after ``container.stop()``.
@@ -23,6 +24,7 @@ import asyncio
 import contextlib
 import json
 import time
+import traceback
 
 import pytest
 from testcontainers.redis import RedisContainer
@@ -30,16 +32,10 @@ from testcontainers.redis import RedisContainer
 from core.config import Settings
 from core.observability import REGISTRY
 from core.state_store import RedisStateStore
-from services.registry import ServerRecord
 from tests.conftest import redis_connection_url
 
 REDIS_IMAGE = "redis:7-alpine"
-TOOLS = [{"name": "read_file", "description": "Read a file from disk"}
-]
-
-
-def make_service(name: str, url: str = "http://svc.internal/mcp") -> ServerRecord:
-    return ServerRecord(name=name, url=url)
+TOOLS = [{"name": "read_file", "description": "Read a file from disk"}]
 
 
 async def eventually(predicate, timeout_s: float = 5.0) -> bool:
@@ -85,21 +81,6 @@ async def test_is_healthy(redis_store):
     assert await redis_store.is_healthy() is True
 
 
-async def test_registry_roundtrip_real_redis(redis_store):
-    fs = make_service("fs", "http://fs-mcp.internal/mcp")
-    git = make_service("git", "http://git-mcp.internal/mcp")
-
-    await redis_store.set_service(fs)
-    await redis_store.set_service(git)
-
-    registry = await redis_store.get_registry()
-    assert set(registry) == {"fs", "git"}
-    assert registry["fs"].url == fs.url
-
-    await redis_store.remove_service("fs")
-    assert set(await redis_store.get_registry()) == {"git"}
-
-
 async def test_tool_cache_ttl_expiry_real_redis(redis_store):
     # Server-side SETEX expiry runs on the Redis clock (not freezegun), so this
     # scenario uses a real 1s TTL.
@@ -110,18 +91,20 @@ async def test_tool_cache_ttl_expiry_real_redis(redis_store):
     assert await redis_store.get_tool_cache("fs") is None
 
 
-async def test_rate_limit_sliding_window_freezegun(redis_store, freezer):
-    # The Lua script prunes by client-supplied timestamps (ARGV), so the frozen
-    # clock fully controls the window — no real waiting needed.
-    freezer.move_to("2031-03-01 12:00:00+00:00")
-
-    assert await redis_store.check_rate_limit("agent-1", limit=3, window=60) is True
-    assert await redis_store.check_rate_limit("agent-1", limit=3, window=60) is True
-    assert await redis_store.check_rate_limit("agent-1", limit=3, window=60) is True
-    assert await redis_store.check_rate_limit("agent-1", limit=3, window=60) is False
-
-    freezer.tick(61)  # the window slides past every recorded hit
-    assert await redis_store.check_rate_limit("agent-1", limit=3, window=60) is True
+async def test_rate_limit_runs_on_the_redis_clock(redis_container):
+    """Pods with different wall clocks must share one window."""
+    url = redis_connection_url(redis_container)
+    pod_a, pod_b = await _make_pods(url, 2)
+    try:
+        assert await pod_a.check_rate_limit("skew", limit=2, window=1) is True
+        assert await pod_b.check_rate_limit("skew", limit=2, window=1) is True
+        assert await pod_a.check_rate_limit("skew", limit=2, window=1) is False
+        assert await pod_b.check_rate_limit("skew", limit=2, window=1) is False
+        await asyncio.sleep(1.1)
+        assert await pod_b.check_rate_limit("skew", limit=2, window=1) is True
+    finally:
+        await pod_a.close()
+        await pod_b.close()
 
 
 # ------------------------------------------------------------- distributed --
@@ -130,14 +113,18 @@ async def test_lock_race_ten_pods(redis_container):
     url = redis_connection_url(redis_container)
     pods = await _make_pods(url, 10)
     try:
-        results = await asyncio.gather(*(pod.acquire_lock("leader-election", ttl=30) for pod in pods))
+        results = await asyncio.gather(
+            *(pod.acquire_lock("leader-election", ttl=30) for pod in pods)
+        )
         assert sum(results) == 1
 
         winner = pods[results.index(True)]
         await winner.release_lock("leader-election")
 
         # after the release the next round elects a new leader
-        results2 = await asyncio.gather(*(pod.acquire_lock("leader-election", ttl=30) for pod in pods))
+        results2 = await asyncio.gather(
+            *(pod.acquire_lock("leader-election", ttl=30) for pod in pods)
+        )
         assert sum(results2) == 1
     finally:
         for pod in pods:
@@ -162,7 +149,7 @@ async def test_release_lock_does_not_steal_foreign_lock(redis_store):
     assert await raw.get(f"{redis_store._prefix}lock:job2") is None
 
 
-async def test_pubsub_cross_pod_and_mirror_sync(redis_container):
+async def test_pubsub_cross_pod(redis_container):
     url = redis_connection_url(redis_container)
     pod_a, pod_b = await _make_pods(url, 2)
     try:
@@ -176,10 +163,6 @@ async def test_pubsub_cross_pod_and_mirror_sync(redis_container):
             await asyncio.sleep(0.05)
         assert received and set(received) == {"fs"}
 
-        # registry write on A propagates to B's local mirror via {prefix}events
-        fs = make_service("fs")
-        await pod_a.set_service(fs)
-        assert await eventually(lambda: "fs" in pod_b._local_registry)
     finally:
         await pod_a.close()
         await pod_b.close()
@@ -208,18 +191,8 @@ async def test_event_handler_branches(redis_store):
 
     # malformed payload and unknown type are ignored without killing the pump
     await store._handle_event("garbage")
+    await store._handle_event("[1]")
     await store._handle_event(json.dumps({"type": "mystery"}))
-
-    # registry_changed for an absent service → mirror stays clean (removal path)
-    fs = make_service("fs")
-    await store.set_service(fs)
-    store._local_registry.pop("fs", None)  # drop the write-time mirror entry…
-    await store._handle_event(json.dumps({"type": "registry_changed", "service": "ghost"}))
-    assert "ghost" not in store._local_registry
-
-    # …and registry_changed for a present service re-syncs it from the hash
-    await store._handle_event(json.dumps({"type": "registry_changed", "service": "fs"}))
-    assert "fs" in store._local_registry
 
     # cache_invalidated pops the local mirror entry
     await store.set_tool_cache("fs", TOOLS, ttl=300)
@@ -256,11 +229,10 @@ async def test_pubsub_reconnects_with_exponential_backoff(redis_store):
         async def subscribe(self, *channels):
             pass
 
-        async def listen(self):
+        async def get_message(self, timeout: float = 0.0):
             raise ConnectionError("connection reset by peer")
-            yield None  # pragma: no cover — marker making this an async generator
 
-        async def close(self):
+        async def aclose(self):
             pass
 
     def flaky_pubsub(**kwargs):
@@ -290,27 +262,26 @@ async def test_degrades_when_redis_unavailable():
     store = await RedisStateStore.create(make_settings(redis_connection_url(container)))
     try:
         # --- warm state while Redis is alive -------------------------------
-        fs = make_service("fs")
-        git = make_service("git")
-        await store.set_service(fs)
         await store.set_tool_cache("fs", TOOLS, ttl=300)
         await store.acquire_lock("job", ttl=30)  # hold a token for the release path
         # a mirror entry that will already be expired at fallback time
         store._local_tools["stale"] = (time.time() - 5, TOOLS)
         assert await store.is_healthy() is True
 
-        metric_before = REGISTRY.get_sample_value("redis_errors_total", {"operation": "get_registry"}) or 0.0
+        def errors() -> float:
+            return (
+                REGISTRY.get_sample_value("redis_errors_total", {"operation": "get_tool_cache"})
+                or 0.0
+            )
+
+        metric_before = errors()
 
         # 💥 Redis dies
         container.stop()
 
         # --- reads degrade to the local mirror ------------------------------
-        registry = await store.get_registry()
-        assert set(registry) == {"fs"}
-        metric_after = REGISTRY.get_sample_value("redis_errors_total", {"operation": "get_registry"})
-        assert metric_after > metric_before  # failure accounted + alerted
-
         assert await store.get_tool_cache("fs") == TOOLS  # fresh mirror entry
+        assert errors() > metric_before  # failure accounted + alerted
         assert await store.get_tool_cache("stale") is None  # expired mirror entry
         assert await store.get_tool_cache("ghost") is None  # never mirrored
 
@@ -322,10 +293,6 @@ async def test_degrades_when_redis_unavailable():
         assert await store.is_healthy() is False
 
         # --- writes degrade without raising (mirror updated, Redis swallowed) -
-        await store.set_service(git)
-        assert "git" in store._local_registry
-        await store.remove_service("git")
-        assert "git" not in store._local_registry
         await store.set_tool_cache("db", TOOLS, ttl=60)
         await store.invalidate_tool_cache("db")
         await store.publish("events-probe", "msg")  # swallowed
@@ -333,10 +300,88 @@ async def test_degrades_when_redis_unavailable():
         # --- release with a held token but dead Redis → logged, no raise ----
         await store.release_lock("job")
 
-        # --- event handler against a dead Redis ------------------------------
-        await store._handle_event(json.dumps({"type": "registry_changed", "service": "fs"}))  # HGET fails
-        assert "fs" in store._local_registry  # mirror untouched by the failure
     finally:
         await store.close()
         with contextlib.suppress(Exception):
             container.stop()  # already stopped — idempotency guard
+
+
+# ------------------------------------------------- silent peer and secrets --
+class BlackholeProxy:
+    """TCP proxy that can stop delivering bytes without closing anything."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self.target = (host, port)
+        self.silent = False
+        self._writers: list[asyncio.StreamWriter] = []
+
+    async def __aenter__(self) -> BlackholeProxy:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        for writer in self._writers:
+            writer.close()
+        self._server.close()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        upstream_reader, upstream_writer = await asyncio.open_connection(*self.target)
+        self._writers += [writer, upstream_writer]
+
+        async def pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:
+            with contextlib.suppress(ConnectionError):
+                while data := await source.read(4096):
+                    if not self.silent:
+                        sink.write(data)
+                        await sink.drain()
+            sink.close()
+
+        await asyncio.gather(pipe(reader, upstream_writer), pipe(upstream_reader, writer))
+
+
+async def test_silent_redis_times_out_and_recovers(redis_container):
+    host = redis_container.get_container_host_ip()
+    port = int(redis_container.get_exposed_port(6379))
+    async with BlackholeProxy(host, port) as proxy:
+        settings = make_settings(f"redis://127.0.0.1:{proxy.port}/0").model_copy(
+            update={"redis_socket_timeout_s": 0.3, "redis_connect_timeout_s": 0.3}
+        )
+        store = await RedisStateStore.create(settings)
+        direct = (await _make_pods(redis_connection_url(redis_container), 1))[0]
+        try:
+            proxy.silent = True
+            started = time.monotonic()
+            assert await store.acquire_lock("silent", ttl=5) is False  # fails closed
+            assert await store.check_rate_limit("silent", limit=1, window=5) is True
+            assert await store.is_healthy() is False
+            assert time.monotonic() - started < 10
+
+            proxy.silent = False
+            received: list[str] = []
+            await store.subscribe("silent-recovery", received.append)
+            deadline = time.monotonic() + 10
+            while not received and time.monotonic() < deadline:
+                await direct.publish("silent-recovery", "back")
+                await asyncio.sleep(0.1)
+            assert received
+            assert await store.is_healthy() is True
+        finally:
+            await store.close()
+            await direct.close()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "redis://:hunter2@127.0.0.1:1/0",
+        "redis://user:hunter2@127.0.0.1:1/0",
+        "nonsense://:hunter2@x",
+    ],
+)
+async def test_connection_errors_never_contain_the_password(url):
+    with pytest.raises(ConnectionError) as excinfo:
+        await RedisStateStore.create(make_settings(url))
+
+    rendered = "".join(traceback.format_exception(excinfo.value))
+    assert "hunter2" not in rendered
