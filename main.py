@@ -96,7 +96,7 @@ _ASYMMETRIC_ALGORITHMS = frozenset(
         "EdDSA",
     }
 )
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 # Only these become metric labels: arbitrary URLs must not create new series.
 _METRIC_PATHS = frozenset({"/mcp", "/healthz", "/readyz", "/metrics", "/admin/invalidate-cache"})
 
@@ -115,6 +115,14 @@ def validate_security_settings(app: FastAPI) -> None:
         weak = sorted(set(settings.jwt_algorithms) - _ASYMMETRIC_ALGORITHMS)
         if weak or not settings.jwt_algorithms:
             problems.append(f"jwt_algorithms must be asymmetric, got {weak or 'none'}")
+        # a shared audience would let agents call the downstream server directly
+        shared = sorted(
+            s.name
+            for s in app.state.registry.enabled_servers()
+            if s.audience and s.audience == settings.jwt_audience
+        )
+        if shared:
+            problems.append(f"server audience must differ from jwt_audience: {shared}")
     protected = sorted(s.name for s in app.state.registry.enabled_servers() if s.audience)
     if protected and not app.state.token_exchange.configured:
         problems.append(

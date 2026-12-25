@@ -43,6 +43,11 @@ class MCPServerConfig(BaseModel):
         validation_alias=AliasChoices("scopes_write", "scopesWrite"),
         description="Scopes requested for all other operations (services.yaml: scopes_write)",
     )
+    trust_read_only_hints: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("trust_read_only_hints", "trustReadOnlyHints"),
+        description="Require only scopes_read for tools this server annotates readOnlyHint=true",
+    )
 
 
 class Settings(BaseSettings):
@@ -63,6 +68,11 @@ class Settings(BaseSettings):
     # --- downstream HTTP hard limits ------------------------------------------
     downstream_connect_timeout_s: float = Field(default=2.0, gt=0)
     downstream_read_timeout_s: float = Field(default=10.0, gt=0)
+    downstream_tool_timeout_s: float = Field(
+        default=35.0,
+        gt=0,
+        description="Read timeout for tools/call; keep it above the upstream's own timeout",
+    )
     downstream_pool_max_connections: int = Field(default=100, gt=0)
     downstream_pool_max_keepalive: int = Field(default=20, ge=0)
 

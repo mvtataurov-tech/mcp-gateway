@@ -258,6 +258,7 @@ def test_traceparent_reaches_downstream_by_default():
         ({"jwt_algorithms": ["HS256"]}, "asymmetric"),
         ({"jwt_algorithms": []}, "asymmetric"),
         ({"mcp_servers": [BILLING]}, "audience"),
+        ({"mcp_servers": [BILLING], "jwt_audience": "api://billing"}, "must differ"),
     ],
 )
 def test_unsafe_configuration_stops_the_start(overrides, problem):

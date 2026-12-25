@@ -1,6 +1,6 @@
 # mcp-gateway — Архитектура
 
-> Версия документа: 1.2 · Релиз v0.8.0
+> Версия документа: 1.2 · Релиз v0.9.0
 >
 > Смежные документы: [REQUIREMENTS.md](REQUIREMENTS.md) (требования),
 > [configuration.md](configuration.md) (справочник конфигурации),
