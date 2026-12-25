@@ -105,8 +105,11 @@ class JwksCache:
             cached = self._keys.get(kid)
             if cached is not None and not self._is_stale():
                 return cached
-        # unknown/missing kid → force refresh (rotation); otherwise TTL-based.
-        await self.refresh(force=kid is not None)
+        # TTL-based (re)load first; a kid still unknown afterwards forces a
+        # second, rotation-refresh (the IdP may have published new keys).
+        await self.refresh(force=False)
+        if kid is not None and kid not in self._keys:
+            await self.refresh(force=True)
 
         key = self._keys.get(kid) if kid else None
         if key is None and kid is None and len(self._keys) == 1:
@@ -123,8 +126,10 @@ class JwksCache:
             if self._fetcher is None:
                 raise AuthError("no jwks url configured")
             data = await self._fetcher()
+            if isinstance(data, dict) and not data.get("keys"):
+                raise AuthError("empty jwks document")
             try:
-                jwk_set = pyjwt.PyJWKSet(data)
+                jwk_set = pyjwt.PyJWKSet.from_dict(data)
             except Exception as exc:  # PyJWT raises various errors on bad documents
                 raise AuthError("malformed jwks document") from exc
             keys = {jwk.key_id: jwk for jwk in jwk_set.keys if jwk.key_id}

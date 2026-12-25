@@ -151,7 +151,7 @@ class TestCollisionNamespacing:
             result = await aggregator.aggregate()
 
             names = {t["name"] for t in result.tools}
-            assert names == {"read_file", "fs_search", "git_search"}  # unique keeps name, colliding get prefix
+            assert names == {"read_file", "fs_search", "git_search", "query"}  # unique keeps name, colliding get prefix
 
             # route map preserves originals for tools/call routing
             assert aggregator.route("fs_search") == ("fs", "search")

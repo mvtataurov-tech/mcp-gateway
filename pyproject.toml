@@ -38,6 +38,7 @@ dev = [
     "mypy>=1.10",
     # week 12: deterministic TTL tests for the state store contract suite
     "freezegun>=1.5",
+    "pytest-freezegun>=0.4",
     # week 13: real Redis in integration tests (no mocks)
     "testcontainers[redis]>=4.7",
 ]
@@ -75,7 +76,7 @@ skip_covered = false
 exclude_lines = [
     "pragma: no cover",
     "if TYPE_CHECKING:",
-    "raise AssertionError\(\"unreachable\"\)",
+    'raise AssertionError\("unreachable"\)',
 ]
 
 # --- mypy (week 7 CI gate) ------------------------------------------------------

@@ -7,7 +7,9 @@ import re
 from typing import Any
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
+from opentelemetry import trace
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -19,6 +21,14 @@ from tests.conftest import make_settings
 from tests.test_auth import ScriptedJwksFetcher, jwks_document
 
 TRACEPARENT_RE = re.compile(r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f0-9]{2}$")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_tracer_provider():
+    # OTel разрешает установить глобальный TracerProvider лишь раз за процесс;
+    # сбрасываем guard, чтобы каждый тест получал свой InMemorySpanExporter.
+    trace._TRACER_PROVIDER_SET_ONCE._done = False
+    yield
 
 
 def echo_handler(request: httpx.Request) -> httpx.Response:

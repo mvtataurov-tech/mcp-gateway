@@ -47,7 +47,7 @@ JSON_VALUES = st.recursive(
         st.lists(children, max_size=4),
         st.dictionaries(SAFE_TEXT, children, max_size=4),
     ),
-    max_depth=3,
+    max_leaves=15,
 )
 
 

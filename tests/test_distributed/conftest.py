@@ -19,6 +19,7 @@ from testcontainers.redis import RedisContainer
 from core.config import Settings
 from core.leader import LeaderElector
 from core.state_store import InMemoryStateStore, RedisStateStore
+from tests.conftest import redis_connection_url
 
 REDIS_IMAGE = "redis:7-alpine"
 
@@ -42,7 +43,7 @@ def redis_container():
 async def make_pods(request, redis_container):
     """``await make_pods(count, ttl=3)`` → list of :class:`LeaderElector` pods."""
     mode = request.param
-    url = redis_container.get_connection_url() if mode == "redis" else None
+    url = redis_connection_url(redis_container) if mode == "redis" else None
     created: list[tuple] = []  # (store, elector)
 
     async def _make(count: int = 3, *, ttl: int = 3) -> list[LeaderElector]:

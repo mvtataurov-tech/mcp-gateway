@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import time
 import uuid
 from collections import deque
@@ -78,12 +79,20 @@ class InMemoryStateStore:
     async def set_service(self, service: Service) -> None:
         async with self._registry_lock:
             self._registry[service.name] = service
+        await self.publish(
+            self._events_channel,
+            json.dumps({"type": "registry_changed", "service": service.name}),
+        )
 
     async def remove_service(self, name: str) -> None:
         async with self._registry_lock:
             removed = self._registry.pop(name, None)
         if removed is not None:
             logger.debug("state_store.memory.service_removed", server=name)
+        await self.publish(
+            self._events_channel,
+            json.dumps({"type": "registry_changed", "service": name}),
+        )
 
     # ------------------------------------------------------------ tool cache --
     def _prune_tool_cache(self, now: float) -> None:
@@ -104,6 +113,10 @@ class InMemoryStateStore:
 
     async def invalidate_tool_cache(self, server_name: str) -> None:
         self._tool_cache.pop(server_name, None)
+        await self.publish(
+            self._events_channel,
+            json.dumps({"type": "cache_invalidated", "server": server_name}),
+        )
 
     # ------------------------------------------------------------ rate limit --
     async def check_rate_limit(self, key: str, limit: int, window: int) -> bool:

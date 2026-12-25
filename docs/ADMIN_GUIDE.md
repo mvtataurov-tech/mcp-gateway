@@ -76,6 +76,16 @@ helm install mcp-gateway ./helm/mcp-gateway -f gateway-values.yaml \
   --namespace mcp-system
 ```
 
+Тот же реестр в JSON-виде — env `MCP_GW_MCP_SERVERS` (плоский список name+url;
+per-service политики обмена добавляются полями `audience`/`scopes_read`/`scopes_write`):
+
+```json
+[
+  {"name": "fs", "url": "http://fs-mcp.mcp-system.svc.cluster.local:8080/mcp"},
+  {"name": "git", "url": "http://git-mcp.mcp-system.svc.cluster.local:8080/mcp"}
+]
+```
+
 ### Проверка установки
 
 ```bash

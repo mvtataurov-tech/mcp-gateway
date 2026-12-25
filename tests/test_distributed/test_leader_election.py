@@ -38,7 +38,7 @@ async def test_failover_after_ttl(make_pods):
     with contextlib.suppress(asyncio.CancelledError):
         await task
 
-    successor = await wait_for_single_leader(pods, timeout=10.0)  # ttl=3 + heartbeat margin
+    successor = await wait_for_single_leader(pods, timeout_s=10.0)  # ttl=3 + heartbeat margin
     assert successor.pod_id != leader.pod_id
 
 
@@ -73,7 +73,7 @@ async def test_external_steal_triggers_reelection(make_pods):
     else:
         store._lock_expiry[LeaderElector.LOCK_NAME] = time.time() - 1.0  # noqa: SLF001
 
-    assert await eventually(lambda: len([pod for pod in pods if pod.is_leader]) == 1, timeout=6.0)
+    assert await eventually(lambda: len([pod for pod in pods if pod.is_leader]) == 1, timeout_s=6.0)
 
 
 async def test_graceful_shutdown_handoff(make_pods):
@@ -86,7 +86,7 @@ async def test_graceful_shutdown_handoff(make_pods):
     started = time.monotonic()
     await leader.stop()  # SIGTERM → uvicorn lifespan shutdown path
 
-    successor = await wait_for_single_leader(pods, timeout=2.5)  # heartbeat = ttl/3 = 1s + margin
+    successor = await wait_for_single_leader(pods, timeout_s=2.5)  # heartbeat = ttl/3 = 1s + margin
     assert successor.pod_id != leader.pod_id
     assert time.monotonic() - started < 2.5  # handoff, not a TTL wait (ttl=3)
 

@@ -96,11 +96,11 @@ class TestLoggingConfig:
         try:
             preset = _add_trace_id(None, "info", {"event": "e", "trace_id": "preset"})
             assert preset["trace_id"] == "preset"
-            # no contextvar set → key simply absent
-            bare = _add_trace_id(None, "info", {"event": "e"})
-            assert "trace_id" not in bare or bare["trace_id"] is None
         finally:
             trace_id_ctx_var.reset(token)
+        # no contextvar set → key simply absent
+        bare = _add_trace_id(None, "info", {"event": "e"})
+        assert "trace_id" not in bare or bare["trace_id"] is None
 
     def test_configure_logging_end_to_end_with_unknown_level(self):
         configure_logging("not-a-real-level")  # getattr fallback → INFO, must not raise
@@ -224,8 +224,8 @@ class TestSSEGaps:
 # --------------------------------------------------------------------------- #
 # services/aggregator.py — malformed payloads + sanitize reasons
 # --------------------------------------------------------------------------- #
-def make_agg(handler, servers=(FS_SERVER, GIT_SERVER)):
-    settings = make_settings(mcp_servers=list(servers))
+def make_agg(handler, servers=(FS_SERVER, GIT_SERVER), **settings_overrides):
+    settings = make_settings(mcp_servers=list(servers), **settings_overrides)
     registry = ServiceRegistry.from_settings(settings)
     client = DownstreamClient(settings, transport=httpx.MockTransport(handler))
     return ToolsAggregator(registry, client), client
@@ -291,7 +291,7 @@ class TestAggregatorGaps:
                 200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": tools_by_host[req.url.host]}}
             )
 
-        aggregator, client = make_agg(handler)
+        aggregator, client = make_agg(handler, downstream_max_concurrency_per_server=1)
         bulkhead = client.bulkhead("fs")
         await bulkhead.__aenter__()  # hold the only permit → fs sheds locally
         try:
@@ -454,7 +454,7 @@ class TestRouterGaps:
 # --------------------------------------------------------------------------- #
 class TestMainGaps:
     async def test_bulkhead_exhausted_maps_to_minus_32000(self):
-        tc, client = build_gateway(echo_handler)
+        tc, client = build_gateway(echo_handler, downstream_max_concurrency_per_server=1)
         bulkhead = client.bulkhead("fs")
         await bulkhead.__aenter__()  # hold the only permit
         try:

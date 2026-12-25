@@ -89,7 +89,7 @@ paths:
           description: ok
 """
 
-OPENAPI_YAML_NO_AGENT = OPENAPI_YAML_AGENT.replace("tags: [agent]\n", "")
+OPENAPI_YAML_NO_AGENT = OPENAPI_YAML_AGENT.replace("      tags: [agent]\n", "")
 
 
 # --- 1. извлечение блоков ------------------------------------------------------

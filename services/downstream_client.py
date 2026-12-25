@@ -125,7 +125,7 @@ class DownstreamClient:
         header_provider: HeaderProvider | None = None,
     ) -> None:
         timeout = httpx.Timeout(
-            read=settings.downstream_read_timeout_s,
+            settings.downstream_read_timeout_s,
             connect=settings.downstream_connect_timeout_s,
         )
         limits = httpx.Limits(

@@ -27,7 +27,7 @@ from typing import Any, Callable, Iterator
 import structlog
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Histogram, generate_latest
-from prometheus_client.metrics import GaugeMetricFamily
+from prometheus_client.metrics_core import GaugeMetricFamily
 from opentelemetry import trace
 from opentelemetry.propagate import inject
 from opentelemetry.sdk.resources import Resource
@@ -121,7 +121,7 @@ class _CircuitBreakerCollector:
             labels=["server", "state"],
         )
         for server, state in _cb_source().items():
-            family.add_metric(labels={"server": server, "state": state}, value=1.0)
+            family.add_metric([server, state], 1.0)
         yield family
 
 

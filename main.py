@@ -100,7 +100,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     client = DownstreamClient(settings, header_provider=app.state.header_provider)
     app.state.downstream_client = client
     app.state.aggregator = ToolsAggregator(app.state.registry, client)
-    register_circuit_breaker_source(client.breaker_states)
+    register_circuit_breaker_source(lambda: app.state.downstream_client.breaker_states())
 
     # --- week 14: leader election + local cache refresher ------------------------
     if getattr(app.state, "elector", None) is None:

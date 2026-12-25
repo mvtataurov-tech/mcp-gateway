@@ -178,12 +178,45 @@ class HelmSecret(_Strict):
     existingSecret: str = ""
 
 
+class HelmStateStore(_Strict):
+    mode: str = "memory"
+
+
+class HelmRedis(_Strict):
+    enabled: bool = False
+    externalUrl: str = ""
+
+
+class HelmLeaderElection(_Strict):
+    enabled: bool = True
+
+
+class HelmPdb(_Strict):
+    enabled: bool = True
+    minAvailable: int = Field(1, ge=1)
+
+
+class HelmNetworkPolicy(_Strict):
+    enabled: bool = True
+    ingressFromNamespaces: list[str] = Field(default_factory=list)
+    egressMcpServerNamespaces: list[str] = Field(default_factory=list)
+    egressIdpCidrs: list[str] = Field(default_factory=list)
+    redisExternalCidr: str = ""
+
+
 class HelmValues(_Strict):
     """Подмножество values.yaml чарта, используемое в примерах документации."""
 
     replicaCount: int = Field(1, ge=1)
     image: HelmImage = Field(default_factory=HelmImage)
     service: HelmService = Field(default_factory=HelmService)
+    stateStore: HelmStateStore = Field(default_factory=HelmStateStore)
+    redis: HelmRedis = Field(default_factory=HelmRedis)
+    leaderElection: HelmLeaderElection = Field(default_factory=HelmLeaderElection)
+    terminationGracePeriodSeconds: int = Field(60, ge=0)
+    preStopSleepSeconds: int = Field(10, ge=0)
+    pdb: HelmPdb = Field(default_factory=HelmPdb)
+    networkPolicy: HelmNetworkPolicy = Field(default_factory=HelmNetworkPolicy)
     resources: dict[str, dict[str, str]] = Field(default_factory=dict)
     probes: dict[str, Any] = Field(default_factory=dict)
     autoscaling: HelmAutoscaling = Field(default_factory=HelmAutoscaling)

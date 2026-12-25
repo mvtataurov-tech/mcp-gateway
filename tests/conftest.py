@@ -30,6 +30,11 @@ def make_settings(**overrides) -> Settings:
     return Settings(**{**defaults, **overrides})
 
 
+def redis_connection_url(container) -> str:
+    """Redis URL testcontainers-контейнера (в новых версиях get_connection_url удалён)."""
+    return f"redis://{container.get_container_host_ip()}:{container.get_exposed_port(6379)}"
+
+
 async def _noop_sleep(delay: float) -> None:
     """No-op sleeper so retry backoff never costs real time in tests."""
 

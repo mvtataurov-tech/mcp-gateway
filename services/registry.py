@@ -83,7 +83,7 @@ class ServiceRegistry:
     def _to_record(item: MCPServerConfig | ServerRecord) -> ServerRecord:
         if isinstance(item, ServerRecord):
             return item
-        return ServerRecord.model_validate(item)
+        return ServerRecord.model_validate(item.model_dump())
 
     def _put(self, item: MCPServerConfig | ServerRecord) -> None:
         record = self._to_record(item)

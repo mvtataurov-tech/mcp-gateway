@@ -31,6 +31,7 @@ from core.config import Settings
 from core.observability import REGISTRY
 from core.state_store import RedisStateStore
 from services.registry import ServerRecord
+from tests.conftest import redis_connection_url
 
 REDIS_IMAGE = "redis:7-alpine"
 TOOLS = [{"name": "read_file", "description": "Read a file from disk"}
@@ -74,7 +75,7 @@ def redis_container():
 
 @pytest.fixture
 async def redis_store(redis_container):
-    store = await RedisStateStore.create(make_settings(redis_container.get_connection_url()))
+    store = await RedisStateStore.create(make_settings(redis_connection_url(redis_container)))
     yield store
     await store.close()
 
@@ -126,7 +127,7 @@ async def test_rate_limit_sliding_window_freezegun(redis_store, freezer):
 # ------------------------------------------------------------- distributed --
 async def test_lock_race_ten_pods(redis_container):
     """Leader election: 10 pods race for the same lock — exactly one wins."""
-    url = redis_container.get_connection_url()
+    url = redis_connection_url(redis_container)
     pods = await _make_pods(url, 10)
     try:
         results = await asyncio.gather(*(pod.acquire_lock("leader-election", ttl=30) for pod in pods))
@@ -162,14 +163,18 @@ async def test_release_lock_does_not_steal_foreign_lock(redis_store):
 
 
 async def test_pubsub_cross_pod_and_mirror_sync(redis_container):
-    url = redis_container.get_connection_url()
+    url = redis_connection_url(redis_container)
     pod_a, pod_b = await _make_pods(url, 2)
     try:
-        # plain pub/sub across pods
+        # plain pub/sub across pods; republish until the fresh subscription is
+        # live — Redis pub/sub does not buffer messages for late subscribers
         received: list[str] = []
         await pod_b.subscribe("invalidations", lambda message: received.append(message))
-        await pod_a.publish("invalidations", "fs")
-        assert await eventually(lambda: received == ["fs"])
+        deadline = time.monotonic() + 5.0
+        while not received and time.monotonic() < deadline:
+            await pod_a.publish("invalidations", "fs")
+            await asyncio.sleep(0.05)
+        assert received and set(received) == {"fs"}
 
         # registry write on A propagates to B's local mirror via {prefix}events
         fs = make_service("fs")
@@ -181,7 +186,7 @@ async def test_pubsub_cross_pod_and_mirror_sync(redis_container):
 
 
 async def test_cache_invalidation_syncs_pods(redis_container):
-    url = redis_container.get_connection_url()
+    url = redis_connection_url(redis_container)
     pod_a, pod_b = await _make_pods(url, 2)
     try:
         await pod_a.set_tool_cache("fs", TOOLS, ttl=300)
@@ -282,7 +287,7 @@ async def test_degrades_when_redis_unavailable():
     open, locks fail closed, every failure is counted in redis_errors_total."""
     container = RedisContainer(REDIS_IMAGE)
     container.start()
-    store = await RedisStateStore.create(make_settings(container.get_connection_url()))
+    store = await RedisStateStore.create(make_settings(redis_connection_url(container)))
     try:
         # --- warm state while Redis is alive -------------------------------
         fs = make_service("fs")

@@ -15,6 +15,7 @@ from core.leader import LeaderElector
 from core.state_store import RedisStateStore
 from services.registry import ServerRecord
 from test_distributed.helpers import eventually
+from tests.conftest import redis_connection_url
 
 REDIS_IMAGE = "redis:7-alpine"
 
@@ -22,7 +23,7 @@ REDIS_IMAGE = "redis:7-alpine"
 async def test_leader_survives_redis_outage():
     container = RedisContainer(REDIS_IMAGE)
     container.start()
-    url = container.get_connection_url()
+    url = redis_connection_url(container)
 
     def settings() -> Settings:
         return Settings(state_store_mode="redis", redis_url=url, auth_enabled=False, tool_cache_enabled=False)
@@ -36,7 +37,7 @@ async def test_leader_survives_redis_outage():
     try:
         elector_a.start()
         elector_b.start()
-        assert await eventually(lambda: elector_a.is_leader or elector_b.is_leader, timeout=8.0)
+        assert await eventually(lambda: elector_a.is_leader or elector_b.is_leader, timeout_s=8.0)
 
         # warm the local caches while Redis is alive (any writer notifies all pods)
         fs = ServerRecord(name="fs", url="http://fs-mcp.internal/mcp")
@@ -52,7 +53,7 @@ async def test_leader_survives_redis_outage():
 
         # …but cannot renew: demotion within a heartbeat, and nobody can acquire
         # (fail-closed locks — no double-running background jobs)
-        assert await eventually(lambda: not elector_a.is_leader and not elector_b.is_leader, timeout=6.0)
+        assert await eventually(lambda: not elector_a.is_leader and not elector_b.is_leader, timeout_s=6.0)
 
         # store reads degrade to the synced mirrors as well
         registry = await store_a.get_registry()

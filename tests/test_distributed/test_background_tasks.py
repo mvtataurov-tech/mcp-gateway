@@ -74,7 +74,7 @@ async def test_jwks_refresh_job():
     await job.run_once()
 
     assert cache.calls == 1
-    assert any(json.loads(m).get("type") == "jwks_refreshed" for m in received)
+    assert await eventually(lambda: any(json.loads(m).get("type") == "jwks_refreshed" for m in received))
 
 
 async def test_registry_cleanup_job_evicts_stale_only():

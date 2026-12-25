@@ -104,20 +104,26 @@ class LeaderElector:
         a standby campaigns within one heartbeat instead of waiting for TTL.
         """
         task, self._task = self._task, None
+        was_leader = self._is_leader  # _run's finally demotes on cancellation
         if task is not None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-        if self._is_leader:
+        if was_leader:
             await self._store.release_lock(self.LOCK_NAME)
             logger.info("leader.handoff", pod=self._pod_id)
             self._demote()
 
     # ----------------------------------------------------------------- campaign --
     async def _run(self) -> None:
-        while True:
-            await self._tick()
-            await self._sleeper(self._ttl / 3)  # heartbeat period
+        try:
+            while True:
+                await self._tick()
+                await self._sleeper(self._ttl / 3)  # heartbeat period
+        finally:
+            # fail-safe: a dead campaign loop can no longer renew the lease,
+            # so the pod must stop claiming leadership immediately.
+            self._demote()
 
     async def _tick(self) -> None:
         if self._is_leader:

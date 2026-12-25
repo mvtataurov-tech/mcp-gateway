@@ -17,9 +17,8 @@ from urllib.parse import parse_qsl
 
 import httpx
 import pytest
-import structlog
 from fastapi.testclient import TestClient
-from structlog.testing import CaptureLogs
+from structlog.testing import capture_logs
 
 from core.config import MCPServerConfig
 from main import create_app
@@ -60,18 +59,19 @@ BILLING = MCPServerConfig(
 
 
 def exchange_settings(**overrides: Any):
-    return make_settings(
-        mcp_servers=[BILLING],
-        auth_enabled=True,
-        jwt_issuer=ISSUER,
-        jwt_audience=GATEWAY_AUDIENCE,
-        jwks_url=JWKS_URL,
-        token_exchange_enabled=True,
-        idp_token_url=IDP_TOKEN_URL,
-        te_client_id="mcp-gateway",
-        te_client_secret=GW_CLIENT_SECRET,
-        **overrides,
-    )
+    kwargs: dict[str, Any] = {
+        "mcp_servers": [BILLING],
+        "auth_enabled": True,
+        "jwt_issuer": ISSUER,
+        "jwt_audience": GATEWAY_AUDIENCE,
+        "jwks_url": JWKS_URL,
+        "token_exchange_enabled": True,
+        "idp_token_url": IDP_TOKEN_URL,
+        "te_client_id": "mcp-gateway",
+        "te_client_secret": GW_CLIENT_SECRET,
+    }
+    kwargs.update(overrides)
+    return make_settings(**kwargs)
 
 
 # --------------------------------------------------------------------------- #
@@ -423,20 +423,18 @@ class TestTokenExchangeFlow:
         assert recorder.requests == []
 
     def test_no_detail_leakage_in_logs(self):
-        logs: list[dict[str, Any]] = []
-        structlog.configure(processors=[CaptureLogs(logs)])
+        with capture_logs() as logs:
+            tc, _idp, _recorder = build_exchange_app(idp=FakeIdp(status=400))
+            agent = make_token(scope="billing.read billing.write")
 
-        tc, _idp, _recorder = build_exchange_app(idp=FakeIdp(status=400))
-        agent = make_token(scope="billing.read billing.write")
+            # N1: expired JWT rejected by the middleware ...
+            expired = make_token(exp=int(time.time()) - 10)
+            tc.post("/mcp", json=call_payload(), headers=billing_headers(expired))
+            # ... and N5: IdP denial during exchange
+            tc.post("/mcp", json=call_payload(), headers=billing_headers(agent))
 
-        # N1: expired JWT rejected by the middleware ...
-        expired = make_token(exp=int(time.time()) - 10)
-        tc.post("/mcp", json=call_payload(), headers=billing_headers(expired))
-        # ... and N5: IdP denial during exchange
-        tc.post("/mcp", json=call_payload(), headers=billing_headers(agent))
-
-        needles = [agent, expired, "subject token expired", "invalid_grant", GW_CLIENT_SECRET]
-        for entry in logs:
-            rendered = _json.dumps(entry, default=str)
-            for needle in needles:
-                assert needle not in rendered, f"leaked {needle!r} in log event {entry.get('event')}"
+            needles = [agent, expired, "subject token expired", "invalid_grant", GW_CLIENT_SECRET]
+            for entry in logs:
+                rendered = _json.dumps(entry, default=str)
+                for needle in needles:
+                    assert needle not in rendered, f"leaked {needle!r} in log event {entry.get('event')}"

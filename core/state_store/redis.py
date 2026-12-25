@@ -94,6 +94,7 @@ class RedisStateStore:
         self._local_tools: dict[str, tuple[float, ToolList]] = {}  # name → (expires_at, tools)
         self._lock_tokens: dict[str, str] = {}  # lock name → our owner token
         self._pump_tasks: list[asyncio.Task[None]] = []
+        self._closing = False  # set by close(): pumps must not reconnect afterwards
         # Lua scripts — redis-py handles EVALSHA→EVAL fallback after SCRIPT FLUSH
         self._rate_limit_script = redis_client.register_script(RATE_LIMIT_LUA)
         self._release_lock_script = redis_client.register_script(RELEASE_LOCK_LUA)
@@ -290,7 +291,7 @@ class RedisStateStore:
         and re-subscribe. The attempt counter resets on every delivered message.
         """
         attempt = 0
-        while True:
+        while not self._closing:
             pubsub = None
             try:
                 pubsub = await self._make_pubsub(channel)
@@ -307,7 +308,9 @@ class RedisStateStore:
             finally:
                 if pubsub is not None:
                     with contextlib.suppress(Exception):
-                        await pubsub.close()
+                        await pubsub.aclose()
+            if self._closing:
+                return
             delay = min(self._backoff_base_s * (2 ** attempt), self._backoff_max_s)
             attempt += 1
             logger.warning(
@@ -360,9 +363,19 @@ class RedisStateStore:
 
     # -------------------------------------------------------------- lifecycle --
     async def close(self) -> None:
-        """Cancel pump tasks and close the client connection (idempotent)."""
+        """Close the client, then cancel pump tasks (idempotent).
+
+        Order matters: cancelling a pump that is still inside ``subscribe()``
+        on a pooled connection loses the cancellation (redis-py 8.2.x race)
+        and the task never finishes. Closing the client first wakes any
+        blocked subscribe/read with a ConnectionError; the ``_closing`` flag
+        then stops the pump from reconnecting into another lost-cancellation
+        window, so it exits on its own and cancellation only shortens the
+        backoff sleep.
+        """
+        self._closing = True
+        await self._redis.aclose()
         for task in self._pump_tasks:
             task.cancel()
         await asyncio.gather(*self._pump_tasks, return_exceptions=True)
         self._pump_tasks.clear()
-        await self._redis.aclose()
