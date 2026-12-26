@@ -41,6 +41,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from opentelemetry.sdk.trace import SpanProcessor
 from starlette.middleware.base import RequestResponseEndpoint
+from starlette.requests import ClientDisconnect
 
 from api.mcp_router import TRACE_HEADER
 from api.mcp_router import router as mcp_router
@@ -50,6 +51,7 @@ from core.leader import LeaderElector
 from core.logging import configure_logging, trace_id_ctx_var
 from core.observability import (
     JWKS_AGE,
+    OVERLOAD_REJECTIONS,
     REQUEST_COUNT,
     REQUEST_DURATION,
     current_traceparent,
@@ -72,6 +74,7 @@ from services.downstream_client import (
     UpstreamError,
     UpstreamNetworkError,
     UpstreamTimeoutError,
+    UserConcurrencyError,
 )
 from services.registry import ServerRecord, ServiceRegistry
 from services.token_exchange import TokenExchangeError, TokenExchangeService
@@ -96,7 +99,7 @@ _ASYMMETRIC_ALGORITHMS = frozenset(
         "EdDSA",
     }
 )
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 # Only these become metric labels: arbitrary URLs must not create new series.
 _METRIC_PATHS = frozenset({"/mcp", "/healthz", "/readyz", "/metrics", "/admin/invalidate-cache"})
 
@@ -239,6 +242,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("gateway.shutdown")
 
 
+_OVERLOAD_RETRY_AFTER_S = 1
+
+
 def _upstream_error_response(request: Request, exc: UpstreamError) -> JSONResponse:
     """Map a typed upstream failure to a sanitized JSON-RPC error (-32000).
 
@@ -255,15 +261,24 @@ def _upstream_error_response(request: Request, exc: UpstreamError) -> JSONRespon
     elif isinstance(exc, CircuitOpenError):
         log.warning("gateway.circuit_open")
     elif isinstance(exc, BulkheadExhaustedError):
-        log.warning("gateway.bulkhead_exhausted")
+        # counted, not logged at warning: a line per rejection floods an overload
+        reason = "user_limit" if isinstance(exc, UserConcurrencyError) else "server_limit"
+        OVERLOAD_REJECTIONS.labels(server=exc.target_server, reason=reason).inc()
+        log.debug("gateway.overload_rejected", reason=reason)
     else:
         log.error("gateway.upstream_bad_response", url=exc.url)
 
+    headers = {TRACE_HEADER: trace_id}
+    data = None
+    if isinstance(exc, BulkheadExhaustedError):
+        # HTTP stays 200: MCP clients treat 4xx/5xx as a broken transport
+        headers["Retry-After"] = str(_OVERLOAD_RETRY_AFTER_S)
+        data = {"retryable": True, "retry_after_s": _OVERLOAD_RETRY_AFTER_S}
     return JSONResponse(
         status_code=200,
-        headers={TRACE_HEADER: trace_id},
+        headers=headers,
         content=jsonrpc_error_response(
-            getattr(request.state, "jsonrpc_id", None), ErrorCode.SERVER_ERROR, exc.message
+            getattr(request.state, "jsonrpc_id", None), ErrorCode.SERVER_ERROR, exc.message, data
         ),
     )
 
@@ -338,16 +353,20 @@ def create_app(
 
         # hard cap while streaming (protects against lying/missing Content-Length)
         buf = bytearray()
-        async for chunk in request.stream():
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                logger.warning("payload.too_large", limit=max_bytes, observed=len(buf))
-                return JSONResponse(
-                    status_code=413,
-                    content=jsonrpc_error_response(
-                        None, ErrorCode.INVALID_REQUEST, "Request payload too large"
-                    ),
-                )
+        try:
+            async for chunk in request.stream():
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    logger.warning("payload.too_large", limit=max_bytes, observed=len(buf))
+                    return JSONResponse(
+                        status_code=413,
+                        content=jsonrpc_error_response(
+                            None, ErrorCode.INVALID_REQUEST, "Request payload too large"
+                        ),
+                    )
+        except ClientDisconnect:
+            logger.debug("payload.client_disconnected", received=len(buf))
+            return Response(status_code=400)  # nobody is left to read it
         request.state.raw_body = bytes(buf)
         return await call_next(request)
 

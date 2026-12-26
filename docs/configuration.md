@@ -28,6 +28,7 @@
 | Переменная | Default | Описание |
 |------------|---------|----------|
 | `MCP_GW_DOWNSTREAM_MAX_CONCURRENCY_PER_SERVER` | `32` | Bulkhead: максимум in-flight запросов на сервер; излишек сбрасывается локально. |
+| `MCP_GW_DOWNSTREAM_MAX_CONCURRENCY_PER_USER` | `8` | Максимум in-flight запросов одного пользователя (`iss`+`sub`) к серверу, на процесс: при N подах фактический лимит до N раз выше. `0` — без лимита; без авторизации не действует. |
 | `MCP_GW_RETRY_MAX_ATTEMPTS` | `3` | Всего попыток (включая первую); только идемпотентные методы. |
 | `MCP_GW_RETRY_BASE_DELAY_S` | `0.25` | Базовая задержка exponential backoff. |
 | `MCP_GW_RETRY_MAX_DELAY_S` | `2.0` | Потолок задержки (full jitter). |
@@ -158,3 +159,9 @@ helm install ... --set secret.create=false --set secret.existingSecret=mcp-gatew
   (для `invoke_operation` — для операции). Ошибки соединения и `5xx` учитываются для сервера.
   Таймаут не отменяет операцию на стороне сервера: перед повтором проверьте результат.
 - **Загрузка файлов.** `/upload` сервера шлюз не проксирует.
+
+## Отказы при перегрузке и логи
+
+- При исчерпании лимита шлюз отвечает HTTP 200 с ошибкой JSON-RPC `-32000`, заголовком `Retry-After: 1` и `error.data = {"retryable": true, "retry_after_s": 1}`. Статус 200 сохранён намеренно: MCP-клиенты считают 4xx/5xx обрывом транспорта.
+- Отказы считает метрика `mcp_gateway_overload_rejections_total{server, reason}` (`reason`: `server_limit`, `user_limit`); в лог они пишутся только на уровне `DEBUG`.
+- В образе access-лог uvicorn выключен (`--no-access-log`): запросы учитываются метриками, а пересланные вызовы — событием `mcp.forwarded`.

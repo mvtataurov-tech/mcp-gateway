@@ -4,13 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-gateway"
-version = "0.9.0"
+version = "0.10.0"
 description = "Reliable Streamable-HTTP gateway in front of downstream MCP servers (FastAPI + asyncio + httpx)"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "httpx>=0.27",
+    # httpcore imports it per operation; a missing module is searched on disk every time
+    "sniffio>=1.3",
     "pydantic>=2.8",
     "pydantic-settings>=2.4",
     "structlog>=24.1",

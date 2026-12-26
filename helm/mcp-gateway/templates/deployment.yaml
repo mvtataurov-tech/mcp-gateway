@@ -62,6 +62,8 @@ spec:
               value: {{ .Values.config.downstreamToolTimeoutS | quote }}
             - name: MCP_GW_DOWNSTREAM_MAX_CONCURRENCY_PER_SERVER
               value: {{ .Values.config.downstreamMaxConcurrencyPerServer | int64 | quote }}
+            - name: MCP_GW_DOWNSTREAM_MAX_CONCURRENCY_PER_USER
+              value: {{ .Values.config.downstreamMaxConcurrencyPerUser | int64 | quote }}
             - name: MCP_GW_RETRY_MAX_ATTEMPTS
               value: {{ .Values.config.retryMaxAttempts | int64 | quote }}
             - name: MCP_GW_CIRCUIT_FAILURE_THRESHOLD

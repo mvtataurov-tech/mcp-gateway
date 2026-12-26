@@ -85,8 +85,8 @@ pytest --cov --cov-fail-under=100
 ## Docker & Kubernetes
 
 ```bash
-docker build -t mcp-gateway:0.9.0 .
-docker run --rm -p 8080:8080 --env-file .env mcp-gateway:0.9.0
+docker build -t mcp-gateway:0.10.0 .
+docker run --rm -p 8080:8080 --env-file .env mcp-gateway:0.10.0
 
 helm install mcp-gateway ./helm/mcp-gateway \
   --set config.auth.issuer=https://auth.internal \

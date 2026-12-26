@@ -42,7 +42,9 @@ import asyncio
 import json
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, cast
 
 import httpx
@@ -122,6 +124,10 @@ class BulkheadExhaustedError(UpstreamError):
     """Rejected locally: the server's bulkhead has no free concurrency slot."""
 
 
+class UserConcurrencyError(BulkheadExhaustedError):
+    """Rejected locally: this caller already holds its share of the server's slots."""
+
+
 def _is_retryable(exc: UpstreamError) -> bool:
     """Timeouts and 502/503/504 are transient; everything else is not retried."""
     return isinstance(exc, UpstreamTimeoutError) or (
@@ -188,6 +194,8 @@ class DownstreamClient:
         )
         self._breakers: dict[str, CircuitBreaker] = {}
         self._bulkheads: dict[str, Bulkhead] = {}
+        # in-flight requests per (server, caller); entries vanish at zero
+        self._user_inflight: Counter[tuple[str, str]] = Counter()
         self._tool_breakers: LRUCache[tuple[str, str], CircuitBreaker] = LRUCache(
             maxsize=_MAX_TOOL_BREAKERS
         )
@@ -247,6 +255,7 @@ class DownstreamClient:
         extra_headers: dict[str, str] | None = None,
         session: str | None = None,
         principal: str | None = None,
+        caller: str | None = None,
         on_session: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """POST a JSON-RPC envelope to the downstream MCP server.
@@ -256,10 +265,48 @@ class DownstreamClient:
         ``extra_headers`` override static/server headers for this call only
         (the exchanged bearer token). ``session`` is the caller's downstream
         session; without it, ``principal`` keys a gateway-managed one.
+        ``caller`` identifies the authenticated user (not the session) for the
+        per-user concurrency limit; None leaves the call unlimited.
         ``on_session`` receives a session id issued by this response. A payload
         without ``id`` is a notification and yields ``{}``. Raises typed
         :class:`UpstreamError` subclasses on failure.
         """
+        with self._user_slot(server, caller):
+            return await self._call_with_session(
+                server, payload, allow_retry, extra_headers, session, principal, on_session
+            )
+
+    @contextmanager
+    def _user_slot(self, server: MCPServerConfig, caller: str | None) -> Iterator[None]:
+        limit = self._settings.downstream_max_concurrency_per_user
+        if caller is None or limit == 0:
+            yield
+            return
+        key = (server.name, caller)
+        if self._user_inflight[key] >= limit:
+            raise UserConcurrencyError(
+                "Too many concurrent requests to this MCP server, retry later",
+                target_server=server.name,
+                url=str(server.url),
+            )
+        self._user_inflight[key] += 1
+        try:
+            yield
+        finally:
+            self._user_inflight[key] -= 1
+            if not self._user_inflight[key]:
+                del self._user_inflight[key]
+
+    async def _call_with_session(
+        self,
+        server: MCPServerConfig,
+        payload: dict[str, Any],
+        allow_retry: bool,
+        extra_headers: dict[str, str] | None,
+        session: str | None,
+        principal: str | None,
+        on_session: Callable[[str], None] | None,
+    ) -> dict[str, Any]:
         url = str(server.url)
         budget = self._settings.downstream_total_timeout_s
         if payload.get("method") == "tools/call":
@@ -328,7 +375,7 @@ class DownstreamClient:
             "params": {
                 "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[-1],
                 "capabilities": {},
-                "clientInfo": {"name": "mcp-gateway", "version": "0.9.0"},
+                "clientInfo": {"name": "mcp-gateway", "version": "0.10.0"},
             },
         }
         try:
@@ -397,7 +444,7 @@ class DownstreamClient:
             retry_error: UpstreamError
             try:
                 if bulkhead.is_full():
-                    log.warning("client.bulkhead_exhausted")
+                    log.debug("client.bulkhead_exhausted")
                     raise BulkheadExhaustedError(
                         "Upstream MCP server at capacity",
                         target_server=server.name,

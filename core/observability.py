@@ -154,3 +154,10 @@ def register_circuit_breaker_source(source: Callable[[], dict[str, str]]) -> Non
 def metrics_response() -> Response:
     """Render the Prometheus text exposition."""
     return Response(content=generate_latest(REGISTRY), media_type=CONTENT_TYPE_LATEST)
+
+
+OVERLOAD_REJECTIONS = Counter(
+    "mcp_gateway_overload_rejections_total",
+    "Requests rejected locally by a concurrency limit",
+    ["server", "reason"],
+)

@@ -11,6 +11,27 @@
 - (заготовки следующих итераций: JSON-RPC batch, resources/prompts проксирование,
   private_key_jwt / mTLS client auth для token exchange)
 
+## [0.10.0] - 2026-12-26
+
+Исправления по результатам нагрузочного тестирования.
+
+### Added
+
+- Лимит одновременных запросов на пользователя и сервер
+  (`MCP_GW_DOWNSTREAM_MAX_CONCURRENCY_PER_USER`, по умолчанию 8).
+- `Retry-After` и `error.data.retryable` в отказах по перегрузке, метрика
+  `mcp_gateway_overload_rejections_total`.
+
+### Changed
+
+- Отказы по перегрузке логируются на уровне `DEBUG` (вместо `gateway.bulkhead_exhausted`).
+- В образе выключен access-лог uvicorn.
+
+### Fixed
+
+- Обрыв соединения при передаче тела больше не даёт traceback.
+- Добавлена зависимость `sniffio`: без неё `httpcore` искал модуль на диске при каждой операции.
+
 ## [0.9.0] - 2026-12-25
 
 Совместимость с mcp-server.

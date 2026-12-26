@@ -59,7 +59,7 @@ exchange для сервера (пустой `audience`).
 | `gateway.upstream_timeout` | mcp-server медленнее `MCP_GW_DOWNSTREAM_READ_TIMEOUT_S`. |
 | `gateway.upstream_network_error` | DNS/сеть/pod не готов. |
 | `gateway.circuit_open` | Сработал breaker: `threshold` отказов за окно; авто-recovery через `CIRCUIT_RECOVERY_TIMEOUT_S`. |
-| `gateway.bulkhead_exhausted` | > `MAX_CONCURRENCY_PER_SERVER` in-flight на сервер — увеличьте лимит или разберите медленный downstream. |
+| метрика `mcp_gateway_overload_rejections_total` | > `MAX_CONCURRENCY_PER_SERVER` in-flight на сервер — увеличьте лимит или разберите медленный downstream. `reason=user_limit` — один пользователь упёрся в `MAX_CONCURRENCY_PER_USER`. |
 
 ## 6a. Шлюз не стартует: `invalid configuration`
 
