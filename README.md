@@ -84,6 +84,8 @@ pytest --cov --cov-fail-under=100
 
 ## Docker & Kubernetes
 
+Расчёт числа подов и настройка под нагрузку — [docs/SIZING.md](docs/SIZING.md).
+
 ```bash
 docker build -t mcp-gateway:0.10.0 .
 docker run --rm -p 8080:8080 --env-file .env mcp-gateway:0.10.0

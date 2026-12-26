@@ -8,6 +8,17 @@
 
 ### Added
 
+- Руководство `docs/SIZING.md`: расчёт числа подов, настройки под нагрузку и число
+  активных пользователей, правила для клиентов; в `configuration.md` добавлены
+  настройки пула соединений.
+
+### Fixed
+
+- `mkdocs.yml`: значение `site_description` взято в кавычки, сайт документации снова
+  читается.
+
+### Planned
+
 - (заготовки следующих итераций: JSON-RPC batch, resources/prompts проксирование,
   private_key_jwt / mTLS client auth для token exchange)
 
