@@ -157,6 +157,8 @@ config:
   # Таймаут tools/call; держите выше таймаута самого MCP-сервера (mcp-server — 30 c).
   downstreamToolTimeoutS: "35.0"
   downstreamMaxConcurrencyPerServer: 32
+  # на одного пользователя к одному серверу, на под; 0 — без лимита
+  downstreamMaxConcurrencyPerUser: 8
   retryMaxAttempts: 3
   circuitFailureThreshold: 5
   circuitRecoveryTimeoutS: "30.0"

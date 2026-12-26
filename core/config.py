@@ -83,6 +83,13 @@ class Settings(BaseSettings):
         description="Max in-flight requests per MCP server; excess is shed locally",
     )
 
+    downstream_max_concurrency_per_user: int = Field(
+        default=8,
+        ge=0,
+        description="Max in-flight requests of one authenticated user per MCP server "
+        "(per process); keeps one caller from holding the whole bulkhead. 0 disables",
+    )
+
     # --- retry (idempotent operations only) -------------------------------------
     retry_max_attempts: int = Field(
         default=3, ge=1, description="Total attempts incl. the first one"

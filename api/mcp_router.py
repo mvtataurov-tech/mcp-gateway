@@ -343,6 +343,7 @@ async def _forward(
 
     # --- session bound to (caller, server) ---------------------------------------
     principal = principal_of(_claims(request), subject_token)
+    caller = principal  # the user, before any session suffix
     session: str | None = None
     presented = request.headers.get(SESSION_HEADER_MCP) or request.headers.get(SESSION_HEADER_X)
     if presented and presented.startswith(SESSION_PREFIX):
@@ -377,6 +378,7 @@ async def _forward(
             extra_headers=extra_headers,
             session=session,
             principal=principal,
+            caller=caller,
             on_session=issued.append,
         )
     except SessionExpiredError:
