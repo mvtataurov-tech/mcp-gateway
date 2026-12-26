@@ -29,6 +29,8 @@
 |------------|---------|----------|
 | `MCP_GW_DOWNSTREAM_MAX_CONCURRENCY_PER_SERVER` | `32` | Bulkhead: максимум in-flight запросов на сервер; излишек сбрасывается локально. |
 | `MCP_GW_DOWNSTREAM_MAX_CONCURRENCY_PER_USER` | `8` | Максимум in-flight запросов одного пользователя (`iss`+`sub`) к серверу, на процесс: при N подах фактический лимит до N раз выше. `0` — без лимита; без авторизации не действует. |
+| `MCP_GW_DOWNSTREAM_POOL_MAX_CONNECTIONS` | `100` | Соединений к downstream на под, на все серверы вместе. |
+| `MCP_GW_DOWNSTREAM_POOL_MAX_KEEPALIVE` | `20` | Простаивающих keep-alive соединений. |
 | `MCP_GW_RETRY_MAX_ATTEMPTS` | `3` | Всего попыток (включая первую); только идемпотентные методы. |
 | `MCP_GW_RETRY_BASE_DELAY_S` | `0.25` | Базовая задержка exponential backoff. |
 | `MCP_GW_RETRY_MAX_DELAY_S` | `2.0` | Потолок задержки (full jitter). |

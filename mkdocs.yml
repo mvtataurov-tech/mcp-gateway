@@ -1,7 +1,7 @@
 # MkDocs — пользовательская документация mcp-gateway.
 # Сборка: pip install mkdocs-material && mkdocs serve | mkdocs build
 site_name: mcp-gateway
-site_description: MCP-шлюз: агрегация инструментов, маршрутизация и token exchange для ИИ-агентов
+site_description: "MCP-шлюз: агрегация инструментов, маршрутизация и token exchange для ИИ-агентов"
 site_url: https://mvtataurov-tech.github.io/mcp-gateway/
 repo_url: https://github.com/mvtataurov-tech/mcp-gateway
 docs_dir: docs
@@ -48,6 +48,7 @@ nav:
   - Руководства:
       - Администратора: ADMIN_GUIDE.md
       - Регистрация MCP-сервера: REGISTRATION_GUIDE.md
+      - Расчёт под нагрузку: SIZING.md
   - Анализ:
       - API Discovery (неделя 11): ANALYSIS_API_DISCOVERY.md
   - Reference:

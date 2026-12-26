@@ -74,5 +74,6 @@ cd e2e && ./run_e2e.sh
 |----------|-------|
 | [Архитектура](architecture.md) | Компоненты, схема взаимодействия, жизненный цикл запроса |
 | [Конфигурация](configuration.md) | Все переменные `MCP_GW_*`, поля `services.yaml`, Helm values |
+| [Расчёт под нагрузку](SIZING.md) | Число подов, лимиты, кэш токенов, нагрузка на IdP |
 | [Troubleshooting](troubleshooting.md) | Чек-лист частых проблем |
 | [Security](SECURITY.md) / [Compatibility](COMPATIBILITY.md) | Модель безопасности и совместимость |
